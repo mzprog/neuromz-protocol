@@ -513,3 +513,20 @@ TLS (P25); resumable uploads; per-model access lists
 beyond projects and their roles; job types for `step`, `gradcheck` and `compare`;
 the PHP client library (`neuromz-php`: pure PHP, then a C extension with
 the same API).
+
+## Open items
+
+For the performance and polish phase:
+
+- **Windows keepalive probe count** (P53). `nmzp_keepalive` in `sock.c`
+  sets the idle time and interval through `SIO_KEEPALIVE_VALS`, which has
+  no count, so Windows keeps its default of 10 probes against P53's 3. A
+  dead peer that neither side writes to is found after about 60 s (10 s
+  idle + 10 × 5 s) instead of about 25 s on Linux and macOS. The
+  heartbeat still finds it after 10 s while a client waits for a reply;
+  what depends on keepalive alone — an idle connection, and the server
+  noticing a client that vanished — takes the longer time. Current Windows builds (Windows 10
+  1703 and later) accept `TCP_KEEPCNT` (and `TCP_KEEPIDLE`,
+  `TCP_KEEPINTVL`) through `setsockopt`, so the portability layer can set
+  the count there too, keeping `SIO_KEEPALIVE_VALS` for older systems.
+  Re-verify on Windows when it changes.
