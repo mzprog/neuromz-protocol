@@ -23,6 +23,8 @@ protocol, which is protocol 1 since P44.
   successfully (error 0)"; the reason now comes from `SO_ERROR` there too
   ("nothing listens on that port", P61). `test_wire` waits 5 s for the
   refusal, which takes about 2 s on Windows.
+- A failed wait for the connection keeps its own error: it was read after
+  `getsockopt`, which may change `errno` even when it succeeds (POSIX).
 
 ### Datasets in binary, columns, windows, several files, predict and importance jobs, the GPU's release — 2026-11-29
 
