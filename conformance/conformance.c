@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static char g_host[256], g_token[512], g_rtoken[512];
+static char g_host[256], g_token[512], g_rtoken[512], g_user[65], g_password[512];
 static int g_port, g_have_read, g_verbose, g_auth = 1;
 static int g_n, g_pass, g_fail, g_skip;
 static char g_prefix[48];
@@ -1494,10 +1494,236 @@ static void t_cleanup(void) {
     }
 }
 
+/* ------------------------------------------------- this phase (P48-P53) */
+
+static int has_cap(const char *cap) { return nmzp_client_has(&g_c, cap); }
+
+static void t_paging(void) {
+    reply rp;
+    req r;
+    long long total = -1;
+    const nmzp_val *it;
+    if (!has_cap("paging")) {
+        skip();
+        return;
+    }
+    req_begin(&r, "jobs.list");
+    nmzp_mw_kint(&r.w, "limit", 1);
+    EXPECT(call(&r, &rp) == 0, "jobs.list limit 1: %s", rp.e.message);
+    it = nmzp_get(rp.v, "items");
+    EXPECT(it && it->type == NMZP_ARRAY && it->n <= 1, "jobs.list limit 1: more than one item");
+    EXPECT(nmzp_get_int(rp.v, "total", &total) && total >= 0, "jobs.list: no total");
+    EXPECT(nmzp_get(rp.v, "next") && (nmzp_is_nil(nmzp_get(rp.v, "next")) || nmzp_str(nmzp_get(rp.v, "next"))),
+           "jobs.list: next is a str or nil");
+    EXPECT(total <= 1 || nmzp_get_str(rp.v, "next"), "jobs.list: %lld jobs, one shown, but no next", total);
+    if (total > 1) {
+        char first[32], cursor[64];
+        reply r2;
+        snprintf(first, sizeof first, "%s", nmzp_get_str(nmzp_at(it, 0), "id"));
+        snprintf(cursor, sizeof cursor, "%s", nmzp_get_str(rp.v, "next"));
+        req_begin(&r, "jobs.list");
+        nmzp_mw_kint(&r.w, "limit", 1);
+        nmzp_mw_kstr(&r.w, "cursor", cursor);
+        EXPECT(call(&r, &r2) == 0, "jobs.list with the cursor: %s", r2.e.message);
+        EXPECT(nmzp_get(r2.v, "items")->n == 1 && strcmp(nmzp_get_str(nmzp_at(nmzp_get(r2.v, "items"), 0), "id"), first),
+               "the next page repeats the first");
+        reply_free(&r2);
+    }
+    reply_free(&rp);
+    req_begin(&r, "jobs.list");
+    nmzp_mw_kint(&r.w, "limit", 0);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "limit 0: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.list");
+    nmzp_mw_kint(&r.w, "limit", 1);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "items")->n <= 1, "models.list limit 1: %s", rp.e.message);
+    reply_free(&rp);
+}
+
+static void t_heartbeat(void) {
+    nmzp_client c;
+    nmzp_frame_head h;
+    nmzp_buf p;
+    int k, hb;
+    double t0;
+    if (!has_cap("heartbeat")) {
+        skip();
+        return;
+    }
+    hb = g_c.heartbeat_s;
+    EXPECT(hb > 0, "a server with the heartbeat says heartbeat_s in WELCOME");
+    EXPECT(session(&c), "connect");
+    t0 = nmzp_clock();
+    nmzp_client_send(&c, NMZP_PING, 0, 0, "conformance", 11);
+    nmzp_buf_init(&p);
+    {
+        nmzp_frame f;
+        nmzp_frame_init(&f);
+        c.ping_ms = 0;
+        k = nmzp_client_recv(&c, &f, hb * 1000 + 500);
+        h = f.h;
+        nmzp_frame_free(&f);
+    }
+    nmzp_buf_free(&p);
+    nmzp_client_close(&c);
+    EXPECT(k == 1 && h.type == NMZP_PONG, "no PONG within heartbeat_s (%d s)", hb);
+    EXPECT(nmzp_clock() - t0 <= hb + 0.5, "the PONG came after %.1f s, more than heartbeat_s", nmzp_clock() - t0);
+}
+
+/* a password hello for name; *salt and *iterations from the CHALLENGE; 1 = got one */
+static int pw_challenge(raw *r, const char *name, unsigned char nc[32], unsigned char salt[64], size_t *sn, long long *it) {
+    nmzp_buf p;
+    nmzp_mw w;
+    unsigned char pre[NMZP_PREFIX];
+    nmzp_frame_head h;
+    nmzp_val *v;
+    const unsigned char *sp;
+    int ok;
+    if (!raw_open(r)) return 0;
+    nmzp_random(nc, 32);
+    nmzp_buf_init(&p);
+    nmzp_prefix_put(pre, NMZP_PROTOCOL_MAJOR, 0);
+    nmzp_buf_add(&p, pre, sizeof pre);
+    nmzp_mw_init(&w, &p);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "client", "nmz-conformance");
+    nmzp_mw_kstr(&w, "version", NMZP_VERSION);
+    nmzp_mw_kstr(&w, "auth", "password");
+    nmzp_mw_kbin(&w, "nonce", nc, 32);
+    nmzp_mw_kstr(&w, "user", name);
+    nmzp_mw_end_map(&w);
+    raw_send(r, NMZP_HELLO, 0, 0, p.data, p.len);
+    nmzp_buf_clear(&p);
+    if (raw_frame(r, &h, &p, 10000) != 1 || h.type != NMZP_CHALLENGE || h.id != 0) {
+        nmzp_buf_free(&p);
+        return failf("a password hello for '%s' got no CHALLENGE", name);
+    }
+    v = nmzp_decode(p.data, p.len, NULL, 0);
+    nmzp_buf_free(&p);
+    sp = nmzp_bin(nmzp_get(v, "salt"), sn);
+    ok = sp && *sn >= NMZP_PW_SALT_MIN && *sn <= NMZP_PW_SALT_MAX && nmzp_get_int(v, "iterations", it) &&
+         *it >= (long long)NMZP_PW_MIN_ITERATIONS && *it <= (long long)NMZP_PW_MAX_ITERATIONS;
+    if (ok) memcpy(salt, sp, *sn);
+    nmzp_val_free(v);
+    return ok ? 1 : failf("the CHALLENGE's salt (16-64 bytes) or iterations (4096-10000000) are outside the limits");
+}
+
+static void t_password(void) {
+    raw r;
+    unsigned char nc[32], s1[64], s2[64];
+    size_t n1 = 0, n2 = 0;
+    long long i1 = 0, i2 = 0;
+    char ghost[80];
+    if (!strstr(g_c.auth_methods, "password")) {
+        skip();
+        return;
+    }
+    snprintf(ghost, sizeof ghost, "%s-nobody", g_prefix);
+    EXPECT(pw_challenge(&r, ghost, nc, s1, &n1, &i1), "first challenge: %s", g_why);
+    { /* a wrong proof: unauthorized, and the connection closes */
+        nmzp_buf p;
+        nmzp_mw w;
+        unsigned char proof[32];
+        nmzp_random(proof, sizeof proof);
+        nmzp_buf_init(&p);
+        nmzp_mw_init(&w, &p);
+        nmzp_mw_map(&w);
+        nmzp_mw_kbin(&w, "proof", proof, 32);
+        nmzp_mw_end_map(&w);
+        raw_send(&r, NMZP_PROOF, 0, 0, p.data, p.len);
+        nmzp_buf_free(&p);
+        EXPECT(raw_expect_error(&r, 0, "unauthorized", 1), "a wrong PROOF: %s", g_why);
+    }
+    raw_close(&r);
+    EXPECT(pw_challenge(&r, ghost, nc, s2, &n2, &i2), "second challenge: %s", g_why);
+    raw_close(&r);
+    EXPECT(n1 == n2 && !memcmp(s1, s2, n1) && i1 == i2,
+           "an unknown name gets the same salt and iterations every time (so names cannot be told apart)");
+    if (g_user[0]) { /* a known account: the client's whole login, the server's proof checked */
+        nmzp_client c;
+        nmzp_error e;
+        nmzp_client_init(&c, g_host, g_port, "");
+        nmzp_client_login(&c, g_user, g_password);
+        EXPECT(nmzp_client_connect(&c, &e) == 0, "login as %s: %s", g_user, c.err);
+        EXPECT(!strcmp(c.auth_used, "password") && c.default_project[0], "WELCOME: auth password and the default project");
+        nmzp_client_close(&c);
+    }
+}
+
+static void t_projects_settings(void) {
+    reply rp;
+    req r;
+    if (!has_cap("settings") && !has_cap("projects")) {
+        skip();
+        return;
+    }
+    req_begin(&r, "projects.list");
+    EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "items") && nmzp_get(rp.v, "items")->n >= 1,
+           "projects.list: at least the default project (%s)", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "models.list");
+    nmzp_mw_kstr(&r.w, "project", nm("no-such-project"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "a project one is no member of: %s", g_why);
+    reply_free(&rp);
+    if (has_cap("settings")) {
+        const nmzp_val *q;
+        req_begin(&r, "settings.show");
+        EXPECT(call(&r, &rp) == 0, "settings.show: %s", rp.e.message);
+        q = nmzp_get(nmzp_get(rp.v, "settings"), "quota_mb");
+        EXPECT(q && nmzp_get(q, "value") && nmzp_get_str(q, "source"), "settings.show: quota_mb with its value and source");
+        reply_free(&rp);
+        req_begin(&r, "settings.set");
+        nmzp_mw_kstr(&r.w, "key", "no_such_setting");
+        nmzp_mw_kint(&r.w, "value", 1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "bad_request"), "an unknown setting: %s", g_why);
+        reply_free(&rp);
+    }
+}
+
+static void t_batches_errors(void) {
+    reply rp;
+    req r;
+    char id[32] = "";
+    req_begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", "j999999999");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "an unknown job: %s", g_why);
+    EXPECT(!strcmp(rp.e.job, "j999999999"), "the error names the job in details.job (got '%s')", rp.e.job);
+    reply_free(&rp);
+    if (!has_cap("batches")) {
+        skip();
+        return;
+    }
+    req_begin(&r, "batches.create");
+    nmzp_mw_kstr(&r.w, "label", nm("batch"));
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(nmzp_get(rp.v, "batch"), "id"), "batches.create: %s", rp.e.message);
+    snprintf(id, sizeof id, "%s", nmzp_get_str(nmzp_get(rp.v, "batch"), "id"));
+    reply_free(&rp);
+    req_begin(&r, "batches.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    EXPECT(call(&r, &rp) == 0, "batches.status: %s", rp.e.message);
+    {
+        long long jobs = -1, done = -1, total = -1;
+        nmzp_get_int(rp.v, "jobs", &jobs);
+        nmzp_get_int(rp.v, "done", &done);
+        nmzp_get_int(rp.v, "total", &total);
+        EXPECT(jobs == 0 && done == 0 && total == 0 && nmzp_get_str(rp.v, "state"), "a new batch: no jobs, done 0 of 0");
+    }
+    reply_free(&rp);
+    req_begin(&r, "batches.list");
+    EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "items") && nmzp_get(rp.v, "items")->n >= 1, "batches.list: %s", rp.e.message);
+    reply_free(&rp);
+}
+
 /* -------------------------------------------------------------- main */
 
 static int usage(void) {
-    fprintf(stderr, "usage: nmz-conformance --host HOST[:PORT] [--token T] [--read-token T] [--prefix P] [--verbose]\n");
+    fprintf(stderr, "usage: nmz-conformance --host HOST[:PORT] [--token T] [--read-token T] [--user U --password P]\n"
+                    "                       [--prefix P] [--verbose]\n"
+                    "  (--password - reads it from NMZP_PASSWORD; a known account checks the whole password login)\n");
     return 2;
 }
 
@@ -1513,6 +1739,12 @@ int main(int argc, char **argv) {
             g_have_read = 1;
         } else if (!strcmp(argv[i], "--prefix") && i + 1 < argc) snprintf(g_prefix, sizeof g_prefix, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--verbose")) g_verbose = 1;
+        else if (!strcmp(argv[i], "--user") && i + 1 < argc) snprintf(g_user, sizeof g_user, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--password") && i + 1 < argc) {
+            const char *pw = argv[++i];
+            if (!strcmp(pw, "-")) pw = getenv("NMZP_PASSWORD") ? getenv("NMZP_PASSWORD") : "";
+            snprintf(g_password, sizeof g_password, "%s", pw);
+        }
         else return usage();
     }
     if (!host || nmzp_parse_hostport(host, g_host, sizeof g_host, &g_port)) return usage();
@@ -1554,6 +1786,11 @@ int main(int argc, char **argv) {
     run("inference", t_inference);
     run("trace", t_trace);
     run("permissions", t_permissions);
+    run("paging", t_paging);
+    run("heartbeat", t_heartbeat);
+    run("password login", t_password);
+    run("projects, settings", t_projects_settings);
+    run("batches, errors naming the job", t_batches_errors);
     run("idle timeout", t_idle);
     run("cleanup", t_cleanup);
     printf("1..%d\n# %d passed, %d failed, %d skipped\n", g_n, g_pass, g_fail, g_skip);
