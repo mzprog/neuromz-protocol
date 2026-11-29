@@ -251,7 +251,7 @@ nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, 
                 } else {
                     /* the reason the connect failed (the field report saw EINPROGRESS here); Windows
                      * reports a failed connect in select's exception set (w = -1), the reason here too */
-                    int soerr = 0, got;
+                    int soerr = 0, got, werr = w < 0 ? last_error() : 0; /* before getsockopt may change it */
 #if defined(_WIN32)
                     int len = sizeof soerr;
 #else
@@ -259,7 +259,7 @@ nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, 
 #endif
                     got = getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len) == 0;
                     if (w == 1 && got && soerr == 0) r = 0;
-                    else code = got && soerr ? soerr : last_error();
+                    else code = got && soerr ? soerr : w < 0 ? werr : last_error();
                 }
             }
         }
