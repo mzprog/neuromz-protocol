@@ -512,7 +512,30 @@ static void test_names_time_hosts(void) {
 }
 
 
+/* a connection that cannot be made says why and what to check (P61): a
+ * refused port at once; the client's own connect timeout, not the reply's */
+static void test_connect_errors(void) {
+    char err[600];
+    nmzp_socket s;
+    s = nmzp_connect("127.0.0.1", 1, 2000, err, sizeof err);
+    CHECK(s == NMZP_NO_SOCKET);
+    CHECK(strstr(err, "nothing listens on that port") != NULL);
+    CHECK(strstr(err, "progress") == NULL); /* never "Operation now in progress" */
+    {
+        nmzp_client c;
+        nmzp_error e;
+        nmzp_client_init(&c, "127.0.0.1", 1, "0123456789abcdef0123456789abcdef");
+        CHECK(c.connect_timeout_ms == 10000);
+        c.timeout_ms = 600000; /* a long wait for replies does not make connecting slow */
+        CHECK(nmzp_client_connect(&c, &e) != 0);
+        CHECK(strstr(e.message, "cannot connect to 127.0.0.1:1: ") != NULL);
+        CHECK(strstr(strstr(e.message, ": ") + 2, "cannot connect") == NULL); /* said once */
+        nmzp_client_close(&c);
+    }
+}
+
 int main(void) {
+    test_connect_errors();
     test_mpack_write();
     test_mpack_read();
     test_utf8();

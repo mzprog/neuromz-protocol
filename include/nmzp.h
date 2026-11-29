@@ -359,6 +359,7 @@ typedef struct nmzp_client {
     char name[64];     /* the client program, for the server's log */
     char version[32];
     int timeout_ms;    /* connect, the handshake, and each wait for a frame (default 30000) */
+    int connect_timeout_ms; /* making the TCP connection (default 10000; 0 = timeout_ms) */
     int allow_no_auth; /* accept a server without authentication though a token is set */
     int max_frame_in;  /* announced in HELLO (0: the server's) */
     int ping_ms;       /* §10 heartbeat: PING after this much silence while waiting (default 2000; 0 = off) */

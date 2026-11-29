@@ -99,13 +99,24 @@ static void no_delay(sys_socket s) {
 int nmzp_keepalive(nmzp_socket ns, int idle_s, int interval_s, int count) {
     sys_socket s = sys(ns);
 #if defined(_WIN32)
-    struct tcp_keepalive ka; /* the count is the system's (10 since Vista) */
+    struct tcp_keepalive ka; /* idle and interval; the count below, where the system allows it */
     DWORD got = 0;
-    (void)count;
+    int r;
     ka.onoff = 1;
     ka.keepalivetime = (ULONG)idle_s * 1000u;
     ka.keepaliveinterval = (ULONG)interval_s * 1000u;
-    return WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof ka, NULL, 0, &got, NULL, NULL) == 0 ? 0 : -1;
+    r = WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof ka, NULL, 0, &got, NULL, NULL) == 0 ? 0 : -1;
+#if defined(TCP_KEEPCNT)
+    /* Windows 10 1703 and later take the count as a socket option (P61); older
+     * systems refuse it and keep their 10 probes, which is fine: the call fails */
+    {
+        DWORD cnt = (DWORD)count;
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (const char *)&cnt, sizeof cnt);
+    }
+#else
+    (void)count;
+#endif
+    return r;
 #else
     int one = 1, r;
     r = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
@@ -168,11 +179,40 @@ static int set_blocking(sys_socket s, int blocking) {
 #endif
 }
 
+/* the text of a socket error code (SO_ERROR's) */
+static const char *code_text(int code, char *buf, size_t n) {
+#if defined(_WIN32)
+    char msg[256] = "";
+    FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)code, 0, msg, sizeof msg, NULL);
+    {
+        size_t k = strlen(msg);
+        while (k && (msg[k - 1] == '\n' || msg[k - 1] == '\r' || msg[k - 1] == '.')) msg[--k] = '\0';
+    }
+    snprintf(buf, n, "%s (error %d)", msg[0] ? msg : "socket error", code);
+#else
+    snprintf(buf, n, "%s", strerror(code));
+#endif
+    return buf;
+}
+
+/* what to check, for the errors people meet (P61) */
+static const char *hint_of(int code, int timed_out) {
+    if (timed_out) return "is the server running, are the address and the port right, does a firewall drop the packets?";
+#if defined(_WIN32)
+    if (code == WSAECONNREFUSED) return "nothing listens on that port: is the server running, is the port right?";
+    if (code == WSAEHOSTUNREACH || code == WSAENETUNREACH) return "the host is not reachable: is it on and on the network, is the address right?";
+#else
+    if (code == ECONNREFUSED) return "nothing listens on that port: is the server running, is the port right?";
+    if (code == EHOSTUNREACH || code == ENETUNREACH) return "the host is not reachable: is it on and on the network, is the address right?";
+#endif
+    return "is the server running, are the address and the port right, does a firewall block them?";
+}
+
 nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, size_t errn) {
     struct addrinfo hints, *res = NULL, *ai;
     char ports[16], why[256];
     sys_socket s = SYS_BAD;
-    int rc;
+    int rc, code = 0, timed_out = 0;
     if (err && errn) err[0] = '\0';
     if (nmzp_net_init()) {
         if (err) snprintf(err, errn, "the socket library did not start");
@@ -202,14 +242,24 @@ nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, 
             int pending = e == EINPROGRESS;
 #endif
             r = -1;
-            if (pending && wait_for(s, 1, timeout_ms) == 1) {
-                int soerr = 0;
+            if (!pending) {
+                code = e; /* refused at once, no route, ... */
+            } else {
+                int w = wait_for(s, 1, timeout_ms);
+                if (w == 1) {
+                    int soerr = 0;
 #if defined(_WIN32)
-                int len = sizeof soerr;
+                    int len = sizeof soerr;
 #else
-                socklen_t len = sizeof soerr;
+                    socklen_t len = sizeof soerr;
 #endif
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len) == 0 && soerr == 0) r = 0;
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len) == 0 && soerr == 0) r = 0;
+                    else code = soerr; /* the reason the connect failed (the field report saw EINPROGRESS here) */
+                } else if (w == 0) {
+                    timed_out = 1;
+                } else {
+                    code = last_error();
+                }
             }
         }
         if (r == 0) {
@@ -222,7 +272,15 @@ nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, 
         s = SYS_BAD;
     }
     freeaddrinfo(res);
-    if (s == SYS_BAD && err) snprintf(err, errn, "cannot connect to %s:%d (%s)", host, port, nmzp_sock_error(why, sizeof why));
+    if (s == SYS_BAD && err) {
+        if (timed_out)
+            snprintf(err, errn, "the server did not answer in %d s (%s)", timeout_ms / 1000 > 0 ? timeout_ms / 1000 : 1,
+                     hint_of(0, 1));
+        else if (code)
+            snprintf(err, errn, "%s (%s)", code_text(code, why, sizeof why), hint_of(code, 0));
+        else
+            snprintf(err, errn, "%s (%s)", nmzp_sock_error(why, sizeof why), hint_of(0, 0));
+    }
     return s == SYS_BAD ? NMZP_NO_SOCKET : (nmzp_socket)s;
 }
 

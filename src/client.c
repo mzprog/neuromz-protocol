@@ -27,6 +27,7 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     snprintf(c->name, sizeof c->name, "nmzp");
     snprintf(c->version, sizeof c->version, "%s", NMZP_VERSION);
     c->timeout_ms = 30000;
+    c->connect_timeout_ms = 10000; /* a host that does not answer is said in 10 s, not after the reply timeout (P61) */
     c->ping_ms = 2000;
     c->lost_ms = 10000;
     c->sock = NMZP_NO_SOCKET;
@@ -234,7 +235,8 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     memset(e, 0, sizeof *e);
     nmzp_client_close(c);
     nmzp_buf_init(&c->rx);
-    c->sock = nmzp_connect(c->host, c->port, c->timeout_ms, err, sizeof err);
+    c->sock = nmzp_connect(c->host, c->port, c->connect_timeout_ms > 0 ? c->connect_timeout_ms : c->timeout_ms, err,
+                           sizeof err);
     c->last_rx = c->last_ping = nmzp_clock();
     if (c->sock == NMZP_NO_SOCKET) {
         snprintf(msg, sizeof msg, "cannot connect to %s:%d: %s", c->host, c->port, err);
