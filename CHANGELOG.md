@@ -14,6 +14,32 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### The remaining gaps of a study — 2026-11-29
+
+- **`jobs.delete`, `batches.delete`** (capability `jobs-delete`, P63):
+  finished jobs and batches are forgotten; running ones are `conflict`; a
+  reader may not.
+- **The job state `preparing` and `setup_s`** (capability `job-preparing`,
+  P64): the setup (model and data) is visible, and a GPU budget starts
+  after it; predict jobs count rows, importance jobs passes (`unit`).
+- **Resumable uploads** (capability `upload-resume`, P67):
+  `datasets.upload_offset`, and `resume`, `offset`, `sha256` in
+  `datasets.upload`; the server keeps an interrupted upload's bytes for 24
+  hours, checked whole against the SHA-256 at the end.
+- **The client notices a lost link while sending** (P66): no progress for
+  10 s (`send_stall_ms`) is a lost connection, instead of the system's
+  retransmission timeout (1,088 s in the field report).
+- **Importance groups may overlap; `seeds`, `repeats`, `targets` and
+  `target_base` in the result** (capability `importance-outputs`, P68).
+- **Window scalings** (capability `data-windows-2`, P69): `scale_range`,
+  `scale_only`, a `scale_targets` mode per target, `rows`.
+- **`shuffle_files_from`** (capability `train-curriculum`, P70);
+  `early_stopped` and `target_loss` in a training job's result.
+- **Corrected**: `models.predict` takes as many samples as fit `max_frame`
+  (and their answer `max_frame_out`), not "100 000" (P65); `jobs.list`'s
+  `total` counts the jobs its filters let through.
+- `nmzp_client.capabilities` holds 1024 bytes (more capabilities).
+
 ### The GPU's per-thread states; connecting on Windows — 2026-11-29
 
 - **`thread_states`, `thread_states_busy`, `thread_states_mb`** per GPU in

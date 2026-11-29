@@ -641,6 +641,35 @@ request (frames already sent are ignored, §7.4). A size or hash that does
 not match END is `integrity_error`. An operation that takes a stream sent
 without `MORE`, or one that takes none sent with it, is `bad_request`.
 
+**Resuming** (P67, capability `upload-resume`). A `datasets.upload` with
+`"resume": true` names the whole file — `"sha256"` (str, 64 lowercase hex
+digits) and `"size"` (its bytes) — and says where its stream starts:
+`"offset"` (int, default 0). The stream carries the file's bytes from
+`offset` on; END's `size` and `sha256` are the stream's, as always. The
+server writes the bytes as they arrive, so when the link goes it keeps what
+arrived, for 24 hours, by project, user, dataset name, SHA-256 and size;
+`datasets.upload_offset` (§12.3) says how many. A client that lost its
+connection asks for the offset and sends the rest:
+
+```
+C: REQUEST         {"op": "datasets.upload_offset", "name": "m", "size": 80000000, "sha256": "9f2c..."}
+S: RESPONSE        {"offset": 31457280, "size": 80000000}
+C: REQUEST  MORE   {"op": "datasets.upload", "name": "m", "format": "csv", "size": 80000000,
+                    "resume": true, "offset": 31457280, "sha256": "9f2c..."}
+C: DATA     MORE   ... (the 48542720 bytes from offset 31457280)
+C: END             {"size": 48542720, "sha256": <the stream's>}
+S: RESPONSE        {"dataset": {...}, "created": true}
+```
+
+At END the server checks the whole file against `sha256` (`integrity_error`
+otherwise: the kept bytes go and the upload starts again from 0). An
+`offset` beyond what it holds is `conflict` (its message says how many it
+holds). A resumed upload takes the file over from any connection still
+writing it (one the server does not know to be lost yet): that one's next
+DATA ends its request with `conflict`. ABORT gives the bytes up. A server
+without the capability ignores `resume` and takes the stream as the whole
+file, so a client checks the capability first.
+
 ### 8.2 Downloads (server → client)
 
 ```
@@ -671,7 +700,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 
 | event | `seq` | `data` |
 |---|---|---|
-| `state` | ≥ 1 | the job object (§13.3), when its state changes (queued, running with its device and configuration, queued again after running out of GPU memory) |
+| `state` | ≥ 1 | the job object (§13.3), when its state changes (queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
 | `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int}` |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
@@ -686,7 +715,8 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 * `after` is optional (default 0).
 * `done` and `total` count batches over the whole run (`total` = epochs ×
   batches per epoch, 0 until it is known); a run that stops early ends
-  with `done` below `total`.
+  with `done` below `total`. A predict job counts rows, an importance job
+  passes over the data (the job object's `unit`, §13.3).
 * A job interrupted by a restart of the server (`interrupted`, §13.3)
   ends its subscription with its last `state` event, without `MORE`. When
   it runs again it is the same job (the same id, `attempt` + 1) and its
@@ -828,7 +858,9 @@ policy before sending work:
  "dataset_formats": ["csv", "nmzd", "text", "idx-images", "idx-labels"],
  "capabilities": ["events", "generate", "trace", "server-paths", "f32", "paging", "heartbeat", "settings",
                   "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
-                  "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "users", "projects", "api-tokens"]}
+                  "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
+                  "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "users", "projects",
+                  "api-tokens"]}
 ```
 
 An unavailable backend has `"available": false` and `"reason": str`. A
@@ -915,7 +947,8 @@ counts as a whole download for retention (`downloaded`, §14).
 
 | op | arguments | permission | result |
 |---|---|---|---|
-| `datasets.upload` | `name`, `format`, `size`, `labels`?, `overwrite`? + stream (§8.1) | `train` | `{"dataset": dataset, "created": bool}` |
+| `datasets.upload` | `name`, `format`, `size`, `labels`?, `overwrite`?, `resume`?, `offset`?, `sha256`? + stream (§8.1) | `train` | `{"dataset": dataset, "created": bool}` |
+| `datasets.upload_offset` | `name`, `size`, `sha256` | `train` | `{"offset": int, "size": int}`: the bytes of an interrupted resumable upload of that file the server holds, 0 for none (§8.1, P67) |
 | `datasets.register` | `name`, `path`, `format`, `labels`?, `overwrite`? | `train` | `{"dataset": dataset, "created": bool}` |
 | `datasets.list` | `limit`?, `cursor`? | `read` | a page (§7.5) of `[dataset]`, sorted by name |
 | `datasets.describe` | `name` | `read` | the dataset object (§13.2) |
@@ -961,7 +994,16 @@ changes; it is why a call on a known dataset starts at once.
   without the offset, for targets that are differences). A sample is the
   window's input columns, `[size, inputs]` row after row. A window
   dataset larger than the server's `max_dataset_memory_mb` is
-  `invalid_argument`.
+  `invalid_argument`. With capability `data-windows-2` (P69):
+  `scale_range` ([LO, HI], numbers, LO < HI; minmax only): the window's
+  [min, max] goes to [LO, HI] instead of [0, 1]; `scale_only` (a column
+  list of inputs, none of them a scale column): divided by the window's
+  scale without the offset (x · mul, the `diff` of an input, for an ATR in
+  units of the window's range); `scale_targets` may also be a list of
+  modes, one per target column (`"diff,diff,none"`); `rows` (a column):
+  only rows where it is nonzero (and not NaN) end a window, so the data
+  chooses strides, offsets and split boundaries (`stride` stays 1).
+  Every scaling is x' = (x − off) · mul (+ LO with a range).
 
 Errors in a list (an unknown name, a range out of bounds) fail the job
 with `invalid_argument`; a value of the wrong type is `bad_request` when
@@ -981,6 +1023,7 @@ the allowed roots, with `/` between its parts (no `..`, nothing absolute:
 | `jobs.list` | `state`?, `batch`?, `owner`?, `all_projects`?, `limit`?, `cursor`? | `read` | a page (§7.5) of `[job]`, newest first; `state`, `batch` and `owner` filter; `all_projects` (bool): every project one sees instead of one |
 | `jobs.status` | `id` | `read` | the job object |
 | `jobs.cancel` | `id` | `train` (its owner, the project's owner) or `admin` | the job object; `conflict` if it finished |
+| `jobs.delete` | `id` | `train` and at least trainer of its project (its owner, the project's owner) or `admin` | `{"deleted": id}`: a finished job is forgotten (P63, capability `jobs-delete`); `conflict` while it is queued, preparing or running |
 | `jobs.retry` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, queued again (`attempt` + 1); `conflict` unless it `failed`, was `cancelled` or `interrupted` |
 | `jobs.subscribe` | `id`, `after`? | `read` | a subscription (§9) |
 | `jobs.model` | `id`, `optimizer`? | `read` | download (§8.2) of the job's trained model, while the job is kept; `optimizer` as in `models.download` |
@@ -1009,7 +1052,11 @@ and `normalize_groups` (`"feature"`: one statistic per input value;
 several datasets has one learning-rate schedule, one validation (the
 `validation` dataset, or the last `val` fraction of each) and one early
 stopping (`patience`) over the whole run, and keeps the best epoch's
-weights; losses are over all datasets, weighted by their samples. The
+weights; losses are over all datasets, weighted by their samples.
+`shuffle_files_from` (int ≥ 1, capability `train-curriculum`, P70): the
+datasets in the order given for the epochs before it, a new order every
+epoch from it on (it implies `shuffle_files`; the first shuffled epoch's
+order is the one epoch 1 would have had). The
 job is queued and run by one of the server's
 workers: `queue_full` when the server's, the project's or the user's
 queue is full, `invalid_argument` for more epochs than `max_epochs`
@@ -1051,7 +1098,14 @@ the spec: `delta` is the mean loss increase when the group's columns are
 shuffled between the samples, `ci95` the half-width of its 95% interval,
 `weight_rms` the first layer's weights over the group (nil when not
 known), `scale_ratio` how far apart the inputs' scales are (the weights
-compare only near 1).
+compare only near 1). With capability `importance-outputs` (P68) explicit
+groups may overlap (each is permuted on its own pass; a group without
+inputs fails the job), and the result adds `seeds` (repeat r's seed,
+`seed + r`: one row order per repeat, the same for every group),
+`target_base` (each target's own loss term with nothing permuted; they add
+up to `base_loss`) and per group `repeats` (its increase in each repeat)
+and `targets` (the increase of each target's term; they add up to
+`delta`).
 
 Predict and importance jobs read the model and never write it: they wait
 in the same queue, within the same limits and devices, and hold no
@@ -1090,8 +1144,14 @@ postpones that, up to the setting `max_keep_alive_minutes` (§12.9; more is
 `outputs` is `shape[0]` samples × `shape[1]` outputs as `float32`
 (§4.4); `predicted` the index of each sample's largest output; `classes`
 the class names when the data has them (else nil); `targets` (`bin (f32)`
-of the same shape, or nil) the dataset sample's target. At most 100 000
-samples per request.
+of the same shape, or nil) the dataset sample's target. How many samples a
+request takes is set by the frames (P65): the request must fit the
+server's `max_frame` (N × inputs × 4 bytes as `bin (f32)`, plus the map)
+and the answer the client's `max_frame_out` (N × outputs × 4 bytes, plus
+`predicted`); the reference server also stops at 100 000. A 4 MiB frame
+takes about 260 rows of 4,000 inputs. A client splits more rows into
+several requests (the reference program does), or uploads them as a
+dataset for `jobs.predict`.
 
 **`models.test`** (`read`): `name`, `dataset` (required), `limit` (int),
 `header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?.
@@ -1228,6 +1288,7 @@ progress.
 | `batches.list` | `limit`?, `cursor`? | `read` | a page of `[batch]`, newest first |
 | `batches.status` | `id` | `read` | the batch |
 | `batches.cancel` | `id` | `train` | the batch: its queued and running jobs (one's own, or every one for the project's owner) are cancelled |
+| `batches.delete` | `id` | `train` (its owner, the project's owner) or `admin` | `{"deleted": id, "jobs": int}`: a finished batch and its jobs are forgotten (P63, capability `jobs-delete`); `conflict` while one of its jobs is not finished, `forbidden` when it holds another user's jobs and the caller is not the project's owner |
 
 A job joins a batch with `"batch": id` in `jobs.train`; `jobs.list` with
 `"batch"` lists them. A batch is forgotten with its last job.
@@ -1272,7 +1333,7 @@ path). `sha256` is lowercase hexadecimal.
  "model": "xor", "dataset": "xor", "validation": nil,
  "device_requested": "auto", "device": "cuda", "save": "server", "attempt": 1,
  "created": 1795874520, "started": 1795874520, "finished": nil,
- "done": 41, "total": 200, "unit": "batches", "waiting": nil,
+ "done": 41, "total": 200, "unit": "batches", "waiting": nil, "setup_s": 0.07,
  "config": "sgd lr 0.5, momentum 0.9, batch 4, max epochs 200, target loss 0.001, shuffle on",
  "progress": {"epoch": 41, "epochs": 200, "batch": 1, "batches": 1, "loss": 0.21,
               "accuracy": 0.75, "val_loss": nil, "val_accuracy": nil,
@@ -1284,15 +1345,23 @@ path). `sha256` is lowercase hexadecimal.
 `datasets` (the names, in order) beside `dataset` (the first). A predict or
 importance job's `result` is its own map (§12.4).
 
-`state`: `queued` → `running` → `succeeded` | `failed` | `cancelled`, or
-`interrupted` (the server stopped while it ran: §12.4); `failed`,
-`cancelled` and `interrupted` go back to `queued` with `jobs.retry`.
-`done` and `total` count batches (`total` 0 until known); `waiting`
+`state`: `queued` → `preparing` → `running` → `succeeded` | `failed` |
+`cancelled`, or `interrupted` (the server stopped while it ran: §12.4);
+`failed`, `cancelled` and `interrupted` go back to `queued` with
+`jobs.retry`. `preparing` (P64, capability `job-preparing`): the job reads
+its model and its data; `setup_s` is the seconds so far, then (from
+`running` on) the setup's length, nil before it started; a GPU budget
+counts from `running`. `done` and `total` count `unit`s: `batches` (the
+mini-batches of a training job; `total` 0 until known), `rows` (a predict
+job) or `passes` (an importance job: 1 + groups × repeats); `waiting`
 (str) says why a queued job does not run yet (another job of the user's,
 the GPU budget, ...). `progress` is nil until the job starts. `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
 "accuracy", "val_loss", "val_accuracy" (float or nil), "converged": bool,
-"stopped": bool, "best_epoch": int}`, as the library reports them.
+"stopped": bool, "best_epoch": int, "early_stopped": bool, "target_loss":
+float}`, as the library reports them: `early_stopped` (P70) is true only
+when patience ended the run before its epochs (a run that reached them,
+having kept an earlier best epoch, is false).
 `error`: `{"code": int, "name": str, "message": str}` (§11); an
 interrupted job's is `shutting_down`. `output_model`: where the trained
 model went (§14). Finished jobs are kept for `keep_finished_hours`, across
@@ -1413,7 +1482,7 @@ models is `ttl:24` (`client_model_hours`).
   connection closes.
 * A REQUEST's payload is a frame: at most `max_frame` bytes, so a request
   of more numbers than that goes as `bin (f32)` in several requests, or as
-  a dataset.
+  a dataset; `models.predict` takes as many samples as fit (§12.5).
 * Uploads (`size`) over `max_upload_mb` MiB, a model over `max_model_mb`
   MiB: `payload_too_large`. An answer that would not fit in one frame for
   the client (`max_frame_out`): `payload_too_large` — ask for less.
@@ -1467,6 +1536,12 @@ name optional parts; in protocol 1 so far:
 | `predict-jobs` | `jobs.predict`, `jobs.output` (§12.4) |
 | `importance-jobs` | `jobs.importance` (§12.4) |
 | `gpu-release` | `keep_alive`, `server.release`, `holding` (§12.1, §12.5) |
+| `jobs-delete` | `jobs.delete`, `batches.delete` (§12.4, §12.10) |
+| `job-preparing` | the job state `preparing`, `setup_s`; predict jobs count `rows`, importance jobs `passes` (§13.3) |
+| `upload-resume` | `datasets.upload_offset`; `resume`, `offset`, `sha256` in `datasets.upload` (§8.1) |
+| `importance-outputs` | overlapping importance groups; `seeds`, `repeats`, `targets`, `target_base` in the result (§12.4) |
+| `data-windows-2` | `window.scale_range`, `scale_only`, a `scale_targets` mode per target, `rows` (§12.3) |
+| `train-curriculum` | `shuffle_files_from` in `jobs.train` (§12.4) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

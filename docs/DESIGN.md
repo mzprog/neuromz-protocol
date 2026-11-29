@@ -535,6 +535,88 @@ P62. **What a GPU holds per thread is visible.** A server that ran a
     `thread_states_busy` and `thread_states_mb`: optional fields, so older
     clients ignore them and older servers just lack them.
 
+### The remaining gaps of a study (2026-11-29, evening)
+
+P63. **Finished jobs and batches can be deleted.** A study's test runs left
+    their jobs in every listing for `keep_finished_hours` (72 h): "leave the
+    project as you found it" held for models and datasets only.
+    `jobs.delete` and `batches.delete` (capability `jobs-delete`) forget a
+    finished job, and a finished batch with its jobs. The permission is
+    cancel's, at least a trainer of the job's project: one's own jobs, a
+    project owner's every job, an admin's any; a reader none. A queued,
+    preparing or running job is `conflict` (cancel it first), and so is a
+    batch with one. Deleting is not an ABORT of anything: a job is the
+    server's, and only a finished one goes.
+
+P64. **The setup is a phase; predict and importance jobs count their own
+    work.** A job read its model and its data before its first batch — 2 s
+    of CSV parsing in the field report, 191 s for 66 files on a first run —
+    while it showed `0/?` and its GPU clock already ran. The state
+    `preparing` (capability `job-preparing`) lies between `queued` and
+    `running`, with `setup_s` (seconds so far while preparing, then the
+    setup's length) in the job object; a server's GPU budget starts at
+    `running`. A predict job's `done`/`total` are rows (`unit` `"rows"`),
+    an importance job's passes over the data (`"passes"`: 1 + groups ×
+    repeats); a training job's stay mini-batches (`"batches"`). An older
+    client shows `preparing` as a word and ignores `setup_s`. A batch's
+    `done`/`total` add up mini-batches only; `jobs.list` `total` counts the
+    jobs the filters let through.
+
+P65. **A predict request's limit is the frame.** §12.5 said "at most
+    100 000 samples per request", which a model of 4,000 inputs cannot
+    reach: 262 rows of float32 fill a 4 MiB frame. The limit is restated in
+    terms of `max_frame` (the request) and `max_frame_out` (the answer), and
+    clients split rows by them.
+
+P66. **A lost link is noticed while sending.** The heartbeat (§10) watches
+    a connection that waits; one that sends a large upload into a dead link
+    blocks in the system until its retransmissions give up — 1,088 s in the
+    field report, against the guide's "about ten seconds". The reference
+    client sets a send timeout (`SO_SNDTIMEO`, `send_stall_ms`, 10 s):
+    sending that makes no progress for that long is a lost connection, said
+    as such. Nothing on the wire changes.
+
+P67. **Uploads resume from what the server received** (capability
+    `upload-resume`). `datasets.upload` takes `resume: true`, `sha256` (the
+    whole file's, hex) and `offset`; `size` stays the whole file's and the
+    stream carries the bytes from `offset` (END's size and hash are the
+    stream's, as always). The server writes a resumable upload's bytes to a
+    file as they arrive, keyed by project, user, dataset name, SHA-256 and
+    size, so a link that goes loses nothing that arrived even before the
+    server knows the connection is gone; `datasets.upload_offset` says how
+    many bytes it holds. A resumed upload takes the file over from a
+    connection that is still open (its later DATA is refused): a client
+    that reconnects after a lost link does not wait for the server to time
+    the old one out. At END the whole file is checked against `sha256`
+    (`integrity_error` otherwise, and the bytes go). An offset beyond what
+    is held is `conflict`. The bytes are kept 24 hours. An older server
+    ignores `resume` and takes the upload whole; a client checks the
+    capability first.
+
+P68. **Importance groups may overlap; seeds and terms in the result**
+    (capability `importance-outputs`). The groups spec is the library's
+    explicit form, one group per `;` (a group may share inputs with another,
+    each is permuted on its own pass; an empty group fails the job). The
+    result adds `seeds` (repeat r's seed, `seed + r`), each group's
+    `repeats` (its increase per repeat) and `targets` (the increase of each
+    target's own loss term), and `target_base`: the terms add up to the
+    loss, so a client shows which output a group matters for. An older
+    server gives one group per input (a later group takes it).
+
+P69. **Window scalings a study can state** (capability `data-windows-2`):
+    `window.scale_range` [LO, HI] for minmax, `window.scale_only` (input
+    columns divided by the window's scale without the shift),
+    `window.scale_targets` also a list of modes, one per target column, and
+    `window.rows` (a column: only rows where it is nonzero end a window) —
+    the library's decision 207.
+
+P70. **A curriculum in one run** (capability `train-curriculum`):
+    `jobs.train` `shuffle_files_from` N keeps the listed order of
+    `datasets` for the epochs before N and shuffles from N on (it implies
+    `shuffle_files`). The training result also says `early_stopped`
+    (patience ended the run before its epochs) and `target_loss`, so a
+    client words a run that reached its epoch limit as such.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
@@ -566,7 +648,7 @@ P17. Fuzzed under sanitizers — *kept*, P36.
 
 ## Deferred
 
-TLS (P25); resumable uploads; per-model access lists
+TLS (P25); per-model access lists
 beyond projects and their roles; job types for `step`, `gradcheck` and `compare`;
 the PHP client library (`neuromz-php`: pure PHP, then a C extension with
 the same API).
