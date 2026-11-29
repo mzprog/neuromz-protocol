@@ -841,7 +841,7 @@ comes from.
 | `models.describe` | `name` | `read` | the model object (§13.1) |
 | `models.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it |
 | `models.upload` | `name`, `size`, `save`?, `overwrite`? + stream (§8.1) | `train` | `{"model": model, "created": bool}` |
-| `models.download` | `name` | `read` | download (§8.2): `{"name", "version", "size", "storage"}`, then the file |
+| `models.download` | `name`, `optimizer`? | `read` | download (§8.2): `{"name", "version", "size", "storage", "optimizer"}`, then the file |
 
 **`models.create`** builds a model the way `neuromz new` does — the same
 grammar, presets, defaults and explanation (the library's `nmz_model_new`).
@@ -885,6 +885,15 @@ reads); the server loads it to check it (`invalid_argument` if it cannot).
 `created` is false when it replaced one. Model files are the same on every
 device.
 
+**`models.download`** sends the model file. `optimizer` (bool, default
+true): false leaves the optimizer state out (SGD's velocity, Adam's
+moments) — the program's `save --no-optimizer`: a smaller file that
+predicts, tests and trains on (with a fresh optimizer). The RESPONSE's
+`optimizer` says what the file holds; a server that predates the argument
+ignores it and does not send the field, so a client that needs the slim
+file strips the state itself. Only a download with the optimizer state
+counts as a whole download for retention (`downloaded`, §14).
+
 ### 12.3 Datasets
 
 | op | arguments | permission | result |
@@ -917,7 +926,7 @@ the allowed roots, with `/` between its parts (no `..`, nothing absolute:
 | `jobs.cancel` | `id` | `train` (its owner, the project's owner) or `admin` | the job object; `conflict` if it finished |
 | `jobs.retry` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, queued again (`attempt` + 1); `conflict` unless it `failed`, was `cancelled` or `interrupted` |
 | `jobs.subscribe` | `id`, `after`? | `read` | a subscription (§9) |
-| `jobs.model` | `id` | `read` | download (§8.2) of the job's trained model, while the job is kept |
+| `jobs.model` | `id`, `optimizer`? | `read` | download (§8.2) of the job's trained model, while the job is kept; `optimizer` as in `models.download` |
 
 **`jobs.train`**: `model`, `dataset` (str, required); `validation` (str: a
 dataset used as the validation set, like `--val-file`); `device`; `save`
@@ -982,7 +991,8 @@ samples per request.
 ```
 
 `confusion[t][p]`: samples of true class `t` predicted as `p` (classifiers
-with 2–100 outputs; else nil); `perplexity` for text models.
+with 2–100 outputs; else nil — regression, where `accuracy` is nil, has
+none); `perplexity` for text models.
 
 **`models.generate`** (`read`): the program's `generate` — `prime` (str),
 `length` (int), `temperature` (float), `top_k` (int), `seed` (int ≥ 0),
@@ -1244,7 +1254,7 @@ deletes — separated by commas:
 | condition | applies to | deletes |
 |---|---|---|
 | `ttl:HOURS` | all three | after HOURS without use (a download, an inference, a job) |
-| `downloaded` | stored and client models | after a whole download of the current version (`models.download`, `jobs.model`) |
+| `downloaded` | stored and client models | after a whole download of the current version (`models.download`, `jobs.model`; with the optimizer state) |
 | `delete_after_training` | datasets | once a job trained on it and no queued or running job reads it |
 
 Nothing in use goes: a model a job holds, a dataset a job will read. The

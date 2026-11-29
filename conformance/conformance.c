@@ -987,6 +987,33 @@ static void t_model_files(void) {
     EXPECT(nmzp_get_int(head, "size", &size) && (size_t)size == file.len, "the head's size differs from the file");
     EXPECT(nmzp_get_int(head, "version", NULL), "the head has no version");
     nmzp_val_free(head);
+    { /* without the optimizer state (§12.2): a model file, no larger, and the head says so */
+        nmzp_buf slim;
+        int has = 1;
+        nmzp_buf_init(&slim);
+        head = NULL;
+        req_begin(&r, "models.download");
+        nmzp_mw_kstr(&r.w, "name", nm("xor"));
+        nmzp_mw_kbool(&r.w, "optimizer", 0);
+        EXPECT(nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &slim, &e) == 0,
+               "models.download without the optimizer: %s", e.message);
+        nmzp_buf_free(&r.b);
+        EXPECT(slim.len > 16 && !memcmp(slim.data + 1, "NMZ", 3) && slim.len <= file.len,
+               "without the optimizer: %lu bytes, not a model file no larger than %lu", (unsigned long)slim.len,
+               (unsigned long)file.len);
+        EXPECT(nmzp_get_bool(head, "optimizer", &has) && !has, "the head does not say \"optimizer\": false");
+        nmzp_val_free(head);
+        nmzp_buf_free(&slim);
+        head = NULL;
+        req_begin(&r, "models.download");
+        nmzp_mw_kstr(&r.w, "name", nm("xor"));
+        nmzp_mw_kstr(&r.w, "optimizer", "no");
+        EXPECT(nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &slim, &e) != 0 &&
+                   e.code == NMZP_E_BAD_REQUEST, "\"optimizer\": \"no\" is not bad_request");
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        nmzp_buf_free(&slim);
+    }
     EXPECT(upload_on(&g_c, "models.upload", nm("copy"), NULL, file.data, file.len, "save", 0, &rp) == 0,
            "upload under another name: %s", rp.e.message);
     {

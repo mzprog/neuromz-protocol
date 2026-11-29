@@ -469,6 +469,15 @@ P54. **Jobs outlive the server; batches add them up.** A restart used to
     `pending` and `done` would break every client for nothing; `interrupted`
     is the one new state.
 
+P55. **A download can leave the optimizer state out; the server does it.**
+    `save --no-optimizer` worked locally only. Stripping the state on the
+    server sends less over the wire (Adam's moments are twice the weights)
+    and gives the same bytes as the program's local save. It is an
+    optional argument, so older servers keep working: they ignore it, and
+    the client strips the file itself. A slim download is not a whole
+    download for retention, so `downloaded` never deletes the only copy
+    of the training state.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.

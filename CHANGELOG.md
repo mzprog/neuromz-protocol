@@ -14,6 +14,15 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### Downloads without the optimizer state — 2026-11-29
+
+- **`models.download` and `jobs.model` take `optimizer`** (bool, default
+  true; §12.2, P55): false sends the model without its optimizer state,
+  and the RESPONSE's `optimizer` says what the file holds. Only a
+  download with the state is a whole download for retention.
+- **`models.test`'s `confusion` is nil for regression** (§12.5): a
+  confusion matrix is for classifiers, where `accuracy` is defined.
+
 ### Users, projects, settings, paging, a heartbeat, persistent jobs — 2026-11-29
 
 - **Password logins** (§5.5, §6.2, P48): HELLO with `"auth": "password"`
