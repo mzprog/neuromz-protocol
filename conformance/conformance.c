@@ -1495,6 +1495,9 @@ static void t_idle(void) {
     if (!session(&c)) return;
     EXPECT(expect_error_on(&c, 0, "timeout", 1), "an idle connection (idle_timeout %lld s): %s", g_idle, g_why);
     nmzp_client_close(&c);
+    /* the main connection idled as long: the server times it out too, but checks each connection on its
+     * own second, so it may close it just after this one, under the next request. Start it again */
+    nmzp_client_close(&g_c);
 }
 
 static void t_cleanup(void) {
