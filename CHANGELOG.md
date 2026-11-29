@@ -14,6 +14,29 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### Datasets in binary, columns, windows, several files, predict and importance jobs, the GPU's release — 2026-11-29
+
+- **`.nmzd`** (§13.8, P56): a binary table (float32 rows, shape, column
+  names, CRC); `datasets.upload` takes `format` `"nmzd"`; servers parse a
+  CSV once and keep it (capability `datasets-nmzd`).
+- **Columns and windows** (§12.3, P57, P58): `inputs` and `targets` (index,
+  `A-B`, name, `NAME..NAME`) and `window` (`size`, `stride`, `horizon`,
+  `series`, `scale` `minmax`/`zscore`/`last`, `scale_columns`, `scale_ref`,
+  `scale_targets`) on `jobs.train`, `jobs.predict`, `jobs.importance` and
+  `models.test` (capabilities `data-columns`, `data-windows`).
+- **`jobs.train`** takes `datasets` (one run over several, P59),
+  `shuffle_files`, `seed`, `normalize_from`, `normalize_groups`, and the
+  option `lr_steps` (capability `train-datasets`).
+- **`jobs.predict`, `jobs.output`, `jobs.importance`** (P59); the job
+  object's `type` and `datasets`.
+- **`keep_alive`, `server.release`, `holding`** (§12.1, §12.5, P60;
+  capability `gpu-release`).
+- **Connecting** (P61): the reason a connection could not be made and
+  what to check, `connect_timeout_ms` (10 s) apart from the reply
+  timeout, `TCP_KEEPCNT` 3 on Windows where the system takes it.
+- Conformance: a part for each; vectors `payload-request-train-datasets`,
+  `-predict`, `-importance`.
+
 ### Downloads without the optimizer state — 2026-11-29
 
 - **`models.download` and `jobs.model` take `optimizer`** (bool, default

@@ -478,6 +478,52 @@ P55. **A download can leave the optimizer state out; the server does it.**
     download for retention, so `downloaded` never deletes the only copy
     of the training state.
 
+P56. **Datasets in binary, parsed once.** The field report's server spent
+    2.4 s of every 3 s call reading 70 MB of CSV again (0.03 s trained). A
+    `.nmzd` (§13.8) is the table a CSV becomes: float32 rows, the shape, the
+    column names and a CRC, with a magic like `.nmz`'s. A server keeps a
+    parsed copy of each CSV by content hash; a client may send `.nmzd`
+    itself (the program's `pack`). It is float32 and nothing else: the
+    numbers a CSV reader would make, no compression — the text it replaces
+    was 2–3 times larger, and the time was in parsing, not in bytes.
+
+P57. **Columns by name, not by position.** One file, many experiments: an
+    input layout or a target set no longer needs a copy of the data.
+    The grammar (index, `A-B`, name, `NAME..NAME`) reads like the
+    program's `--inputs open..close`; the old split stays the default, so
+    every request of 1.0 means what it meant.
+
+P58. **Windows are cut on the server.** A 500-row window per CSV row puts
+    each bar in the file ~60 times; a series uploaded once, and `window`
+    on the job, sends each bar once (the field report: 4.8 GB → ~80 MB).
+    The common per-window scalings are named (`minmax`, `zscore`, `last`)
+    so the server can apply them; a `series` column keeps windows inside
+    one symbol.
+
+P59. **Several datasets in one run; predict and importance are jobs.** A
+    run over monthly files was 66 calls an epoch, each with its own
+    schedule and no early stopping across them: `datasets` makes it one
+    job with one schedule, validation and patience. Evaluating a million
+    rows was a round trip per row (0.21 s): `jobs.predict` runs them where
+    the model is, on its GPU, and `jobs.output` downloads the rows like a
+    model file. Importance is a job too (it may take minutes). The job's
+    `type` says which; the queue, limits and devices are the same.
+
+P60. **The GPU is given back when idle, as Ollama does.** A server that
+    keeps the CUDA context, cuBLAS handles and buffers forever holds
+    hundreds of MiB of a shared card. `gpu_idle_release_minutes` (default
+    5) releases them; `keep_alive` on a request keeps them for a series of
+    jobs; `server.release` does it now; `holding` says what is held,
+    without starting the device to say it.
+
+P61. **A connection that cannot be made says why.** The field report saw
+    `Operation now in progress` (errno after a non-blocking connect) and
+    waited the reply timeout to learn that a host was down. The client
+    reports the socket's own error or that nothing answered within its
+    connect timeout (10 s, its own), with what to check. On Windows the
+    keepalive probe count is set to P53's 3 where the system takes
+    `TCP_KEEPCNT` (Windows 10 1703 and later); older systems keep 10.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
@@ -518,15 +564,5 @@ the same API).
 
 For the performance and polish phase:
 
-- **Windows keepalive probe count** (P53). `nmzp_keepalive` in `sock.c`
-  sets the idle time and interval through `SIO_KEEPALIVE_VALS`, which has
-  no count, so Windows keeps its default of 10 probes against P53's 3. A
-  dead peer that neither side writes to is found after about 60 s (10 s
-  idle + 10 × 5 s) instead of about 25 s on Linux and macOS. The
-  heartbeat still finds it after 10 s while a client waits for a reply;
-  what depends on keepalive alone — an idle connection, and the server
-  noticing a client that vanished — takes the longer time. Current Windows builds (Windows 10
-  1703 and later) accept `TCP_KEEPCNT` (and `TCP_KEEPIDLE`,
-  `TCP_KEEPINTVL`) through `setsockopt`, so the portability layer can set
-  the count there too, keeping `SIO_KEEPALIVE_VALS` for older systems.
-  Re-verify on Windows when it changes.
+- **Windows keepalive probe count** (P53): done in P61 — `TCP_KEEPCNT` 3
+  where the system takes it; to verify on Windows.

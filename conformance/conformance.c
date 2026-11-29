@@ -1510,7 +1510,7 @@ static void put_le32(nmzp_buf *b, uint32_t v) {
     nmzp_buf_add(b, x, 4);
 }
 
-/* .nmzd (PROTOCOL §13.4): XOR as a, b, y */
+/* .nmzd (PROTOCOL §13.8): XOR as a, b, y */
 static void xor_nmzd(nmzp_buf *b) {
     static const unsigned char magic[8] = {0x89, 'N', 'M', 'Z', 'D', '\r', '\n', 0x1a};
     static const float v[12] = {0, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0};

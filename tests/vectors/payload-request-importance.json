@@ -1,0 +1,1 @@
+{"name": "payload-request-importance", "group": "payload", "size": 95, "canonical": true, "note": "jobs.importance with named groups", "value": {"map": [["op", "jobs.importance"], ["model", "zz"], ["dataset", "holdout"], ["groups", "ohlc=open..close;extras=atr"], ["repeats", {"int": "5"}], ["seed", {"int": "1"}]]}}

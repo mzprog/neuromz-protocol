@@ -1,0 +1,1 @@
+{"name": "payload-request-predict", "group": "payload", "size": 77, "canonical": true, "note": "jobs.predict: every row's predictions, with the targets", "value": {"map": [["op", "jobs.predict"], ["model", "zz"], ["dataset", "holdout"], ["with_targets", true], ["limit", {"int": "1000"}], ["device", "cuda"]]}}

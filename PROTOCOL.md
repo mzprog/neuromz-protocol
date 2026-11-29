@@ -799,6 +799,7 @@ used (`"device"`).
 | `health` | — | any | `{"status": "ok", "protocol": "1.0"}` |
 | `server.info` | — | any | `{"name", "version", "protocol", "library", "started": int, "uptime_s": int, "session", "mode": str, "user": {"name", "permissions": [str], "auth": str, "token": str\|nil, "project": str, "admin": bool}}` (`mode`: `tokens`, `users`, `both` or `none`) |
 | `server.capabilities` | — | any | below |
+| `server.release` | — | `admin` | `{"freed_mb": float, "held_mb": float, "context_released": bool}`: the GPU's memory given back now (P60); `conflict` while a job or request computes on it, `unavailable` without a usable GPU |
 
 `server.capabilities`, enough to choose a device, a batch size and a save
 policy before sending work:
@@ -811,7 +812,9 @@ policy before sending work:
    {"name": "cpu", "available": true, "device": "host CPU (6 threads)", "threads": 6},
    {"name": "cuda", "available": true, "device": "NVIDIA GeForce GTX 1660 Ti",
     "compute_capability": "7.5", "memory_total_mb": 6144, "memory_free_mb": 5120,
-    "memory_limit_mb": 4096, "memory_used_mb": 0.0, "memory_peak_mb": 0.0, "jobs_running": 0}],
+    "memory_limit_mb": 4096, "memory_used_mb": 0.0, "memory_peak_mb": 0.0, "jobs_running": 0,
+    "holding": {"released": false, "idle_release_minutes": 5, "in_use": 0, "idle_s": 42.0,
+                "release_in_s": 258.0, "keep_alive_s": nil, "released_mb_total": 0.0}}],
  "default_device": "cuda",
  "presets": [{"name": "mnist-cnn", "summary": "small convolutional network for MNIST digits", "input": "1x28x28"}],
  "save": {"default": "server", "allowed": ["server", "client"]},
@@ -821,12 +824,19 @@ policy before sending work:
             "idle_timeout_s": 300, "max_connections": 64, "heartbeat_s": 5, "gpu_minutes_per_day": 0},
  "settings": {"project": "alice", "values": {...the settings in force for the caller, as settings.show (§12.9)...}},
  "trace": {"enabled": true, "max_events": 2000},
- "dataset_formats": ["csv", "text", "idx-images", "idx-labels"],
+ "dataset_formats": ["csv", "nmzd", "text", "idx-images", "idx-labels"],
  "capabilities": ["events", "generate", "trace", "server-paths", "f32", "paging", "heartbeat", "settings",
-                  "retention", "persistent-jobs", "batches", "users", "projects", "api-tokens"]}
+                  "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
+                  "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "users", "projects", "api-tokens"]}
 ```
 
-An unavailable backend has `"available": false` and `"reason": str`.
+An unavailable backend has `"available": false` and `"reason": str`. A
+usable GPU has `holding` (P60): whether the server has given its memory
+back (`released`: then the memory figures are the last ones seen before
+the release, `memory_free_mb` is nil, and nothing on the GPU was started
+to answer), how many jobs or requests use it, how long it has been idle
+and when it will be released (nil with `idle_release_minutes` 0), and
+for how long a `keep_alive` keeps it.
 `memory_*` are MiB (`memory_used_mb` and `memory_peak_mb` are `float`).
 `limits` are the server's own (the system level of §12.9); `settings` are
 what applies to the caller in its default project, each with the level it
@@ -905,11 +915,51 @@ counts as a whole download for retention (`downloaded`, §14).
 | `datasets.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; a registered path is forgotten, the file stays; `conflict` while a queued or running job reads it |
 
 `format`: `"csv"` (numbers, the first columns inputs, the rest targets; a
-text last column is a class label), `"text"` (UTF-8: names one per line,
-or running text), `"idx-images"` and `"idx-labels"` (the MNIST files).
+text last column is a class label), `"nmzd"` (the binary table of §13.8:
+checked whole, its CRC included, before it is stored: `invalid_argument`
+otherwise), `"text"` (UTF-8: names one per line, or running text),
+`"idx-images"` and `"idx-labels"` (the MNIST files).
 `labels` names the `idx-labels` dataset that goes with an `idx-images`
 one. The dataset's `sha256` lets a client skip uploading a file the server
 already has.
+
+**Parsed once** (P56). A server keeps a `csv` dataset, once a job has
+read it, as a table in binary (its own cache, by the content's SHA-256):
+later jobs on it do not parse the text again. Nothing in the protocol
+changes; it is why a call on a known dataset starts at once.
+
+**Choosing columns and windows** (P57, P58: capabilities `data-columns`,
+`data-windows`). `jobs.train`, `jobs.predict`, `jobs.importance` and
+`models.test` take, for `csv` and `nmzd` datasets:
+
+* `inputs`, `targets` (str): column lists. An item is an index (0-based),
+  a range `A-B` of indices (both included), a column name, or a range of
+  names `NAME..NAME`; items are separated by `,`. With one of them, the
+  other is every remaining column. Names need a header (a `csv` whose
+  first row names the columns, or any `nmzd`). A single target column of
+  class labels is one-hot encoded; labels elsewhere are
+  `invalid_argument`. Without them the split is as before: the model's
+  input size of first columns, then the targets.
+* `window` (map): samples cut from a series, one row per time step.
+  `size` (int ≥ 1, required): rows per window; `stride` (int ≥ 1,
+  default 1): rows between window starts; `horizon` (int ≥ 0, default 0):
+  the targets are those of the row `horizon` rows after the window's last;
+  `series` (str, a column): a window never crosses a change of its value
+  (a symbol); `scale` (str): `none` (default), `minmax` ((x − min) / (max
+  − min)), `zscore` ((x − mean) / sd) or `last` (x / ref − 1, ref = the
+  `scale_ref` column at the window's last row, default the last scale
+  column), with statistics shared by the `scale_columns` (a column list,
+  default every input column) over the window's rows; `scale_targets`
+  (str): `none` (default), `same` (as the inputs) or `diff` (the scale
+  without the offset, for targets that are differences). A sample is the
+  window's input columns, `[size, inputs]` row after row. A window
+  dataset larger than the server's `max_dataset_memory_mb` is
+  `invalid_argument`.
+
+Errors in a list (an unknown name, a range out of bounds) fail the job
+with `invalid_argument`; a value of the wrong type is `bad_request` when
+the request is checked. Data errors name the dataset, not a file of the
+server's: the client puts its own file's name back.
 
 `datasets.register` names a file that is already on the server, if the
 server's configuration allows its directory: `path` is relative to one of
@@ -927,15 +977,33 @@ the allowed roots, with `/` between its parts (no `..`, nothing absolute:
 | `jobs.retry` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, queued again (`attempt` + 1); `conflict` unless it `failed`, was `cancelled` or `interrupted` |
 | `jobs.subscribe` | `id`, `after`? | `read` | a subscription (§9) |
 | `jobs.model` | `id`, `optimizer`? | `read` | download (§8.2) of the job's trained model, while the job is kept; `optimizer` as in `models.download` |
+| `jobs.predict` | below | `read` | the job object, `type` `predict` (P59) |
+| `jobs.importance` | below | `read` | the job object, `type` `importance` (P59) |
+| `jobs.output` | `id` | `read` | download (§8.2) of a succeeded predict job's rows: `{"name": id, "version": 0, "size", "storage": "job"}`, then the CSV; `not_found` for other jobs, `conflict` before it succeeded |
 
-**`jobs.train`**: `model`, `dataset` (str, required); `validation` (str: a
+**`jobs.train`**: `model`, `dataset` (str, required) **or** `datasets`
+(array of 1–10000 dataset names, capability `train-datasets`: one run
+over all of them, P59; both together are `bad_request`); `validation` (str: a
 dataset used as the validation set, like `--val-file`); `device`; `save`
 (§14); `options` (map, §12.2) **or** `args` (array of str: the program's
 option arguments, `["--epochs", "5", "--lr", "0.01"]`); `limit` (int: train
 on the first N samples); `header` (bool, CSV: whether the first line is a
 header; detected without it). Options override the model's stored
-training configuration for this run; `batch` (str: a batch of the same
-project, §12.10). The job is queued and run by one of the server's
+training configuration for this run (`lr_steps`, `"1e-3x3,3e-4x3,1e-4"`,
+is a learning rate for each run of epochs); `batch` (str: a batch of the
+same project, §12.10); `inputs`, `targets`, `window` (§12.3);
+`keep_alive` (§12.5). With `datasets` (capability `train-datasets`):
+`shuffle_files` (bool, default false: the datasets in the order given
+each epoch; true: a new order every epoch), `seed` (int ≥ 0: that
+order's generator); `normalize_from` (str: a dataset the model's input
+normalization is fitted on before the run, instead of the training data)
+and `normalize_groups` (`"feature"`: one statistic per input value;
+`"channel"`: one per channel, the default) apply to any run. A run over
+several datasets has one learning-rate schedule, one validation (the
+`validation` dataset, or the last `val` fraction of each) and one early
+stopping (`patience`) over the whole run, and keeps the best epoch's
+weights; losses are over all datasets, weighted by their samples. The
+job is queued and run by one of the server's
 workers: `queue_full` when the server's, the project's or the user's
 queue is full, `invalid_argument` for more epochs than `max_epochs`
 allows, `unavailable` when the requested device cannot be used,
@@ -954,6 +1022,34 @@ gives what the first would have — or left `interrupted` for
 batch without writing anything, so that they can resume. Each run of a
 job counts in `attempt`.
 
+**`jobs.predict`** (P59): `model`, `dataset` (str, required); `with_targets`
+(bool, default false: the dataset's targets beside the predictions, and
+`loss` and `accuracy` in the result: the program's `test --out`); `limit`,
+`header`, `inputs`, `targets`, `window` (§12.3), `device`, `keep_alive`,
+`batch`. The dataset may hold inputs only. Its result is
+`{"rows": int, "outputs": int, "with_targets": bool, "size": int, "loss"?,
+"accuracy"?}`; `jobs.output` downloads its rows: a header line
+(`out0`, `out1`, ...; `p_CLASS` for a classifier; `mean0`, ..., `sd0`, ...
+for a Gaussian NLL; then `target0`, ...), and a line per row, every
+number written with 9 significant digits (`%.9g`), which reads back as the
+same `float32`.
+
+**`jobs.importance`** (P59): `model`, `dataset` (required); `groups` (str:
+`inputs` (default), `features`, `ages[:N]` or `NAME=COLS;NAME=COLS`, the
+library's `nmz_importance_groups`); `repeats` (1–1000, default 5), `seed`,
+`limit`, `header`, `inputs`, `targets`, `window`, `device`. Result:
+`{"samples", "repeats", "base_loss", "scale_ratio", "groups": [{"name",
+"inputs", "delta", "ci95", "weight_rms"}]}`, the groups in the order of
+the spec: `delta` is the mean loss increase when the group's columns are
+shuffled between the samples, `ci95` the half-width of its 95% interval,
+`weight_rms` the first layer's weights over the group (nil when not
+known), `scale_ratio` how far apart the inputs' scales are (the weights
+compare only near 1).
+
+Predict and importance jobs read the model and never write it: they wait
+in the same queue, within the same limits and devices, and hold no
+claim on the model.
+
 **`jobs.cancel`**: a queued job is cancelled at once; a running one stops
 after its current batch (the model keeps the weights of the batches
 already done only when `save` writes them, §14).
@@ -961,6 +1057,14 @@ already done only when `save` writes them, §14).
 ### 12.5 Inference
 
 Synchronous: the answer is the RESPONSE.
+
+**`keep_alive`** (P60, capability `gpu-release`) on `models.predict`,
+`models.test`, `models.generate` and every job: how long the server keeps
+its GPU loaded after the request or job ends (int seconds, or a str
+`"30s"`, `"10m"`, `"2h"`; `-1` = as long as allowed). A server gives the
+GPU back after `gpu_idle_release_minutes` without GPU work; `keep_alive`
+postpones that, up to the setting `max_keep_alive_minutes` (§12.9; more is
+`invalid_argument`). A value that is no duration is `bad_request`.
 
 **`models.predict`** (`read`): `name`, `device`?, and one of
 
@@ -983,7 +1087,7 @@ of the same shape, or nil) the dataset sample's target. At most 100 000
 samples per request.
 
 **`models.test`** (`read`): `name`, `dataset` (required), `limit` (int),
-`header` (bool), `device`?.
+`header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?.
 
 ```
 {"dataset": "iris", "samples": 150, "loss": 0.105, "accuracy": 0.973, "perplexity": nil,
@@ -1169,6 +1273,10 @@ path). `sha256` is lowercase hexadecimal.
  "result": nil, "error": nil, "output_model": nil, "gpu_memory_peak_mb": nil}
 ```
 
+`type`: `train`, `predict` or `importance` (P59). A multi-dataset run has
+`datasets` (the names, in order) beside `dataset` (the first). A predict or
+importance job's `result` is its own map (§12.4).
+
 `state`: `queued` → `running` → `succeeded` | `failed` | `cancelled`, or
 `interrupted` (the server stopped while it ran: §12.4); `failed`,
 `cancelled` and `interrupted` go back to `queued` with `jobs.retry`.
@@ -1220,6 +1328,35 @@ counts jobs that have not started, whose batches are not known yet.
 ```
 
 `default` is true for the caller's default project; `usage` is bytes.
+
+### 13.8 Binary datasets (`.nmzd`)
+
+A table of float32 numbers with its shape and column names (P56): what
+the program's `pack` writes and `datasets.upload` takes with `format`
+`"nmzd"`. Little-endian throughout; a string is u32 length + bytes
+(UTF-8, at most 4096 bytes, no NUL).
+
+| offset | bytes | field |
+|---|---|---|
+| 0 | 8 | magic `89 4E 4D 5A 44 0D 0A 1A` (`\x89NMZD\r\n\x1a`) |
+| 8 | 4 | u32 version = 1 |
+| 12 | 4 | u32 flags: bit 0 = the first row is a CSV's first row not yet decided (a header or data); other bits 0 |
+| 16 | 8 | u64 rows (1 .. 2^31 − 1) |
+| 24 | 4 | u32 columns (1 .. 1 000 000) |
+| 28 | 4 | u32 dtype = 1 (float32) |
+| 32 | … | per column: string name, u32 class count C (0 = numbers, at most 10 000), C × string class name |
+| … | 4 | u32 section count S (at most 64), then S × (string tag, u32 length, bytes): unknown tags are skipped |
+| … | rows × columns × 4 | the values, row after row, IEEE-754 binary32; a column with classes holds class ids 0 .. C − 1 |
+| end | 4 | u32 CRC-32 (IEEE, reflected 0xEDB88320) of every byte before |
+
+The sections a server's own cache writes (flag bit 0) keep what deciding
+the header later needs: `row0` (a string per column: the first row's
+text), `csv_lines` (u32 per row: its line in the CSV), `csv_bad` (per
+column: u32 the line of the first field that is no number, u32 the line
+of the first empty label, string its text). A `.nmzd` sent by a client
+has flag 0 and its header decided. The values of the CSV reader (§12.3:
+what `strtod` reads, finite and within ±3·10^38) and of a `.nmzd` are the
+same floats.
 
 ## 14. Where models are kept (`save`)
 
@@ -1316,12 +1453,21 @@ name optional parts; in protocol 1 so far:
 | `retention` | retention policies; client models survive restarts (§14) |
 | `persistent-jobs` | jobs survive restarts; `interrupted`, `jobs.retry` (§12.4) |
 | `batches` | `batches.*`, `"batch"` in `jobs.train` (§12.10) |
+| `datasets-nmzd` | `format` `"nmzd"` (§13.8); datasets parsed once (§12.3) |
+| `data-columns` | `inputs`, `targets` (§12.3) |
+| `data-windows` | `window` (§12.3) |
+| `train-datasets` | `datasets`, `shuffle_files`, `seed`, `normalize_from`, `normalize_groups` in `jobs.train` (§12.4) |
+| `predict-jobs` | `jobs.predict`, `jobs.output` (§12.4) |
+| `importance-jobs` | `jobs.importance` (§12.4) |
+| `gpu-release` | `keep_alive`, `server.release`, `holding` (§12.1, §12.5) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |
 
-A server with a tokens file only has the first ten and the one project
-`"default"`; a server with accounts has all of them.
+A server with a tokens file has every one but the last three and the one
+project `"default"`; a server with accounts has all of them. A client
+checks the capability before it sends an argument a server may not know:
+an older server would ignore it, or refuse the operation.
 
 ### 16.2 TLS, later
 
@@ -1347,6 +1493,8 @@ payload as JSON with `bin` as hexadecimal, or the reason it is invalid).
 * `frame`: whole frames — every frame type, a greeting, a hello with its
   proof computed from a test token, a welcome, requests, a stream with its
   END, an error, and invalid frames;
+* `payload-request-train-datasets`, `payload-request-predict`,
+  `payload-request-importance`: the requests of P56–P60;
 * `auth.json`: the key, key id and proofs for a test token and nonces,
   and HMAC-SHA256 checks (RFC 4231); the password login of a test user
   (salt, iterations, SaltedPassword, ClientKey, StoredKey, ServerKey and
