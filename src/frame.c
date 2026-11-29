@@ -40,6 +40,8 @@ const char *nmzp_frame_name(int type) {
     case NMZP_GREETING: return "GREETING";
     case NMZP_HELLO: return "HELLO";
     case NMZP_WELCOME: return "WELCOME";
+    case NMZP_CHALLENGE: return "CHALLENGE";
+    case NMZP_PROOF: return "PROOF";
     case NMZP_REQUEST: return "REQUEST";
     case NMZP_RESPONSE: return "RESPONSE";
     case NMZP_ERROR: return "ERROR";
@@ -111,6 +113,7 @@ static const struct {
                 {NMZP_E_TOO_MANY_CONNECTIONS, "too_many_connections"},
                 {NMZP_E_SHUTTING_DOWN, "shutting_down"},
                 {NMZP_E_UNAUTHORIZED, "unauthorized"},
+                {NMZP_E_TOO_MANY_FAILURES, "too_many_failures"},
                 {NMZP_E_BAD_REQUEST, "bad_request"},
                 {NMZP_E_UNKNOWN_OPERATION, "unknown_operation"},
                 {NMZP_E_INVALID_NAME, "invalid_name"},
@@ -125,6 +128,7 @@ static const struct {
                 {NMZP_E_CONFLICT, "conflict"},
                 {NMZP_E_QUEUE_FULL, "queue_full"},
                 {NMZP_E_QUOTA_EXCEEDED, "quota_exceeded"},
+                {NMZP_E_BUDGET_EXCEEDED, "budget_exceeded"},
                 {NMZP_E_INTERNAL, "internal"},
                 {NMZP_E_UNAVAILABLE, "unavailable"},
                 {NMZP_E_OUT_OF_MEMORY, "out_of_memory"},

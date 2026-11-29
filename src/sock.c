@@ -23,6 +23,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <mstcpip.h> /* SIO_KEEPALIVE_VALS */
 typedef SOCKET sys_socket;
 #define SYS_BAD INVALID_SOCKET
 #define CLOSE closesocket
@@ -92,6 +93,36 @@ static void no_sigpipe(sys_socket s) {
 static void no_delay(sys_socket s) {
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+}
+
+/* §10: TCP keepalive, so a dead peer shows even when neither side sends */
+int nmzp_keepalive(nmzp_socket ns, int idle_s, int interval_s, int count) {
+    sys_socket s = sys(ns);
+#if defined(_WIN32)
+    struct tcp_keepalive ka; /* the count is the system's (10 since Vista) */
+    DWORD got = 0;
+    (void)count;
+    ka.onoff = 1;
+    ka.keepalivetime = (ULONG)idle_s * 1000u;
+    ka.keepaliveinterval = (ULONG)interval_s * 1000u;
+    return WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof ka, NULL, 0, &got, NULL, NULL) == 0 ? 0 : -1;
+#else
+    int one = 1, r;
+    r = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#if defined(TCP_KEEPIDLE)
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle_s, sizeof idle_s);
+#elif defined(TCP_KEEPALIVE) /* macOS */
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &idle_s, sizeof idle_s);
+#endif
+#if defined(TCP_KEEPINTVL)
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &interval_s, sizeof interval_s);
+#endif
+#if defined(TCP_KEEPCNT)
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof count);
+#endif
+    (void)idle_s, (void)interval_s, (void)count;
+    return r == 0 ? 0 : -1;
+#endif
 }
 
 /* wait until s is readable (want_write = 0) or writable: 1 ready, 0 timeout, -1 error */
@@ -184,6 +215,7 @@ nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, 
         if (r == 0) {
             set_blocking(s, 1);
             no_delay(s);
+            nmzp_keepalive((nmzp_socket)s, 10, 5, 3);
             break;
         }
         CLOSE(s);
@@ -271,6 +303,7 @@ nmzp_socket nmzp_accept(nmzp_socket ls, int timeout_ms, int *timed_out, char *pe
     }
     no_sigpipe(c);
     no_delay(c);
+    nmzp_keepalive((nmzp_socket)c, 10, 5, 3);
     if (peer && peern) {
         char host[64] = "?";
         int port = 0;

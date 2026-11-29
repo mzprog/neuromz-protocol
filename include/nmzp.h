@@ -163,6 +163,8 @@ enum {
     NMZP_GREETING = 0x01,
     NMZP_HELLO = 0x02,
     NMZP_WELCOME = 0x03,
+    NMZP_CHALLENGE = 0x05, /* password login: the salt and iterations (§5.5) */
+    NMZP_PROOF = 0x06,     /* password login: the client's proof (§5.5) */
     NMZP_REQUEST = 0x10,
     NMZP_RESPONSE = 0x11,
     NMZP_ERROR = 0x12,
@@ -210,6 +212,7 @@ enum {
     NMZP_E_TOO_MANY_CONNECTIONS = 106,
     NMZP_E_SHUTTING_DOWN = 107,
     NMZP_E_UNAUTHORIZED = 108,
+    NMZP_E_TOO_MANY_FAILURES = 109,
     NMZP_E_BAD_REQUEST = 200,
     NMZP_E_UNKNOWN_OPERATION = 201,
     NMZP_E_INVALID_NAME = 202,
@@ -224,6 +227,7 @@ enum {
     NMZP_E_CONFLICT = 401,
     NMZP_E_QUEUE_FULL = 402,
     NMZP_E_QUOTA_EXCEEDED = 403,
+    NMZP_E_BUDGET_EXCEEDED = 404,
     NMZP_E_INTERNAL = 500,
     NMZP_E_UNAVAILABLE = 501,
     NMZP_E_OUT_OF_MEMORY = 502,
@@ -267,13 +271,48 @@ void nmzp_auth_key_id(const unsigned char key[32], unsigned char id[8]);
 void nmzp_auth_proof(const unsigned char key[32], int server, const unsigned char ns[32], const unsigned char nc[32],
                      unsigned char out[32]);
 
+/* §6.2: passwords. PBKDF2-HMAC-SHA256 (RFC 8018) of the password (its UTF-8
+ * bytes, not normalised) with the salt; from it, as in SCRAM (RFC 5802):
+ * ClientKey = HMAC(SP, "neuromz client key"), StoredKey = SHA-256(ClientKey),
+ * ServerKey = HMAC(SP, "neuromz server key"). The server keeps StoredKey and
+ * ServerKey (the verifier), never the password or ClientKey. */
+#define NMZP_PW_MIN_ITERATIONS 4096UL     /* a client refuses fewer (RFC 7677's minimum) */
+#define NMZP_PW_MAX_ITERATIONS 10000000UL /* ... and more */
+#define NMZP_PW_SALT_MIN 16
+#define NMZP_PW_SALT_MAX 64
+typedef struct nmzp_pw_key {
+    unsigned char client_key[32], stored_key[32], server_key[32];
+} nmzp_pw_key;
+
+void nmzp_pbkdf2_sha256(const void *password, size_t pn, const void *salt, size_t sn, unsigned long iterations,
+                        unsigned char *out, size_t outn);
+void nmzp_pw_keys(const char *password, size_t pn, const unsigned char *salt, size_t sn, unsigned long iterations,
+                  nmzp_pw_key *k);
+/* AuthMessage = "neuromz password" || Ns || Nc || u8 salt length || salt || u32 le iterations || user;
+ * proof_c = ClientKey ^ HMAC(StoredKey, AuthMessage); proof_s = HMAC(ServerKey, AuthMessage) */
+void nmzp_pw_proof(const nmzp_pw_key *k, const unsigned char ns[32], const unsigned char nc[32], const unsigned char *salt,
+                   size_t sn, unsigned long iterations, const char *user, unsigned char proof[32]);
+void nmzp_pw_server_proof(const unsigned char server_key[32], const unsigned char ns[32], const unsigned char nc[32],
+                          const unsigned char *salt, size_t sn, unsigned long iterations, const char *user,
+                          unsigned char out[32]);
+/* the server's check of proof_c against StoredKey, in constant time: 1 = right */
+int nmzp_pw_check(const unsigned char stored_key[32], const unsigned char ns[32], const unsigned char nc[32],
+                  const unsigned char *salt, size_t sn, unsigned long iterations, const char *user,
+                  const unsigned char proof[32]);
+
 /* ------------------------------------------------------------ sockets */
 
 /* nmzp_socket: an intptr_t (declared with the frames above) */
 #define NMZP_NO_SOCKET ((nmzp_socket)-1)
 
 int nmzp_net_init(void); /* once per process (Winsock); 0 = ok */
+/* Connect (TCP keepalive on, §10). */
 nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, size_t errn);
+/* TCP keepalive on s: probes after idle_s seconds of silence, every
+ * interval_s, count of them unanswered = the connection is dead. 0 = set
+ * (as far as the system allows). nmzp_connect and nmzp_accept call it with
+ * 10, 5, 3. */
+int nmzp_keepalive(nmzp_socket s, int idle_s, int interval_s, int count);
 /* Listen on bind:port (port 0 = any free port, *bound tells which). */
 nmzp_socket nmzp_listen(const char *bind, int port, int backlog, int *bound, char *err, size_t errn);
 /* Wait up to timeout_ms for a connection: the socket, or NMZP_NO_SOCKET
@@ -300,6 +339,8 @@ typedef struct nmzp_error {
     int code;
     char name[40];
     char message[1024];
+    char job[24];       /* details.job: the job the error is about ("" = none) */
+    long retry_after_s; /* details.retry_after_s (too_many_failures): 0 = not given */
 } nmzp_error;
 
 typedef struct nmzp_frame {
@@ -312,16 +353,25 @@ typedef struct nmzp_client {
     char host[256];
     int port;
     char token[512];   /* "" = no token */
+    char login[65];    /* password login (§5.5): the user name; "" = none */
+    char password[512]; /* ... and its password (kept for reconnecting; nmzp_client_close keeps it) */
+    char project[65];  /* "project" for nmzp_req_* requests; "" = the user's default */
     char name[64];     /* the client program, for the server's log */
     char version[32];
     int timeout_ms;    /* connect, the handshake, and each wait for a frame (default 30000) */
     int allow_no_auth; /* accept a server without authentication though a token is set */
     int max_frame_in;  /* announced in HELLO (0: the server's) */
+    int ping_ms;       /* §10 heartbeat: PING after this much silence while waiting (default 2000; 0 = off) */
+    int lost_ms;       /* ... and the connection is lost after this much (default 10000) */
     /* from the handshake */
     int connected, major, minor;
     char server[64], server_version[32], user[64], session[32];
     char permissions[64];   /* "read,train" */
-    char capabilities[256]; /* "events,generate,..." */
+    char capabilities[512]; /* "events,generate,..." */
+    char auth_methods[64];  /* the greeting's: "hmac-sha256,password" */
+    char auth_used[16];     /* "hmac-sha256", "password", "none" */
+    char default_project[65]; /* WELCOME's "project" */
+    int heartbeat_s;        /* WELCOME's "heartbeat_s" (0: the server did not say) */
     uint32_t max_frame;     /* the limit for what we send */
     uint32_t max_frame_out; /* the limit the server keeps to */
     uint32_t max_inflight, idle_timeout;
@@ -331,9 +381,19 @@ typedef struct nmzp_client {
     uint32_t next_id;
     nmzp_buf rx;
     char err[600]; /* why the last call failed (also in its nmzp_error) */
+    /* password keys of the last login (salt, iterations), so reconnecting does not run PBKDF2 again */
+    unsigned char pw_salt[NMZP_PW_SALT_MAX];
+    size_t pw_salt_n;
+    unsigned long pw_iterations;
+    nmzp_pw_key pw_key;
+    double last_rx, last_ping; /* when the last bytes arrived, the last PING went (the heartbeat's clock) */
 } nmzp_client;
 
 void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *token);
+/* password login instead of a token (§5.5): copies both; "" clears */
+void nmzp_client_login(nmzp_client *c, const char *user, const char *password);
+/* 1 = the greeting (or server.capabilities) named this capability */
+int nmzp_client_has(const nmzp_client *c, const char *capability);
 /* connect and do the handshake: 0 = ok; -1 = failed (c->err; e, if given, gets the server's ERROR) */
 int nmzp_client_connect(nmzp_client *c, nmzp_error *e);
 void nmzp_client_close(nmzp_client *c);

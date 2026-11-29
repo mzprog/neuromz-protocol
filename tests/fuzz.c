@@ -56,6 +56,18 @@ static void one(const unsigned char *data, size_t n) {
         size_t used;
         int code = 0, r = nmzp_frame_next(data + at, n - at, guard % 2 ? 65536u : 64u, &h, &p, &used, &code);
         if (r != 1) break;
+        if (h.type == NMZP_CHALLENGE || h.type == NMZP_PROOF) { /* the password login's fields, as a peer reads them */
+            nmzp_val *v = nmzp_decode(p, h.length, NULL, 0);
+            size_t sn = 0, pn = 0;
+            const unsigned char *salt = nmzp_bin(nmzp_get(v, "salt"), &sn), *pr = nmzp_bin(nmzp_get(v, "proof"), &pn);
+            long long it = 0;
+            unsigned char zero[32] = {0}, proof[32] = {0};
+            nmzp_get_int(v, "iterations", &it);
+            if (pr && pn == 32) memcpy(proof, pr, 32);
+            if (salt && sn >= NMZP_PW_SALT_MIN && sn <= NMZP_PW_SALT_MAX)
+                (void)nmzp_pw_check(zero, zero, zero, salt, sn, (unsigned long)it, "fuzz", proof); /* no PBKDF2: cheap */
+            nmzp_val_free(v);
+        }
         if (h.type == NMZP_GREETING || h.type == NMZP_HELLO) {
             int ma, mi;
             if (!nmzp_prefix_get(p, h.length, &ma, &mi)) payload(p + NMZP_PREFIX, h.length - NMZP_PREFIX);
@@ -109,6 +121,9 @@ static const char *const k_seeds[] = {
     "81a161919191919191919191919191919191919101",
     "de0010a16100a16201a16302a16403a16504a16605a16706a16807a16908a16a09a16b0aa16c0ba16d0ca16e0da16f0ea1700f",
     "dc0003d90161da0001 62db0000000163",
+    /* the password login: a hello, its CHALLENGE and the PROOF (tests/vectors) */
+    "7300000002000000000000004e4d5a500d0a1a0a0100000085a6636c69656e74ab6e6575726f6d7a2d636c69a776657273696f6ea9322e302e302d646576a461757468a870617373776f7264a56e6f6e6365c420a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfa475736572a5616c696365",
+    "26000000050000000000000082a473616c74c410404142434445464748494a4b4c4d4e4faa697465726174696f6e73cd1000" "29000000060000000000000081a570726f6f66c420ffb0207733a4ba90fa9c4b6a56ced48f0b5541f3458c128c19e0dd633a709422",
     /* a trace line (JSON) */
     "7b2273746570223a312c227068617365223a22666f7277617264222c226974656d73223a7b7d7d",
     NULL};

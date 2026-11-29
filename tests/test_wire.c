@@ -356,6 +356,59 @@ static void test_frames(void) {
     }
 }
 
+/* PBKDF2-HMAC-SHA256 (RFC 8018) against published vectors: RFC 7914 §11 and
+ * the RFC 6070 inputs with SHA-256; then the password proofs (§6.2) */
+static void test_pbkdf2_password(void) {
+    static const struct {
+        const char *p;
+        size_t pn;
+        const char *s;
+        size_t sn;
+        unsigned long c;
+        size_t dk;
+        const char *hex;
+    } v[] = {
+        {"passwd", 6, "salt", 4, 1, 64,
+         "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"},
+        {"Password", 8, "NaCl", 4, 80000, 64,
+         "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"},
+        {"password", 8, "salt", 4, 1, 32, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"},
+        {"password", 8, "salt", 4, 2, 32, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"},
+        {"password", 8, "salt", 4, 4096, 32, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"},
+        {"passwordPASSWORDpassword", 24, "saltSALTsaltSALTsaltSALTsaltSALTsalt", 36, 4096, 40,
+         "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"},
+        {"pass\0word", 9, "sa\0lt", 5, 4096, 16, "89b69d0516f829893c696226650a8687"}};
+    unsigned char dk[64], salt[16], ns[32], nc[32], proof[32], sp[32], sp2[32];
+    char hex[129];
+    size_t i;
+    nmzp_pw_key k, k2;
+    for (i = 0; i < sizeof v / sizeof v[0]; i++) {
+        nmzp_pbkdf2_sha256(v[i].p, v[i].pn, v[i].s, v[i].sn, v[i].c, dk, v[i].dk);
+        nmzp_hex(dk, v[i].dk, hex);
+        CHECK(!strcmp(hex, v[i].hex));
+    }
+    /* the keys: StoredKey = SHA-256(ClientKey) */
+    for (i = 0; i < 16; i++) salt[i] = (unsigned char)(0x40 + i);
+    for (i = 0; i < 32; i++) ns[i] = (unsigned char)i, nc[i] = (unsigned char)(255 - i);
+    nmzp_pw_keys("correct horse", 13, salt, 16, 4096, &k);
+    nmzp_sha256_of(k.client_key, 32, dk);
+    CHECK(!memcmp(dk, k.stored_key, 32));
+    CHECK(memcmp(k.client_key, k.server_key, 32) != 0);
+    /* the right password passes, a wrong one, another nonce or another user do not */
+    nmzp_pw_proof(&k, ns, nc, salt, 16, 4096, "alice", proof);
+    CHECK(nmzp_pw_check(k.stored_key, ns, nc, salt, 16, 4096, "alice", proof));
+    CHECK(!nmzp_pw_check(k.stored_key, ns, nc, salt, 16, 4096, "alicf", proof));
+    CHECK(!nmzp_pw_check(k.stored_key, nc, ns, salt, 16, 4096, "alice", proof));
+    CHECK(!nmzp_pw_check(k.stored_key, ns, nc, salt, 16, 4097, "alice", proof));
+    nmzp_pw_keys("correct horsf", 13, salt, 16, 4096, &k2);
+    nmzp_pw_proof(&k2, ns, nc, salt, 16, 4096, "alice", proof);
+    CHECK(!nmzp_pw_check(k.stored_key, ns, nc, salt, 16, 4096, "alice", proof));
+    /* the server's proof needs ServerKey: StoredKey alone does not make it */
+    nmzp_pw_server_proof(k.server_key, ns, nc, salt, 16, 4096, "alice", sp);
+    nmzp_pw_server_proof(k.stored_key, ns, nc, salt, 16, 4096, "alice", sp2);
+    CHECK(memcmp(sp, sp2, 32) != 0);
+}
+
 static void test_hmac_auth(void) {
     unsigned char mac[32], key[32], id[8], ns[32], nc[32], pc[32], ps[32];
     char hex[65];
@@ -465,6 +518,7 @@ int main(void) {
     test_utf8();
     test_frames();
     test_hmac_auth();
+    test_pbkdf2_password();
     test_sha256();
     test_json();
     test_names_time_hosts();

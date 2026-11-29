@@ -451,6 +451,7 @@ static int session(nmzp_client *c) {
     nmzp_client_init(c, g_host, g_port, g_token);
     snprintf(c->name, sizeof c->name, "nmz-conformance");
     c->allow_no_auth = 1;
+    c->ping_ms = 0; /* raw frames: no heartbeat of the client's own (the idle timeout is checked) */
     if (nmzp_client_connect(c, NULL)) return failf("connect: %s", c->err);
     return 1;
 }

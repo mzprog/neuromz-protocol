@@ -10,6 +10,7 @@
 #include <string.h>
 
 #define CHUNK (256u * 1024u) /* DATA frames we send */
+#define HEARTBEAT "nmzp heartbeat" /* the payload of our heartbeat's PINGs: only their PONGs are taken here */
 
 void nmzp_frame_init(nmzp_frame *f) {
     memset(f, 0, sizeof *f);
@@ -26,6 +27,8 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     snprintf(c->name, sizeof c->name, "nmzp");
     snprintf(c->version, sizeof c->version, "%s", NMZP_VERSION);
     c->timeout_ms = 30000;
+    c->ping_ms = 2000;
+    c->lost_ms = 10000;
     c->sock = NMZP_NO_SOCKET;
     nmzp_buf_init(&c->rx);
 }
@@ -80,7 +83,7 @@ int nmzp_client_send(nmzp_client *c, int type, int flags, uint32_t id, const voi
 }
 
 int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
-    double deadline = nmzp_clock() + timeout_ms / 1000.0;
+    double entered = nmzp_clock(), deadline = entered + timeout_ms / 1000.0;
     uint32_t max = c->connected ? (c->max_frame_out > NMZP_MIN_FRAME ? c->max_frame_out : NMZP_MIN_FRAME) : NMZP_HANDSHAKE_MAX;
     if (c->sock == NMZP_NO_SOCKET) {
         snprintf(c->err, sizeof c->err, "not connected");
@@ -108,18 +111,40 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
                 if (nmzp_client_send(c, NMZP_PONG, 0, h.id, f->payload.data, f->payload.len)) return -1;
                 continue;
             }
+            if (h.type == NMZP_PONG && c->connected && h.id == 0 && f->payload.len == sizeof HEARTBEAT - 1 &&
+                !memcmp(f->payload.data, HEARTBEAT, sizeof HEARTBEAT - 1))
+                continue; /* the answer to our own heartbeat: it arrived, that is all */
             return 1;
         }
         {
             char tmp[65536];
-            double left = deadline - nmzp_clock();
+            /* silence counts from the last frame, or from when this wait began: an idle spell before is not silence */
+            double now = nmzp_clock(), left = deadline - now, quiet = now - (c->last_rx > entered ? c->last_rx : entered);
             long k;
+            int wait;
+            /* §10, the heartbeat: after ping_ms of silence a PING, and silence for lost_ms is a lost connection
+             * (a server, however busy, answers PING at once) */
+            int beat = c->connected && c->ping_ms > 0 && timeout_ms != 0;
+            if (beat && quiet * 1000 >= c->lost_ms) {
+                snprintf(c->err, sizeof c->err,
+                         "the connection to %s:%d was lost: nothing arrived for %.0f s, not even an answer to PING (the "
+                         "network, or the server's machine, is down)",
+                         c->host, c->port, quiet);
+                return -1;
+            }
+            if (beat && quiet * 1000 >= c->ping_ms && now - c->last_ping >= c->ping_ms / 1000.0) {
+                if (nmzp_client_send(c, NMZP_PING, 0, 0, HEARTBEAT, sizeof HEARTBEAT - 1)) return -1;
+                c->last_ping = now;
+            }
             /* timeout 0 still looks once at the socket (a poll) */
-            k = nmzp_recv(c->sock, tmp, sizeof tmp, timeout_ms < 0 ? 3600000 : left > 0 ? (int)(left * 1000) + 1 : 0);
+            wait = timeout_ms < 0 ? 3600000 : left > 0 ? (int)(left * 1000) + 1 : 0;
+            if (beat && wait > c->ping_ms / 2) wait = c->ping_ms / 2 > 0 ? c->ping_ms / 2 : 1; /* wake up to beat */
+            k = nmzp_recv(c->sock, tmp, sizeof tmp, wait);
             if (k == -2) {
-                if (timeout_ms < 0) continue;
+                if (timeout_ms < 0 || (beat && nmzp_clock() < deadline)) continue;
                 return 0;
             }
+            c->last_rx = nmzp_clock();
             if (k <= 0) {
                 snprintf(c->err, sizeof c->err, "%s:%d closed the connection%s", c->host, c->port,
                          c->rx.len ? " in the middle of a frame" : "");
@@ -143,6 +168,12 @@ static void read_error(const nmzp_buf *payload, nmzp_error *e) {
     snprintf(e->name, sizeof e->name, "%s",
              nmzp_get_str(v, "name") ? nmzp_get_str(v, "name") : nmzp_error_name(e->code) ? nmzp_error_name(e->code) : "?");
     snprintf(e->message, sizeof e->message, "%s", nmzp_get_str(v, "message") ? nmzp_get_str(v, "message") : "");
+    { /* details the protocol defines (§11): the job it is about, when to try again */
+        const nmzp_val *d = nmzp_get(v, "details");
+        long long ra = 0;
+        if (nmzp_get_str(d, "job")) snprintf(e->job, sizeof e->job, "%.23s", nmzp_get_str(d, "job"));
+        if (nmzp_get_int(d, "retry_after_s", &ra) && ra > 0) e->retry_after_s = (long)ra;
+    }
     nmzp_val_free(v);
 }
 
@@ -163,6 +194,29 @@ static int join_strs(const nmzp_val *arr, char *out, size_t n) {
     return 1;
 }
 
+/* word in a comma-separated list: 1 */
+static int has_word(const char *list, const char *word) {
+    size_t n = strlen(word);
+    const char *p = list;
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t l = comma ? (size_t)(comma - p) : strlen(p);
+        if (l == n && !strncmp(p, word, n)) return 1;
+        p = comma ? comma + 1 : NULL;
+    }
+    return 0;
+}
+
+int nmzp_client_has(const nmzp_client *c, const char *capability) { return has_word(c->capabilities, capability); }
+
+void nmzp_client_login(nmzp_client *c, const char *user, const char *password) {
+    snprintf(c->login, sizeof c->login, "%s", user ? user : "");
+    snprintf(c->password, sizeof c->password, "%s", password ? password : "");
+    memset(&c->pw_key, 0, sizeof c->pw_key); /* the keys belong to the old password */
+    c->pw_salt_n = 0;
+    c->pw_iterations = 0;
+}
+
 int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     char err[400], msg[1100];
     nmzp_frame f;
@@ -174,13 +228,14 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     size_t nn = 0;
     const char *auth;
     long long mf = 0, minmaj = 2, v;
-    int major = 0, minor = 0, r, use_auth;
+    int major = 0, minor = 0, r, use_auth, method = 0;
     nmzp_error tmp;
     if (!e) e = &tmp;
     memset(e, 0, sizeof *e);
     nmzp_client_close(c);
     nmzp_buf_init(&c->rx);
     c->sock = nmzp_connect(c->host, c->port, c->timeout_ms, err, sizeof err);
+    c->last_rx = c->last_ping = nmzp_clock();
     if (c->sock == NMZP_NO_SOCKET) {
         snprintf(msg, sizeof msg, "cannot connect to %s:%d: %s", c->host, c->port, err);
         set_err(c, e, msg);
@@ -231,28 +286,39 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     c->max_frame = (uint32_t)mf;
     auth = nmzp_get_str(g, "auth");
     nonce = nmzp_bin(nmzp_get(g, "nonce"), &nn);
-    if (!auth || (!strcmp(auth, "hmac-sha256") && (!nonce || nn != 32))) {
+    if (nmzp_get(g, "auth_methods")) join_strs(nmzp_get(g, "auth_methods"), c->auth_methods, sizeof c->auth_methods);
+    else snprintf(c->auth_methods, sizeof c->auth_methods, "%s", auth && strcmp(auth, "none") ? auth : "");
+    if (!auth || (c->auth_methods[0] && (!nonce || nn != 32))) {
         snprintf(msg, sizeof msg, "%s:%d sent a greeting without auth or nonce", c->host, c->port);
         goto fail;
     }
-    use_auth = !strcmp(auth, "hmac-sha256");
-    if (!use_auth && strcmp(auth, "none")) {
-        snprintf(msg, sizeof msg, "%s:%d asks for authentication by '%.40s', which this client does not know", c->host,
-                 c->port, auth);
+    /* the method (§6): a token, else a password, else none */
+    if (c->token[0] && has_word(c->auth_methods, "hmac-sha256")) method = 1;
+    else if (!c->token[0] && c->login[0] && has_word(c->auth_methods, "password")) method = 2;
+    else if (!c->auth_methods[0]) method = 0;
+    else {
+        if (c->login[0] && !c->token[0])
+            snprintf(msg, sizeof msg, "%s:%d does not take passwords (it authenticates with tokens only): use `token =`", c->host,
+                     c->port);
+        else if (c->token[0] && has_word(c->auth_methods, "password"))
+            snprintf(msg, sizeof msg, "%s:%d takes passwords only, not tokens: use `user =`", c->host, c->port);
+        else if (c->auth_methods[0] && !has_word(c->auth_methods, "hmac-sha256") && !has_word(c->auth_methods, "password"))
+            snprintf(msg, sizeof msg, "%s:%d asks for authentication by '%.40s', which this client does not know", c->host,
+                     c->port, c->auth_methods);
+        else
+            snprintf(msg, sizeof msg, "%s:%d needs a token or a user (`token =` or `user =` in the profile)", c->host, c->port);
         goto fail;
     }
-    if (use_auth && !c->token[0]) {
-        snprintf(msg, sizeof msg, "%s:%d needs a token (`token =` in the profile, or --token)", c->host, c->port);
-        goto fail;
-    }
-    if (!use_auth && c->token[0] && !c->allow_no_auth) {
+    if (method == 0 && (c->token[0] || c->login[0]) && !c->allow_no_auth) {
         snprintf(msg, sizeof msg,
-                 "%s:%d does not authenticate clients (auth = none), but this client has a token: it stops, since "
-                 "anyone on the path could pose as that server. Remove the token to use it.",
-                 c->host, c->port);
+                 "%s:%d does not authenticate clients (auth = none), but this client has a %s: it stops, since "
+                 "anyone on the path could pose as that server. Remove the %s to use it.",
+                 c->host, c->port, c->token[0] ? "token" : "password", c->token[0] ? "token" : "user");
         goto fail;
     }
-    c->server_auth = use_auth;
+    c->server_auth = method != 0;
+    use_auth = method;
+    snprintf(c->auth_used, sizeof c->auth_used, "%s", method == 1 ? "hmac-sha256" : method == 2 ? "password" : "none");
     /* the hello */
     nmzp_prefix_put(prefix, c->major, c->minor);
     nmzp_buf_add(&hello, prefix, sizeof prefix);
@@ -260,25 +326,78 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     nmzp_mw_map(&w);
     nmzp_mw_kstr(&w, "client", c->name);
     nmzp_mw_kstr(&w, "version", c->version);
-    nmzp_mw_kstr(&w, "auth", use_auth ? "hmac-sha256" : "none");
-    if (use_auth) {
+    nmzp_mw_kstr(&w, "auth", c->auth_used);
+    if (method) {
         memcpy(ns, nonce, 32);
         if (nmzp_random(nc, sizeof nc)) {
             snprintf(msg, sizeof msg, "the system's random generator failed");
             goto fail;
         }
+        nmzp_mw_kbin(&w, "nonce", nc, 32);
+    }
+    if (method == 1) {
         nmzp_auth_key(c->token, strlen(c->token), key);
         nmzp_auth_key_id(key, kid);
         nmzp_auth_proof(key, 0, ns, nc, proof);
         nmzp_mw_kbin(&w, "key_id", kid, 8);
-        nmzp_mw_kbin(&w, "nonce", nc, 32);
         nmzp_mw_kbin(&w, "proof", proof, 32);
+    } else if (method == 2) {
+        nmzp_mw_kstr(&w, "user", c->login);
     }
     if (c->max_frame_in >= (int)NMZP_MIN_FRAME) nmzp_mw_kint(&w, "max_frame", c->max_frame_in);
     nmzp_mw_end_map(&w);
     if (nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_HELLO, 0, 0, hello.data, hello.len)) {
         snprintf(msg, sizeof msg, "%s", c->err[0] ? c->err : "cannot send the hello");
         goto fail;
+    }
+    /* the challenge and the proof (password, §5.5) */
+    if (method == 2) {
+        nmzp_val *cv;
+        size_t sn = 0;
+        const unsigned char *salt;
+        long long it = 0;
+        nmzp_buf pb;
+        nmzp_mw pw;
+        r = nmzp_client_recv(c, &f, c->timeout_ms);
+        if (r <= 0) {
+            snprintf(msg, sizeof msg, "%s", r == 0 ? "no answer to the hello in time" : c->err);
+            goto fail;
+        }
+        if (f.h.type == NMZP_ERROR) goto refused;
+        if (f.h.type != NMZP_CHALLENGE || f.h.id != 0 || !(cv = nmzp_decode(f.payload.data, f.payload.len, err, sizeof err))) {
+            snprintf(msg, sizeof msg, "%s:%d answered a password hello with a %s frame, not a CHALLENGE", c->host, c->port,
+                     nmzp_frame_name(f.h.type) ? nmzp_frame_name(f.h.type) : "bad");
+            goto fail;
+        }
+        salt = nmzp_bin(nmzp_get(cv, "salt"), &sn);
+        if (!salt || sn < NMZP_PW_SALT_MIN || sn > NMZP_PW_SALT_MAX || !nmzp_get_int(cv, "iterations", &it) ||
+            it < (long long)NMZP_PW_MIN_ITERATIONS || it > (long long)NMZP_PW_MAX_ITERATIONS) {
+            nmzp_val_free(cv);
+            snprintf(msg, sizeof msg,
+                     "%s:%d sent a password challenge outside the protocol's limits (salt 16-64 bytes, 4096 to 10000000 "
+                     "iterations): it is refused",
+                     c->host, c->port);
+            goto fail;
+        }
+        if (c->pw_iterations != (unsigned long)it || c->pw_salt_n != sn || memcmp(c->pw_salt, salt, sn)) {
+            nmzp_pw_keys(c->password, strlen(c->password), salt, sn, (unsigned long)it, &c->pw_key); /* the slow part */
+            memcpy(c->pw_salt, salt, sn);
+            c->pw_salt_n = sn;
+            c->pw_iterations = (unsigned long)it;
+        }
+        nmzp_val_free(cv);
+        nmzp_pw_proof(&c->pw_key, ns, nc, c->pw_salt, c->pw_salt_n, c->pw_iterations, c->login, proof);
+        nmzp_buf_init(&pb);
+        nmzp_mw_init(&pw, &pb);
+        nmzp_mw_map(&pw);
+        nmzp_mw_kbin(&pw, "proof", proof, 32);
+        nmzp_mw_end_map(&pw);
+        r = nmzp_mw_done(&pw) || nmzp_client_send(c, NMZP_PROOF, 0, 0, pb.data, pb.len);
+        nmzp_buf_free(&pb);
+        if (r) {
+            snprintf(msg, sizeof msg, "%s", c->err[0] ? c->err : "cannot send the proof");
+            goto fail;
+        }
     }
     /* the welcome */
     r = nmzp_client_recv(c, &f, c->timeout_ms);
@@ -287,6 +406,7 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         goto fail;
     }
     if (f.h.type == NMZP_ERROR) {
+    refused:
         read_error(&f.payload, e);
         snprintf(msg, sizeof msg, "%.255s:%d: %.39s: %.380s", c->host, c->port, e->name, e->message);
         snprintf(c->err, sizeof c->err, "%.599s", msg);
@@ -304,14 +424,19 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     if (use_auth) {
         size_t pn = 0;
         const unsigned char *sp = nmzp_bin(nmzp_get(wv, "proof"), &pn);
-        nmzp_auth_proof(key, 1, ns, nc, expect);
+        if (method == 1) nmzp_auth_proof(key, 1, ns, nc, expect);
+        else nmzp_pw_server_proof(c->pw_key.server_key, ns, nc, c->pw_salt, c->pw_salt_n, c->pw_iterations, c->login, expect);
         if (!sp || pn != 32 || !nmzp_ct_equal(sp, expect, 32)) {
             snprintf(msg, sizeof msg,
-                     "%s:%d could not prove that it holds this token's key: it is not the server the token belongs to",
+                     method == 1 ? "%s:%d could not prove that it holds this token's key: it is not the server the token belongs to"
+                                 : "%s:%d could not prove that it holds this user's key: it is not the server the account belongs to",
                      c->host, c->port);
             goto fail;
         }
     }
+    snprintf(c->default_project, sizeof c->default_project, "%s",
+             nmzp_get_str(wv, "project") ? nmzp_get_str(wv, "project") : "");
+    c->heartbeat_s = nmzp_get_int(wv, "heartbeat_s", &v) && v > 0 && v < 3600 ? (int)v : 0;
     snprintf(c->user, sizeof c->user, "%s", nmzp_get_str(wv, "user") ? nmzp_get_str(wv, "user") : "?");
     snprintf(c->session, sizeof c->session, "%s", nmzp_get_str(wv, "session") ? nmzp_get_str(wv, "session") : "");
     join_strs(nmzp_get(wv, "permissions"), c->permissions, sizeof c->permissions);
