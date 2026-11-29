@@ -1,0 +1,1 @@
+{"name": "frame-challenge", "group": "frame", "size": 50, "note": "CHALLENGE: the user's salt and iterations", "type": 5, "type_name": "CHALLENGE", "flags": 0, "id": 0, "length": 38, "payload": {"map": [["salt", {"bin": "404142434445464748494a4b4c4d4e4f"}], ["iterations", {"int": "4096"}]]}}

@@ -540,6 +540,14 @@ static void payloads(void) {
 
 static const char k_token[] = "nmz_0123456789abcdef0123456789abcdef0123456789abcdef";
 
+/* the test account of the password login (§5.5, §6.2) */
+static const char k_pw_user[] = "alice", k_password[] = "correct horse battery staple";
+#define K_PW_ITERATIONS 4096UL
+static void pw_salt(unsigned char salt[16]) {
+    int i;
+    for (i = 0; i < 16; i++) salt[i] = (unsigned char)(0x40 + i);
+}
+
 static void nonces(unsigned char ns[32], unsigned char nc[32]) {
     int i;
     for (i = 0; i < 32; i++) {
@@ -655,6 +663,87 @@ static void frames(void) {
     nmzp_mw_kint(&w, "idle_timeout", 300);
     nmzp_mw_end_map(&w);
     frame_vector("frame-welcome", NMZP_WELCOME, 0, 0, 0, &p, 0, "the server's welcome, with its proof");
+    { /* the password login (§5.5): greeting, hello, challenge, proof, welcome */
+        unsigned char salt[16], ppc[32], pps[32];
+        nmzp_pw_key pk;
+        pw_salt(salt);
+        nmzp_pw_keys(k_password, strlen(k_password), salt, 16, K_PW_ITERATIONS, &pk);
+        nmzp_pw_proof(&pk, ns, nc, salt, 16, K_PW_ITERATIONS, k_pw_user, ppc);
+        nmzp_pw_server_proof(pk.server_key, ns, nc, salt, 16, K_PW_ITERATIONS, k_pw_user, pps);
+        nmzp_buf_clear(&p);
+        nmzp_mw_init(&w, &p);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "server", "neuromz-server");
+        nmzp_mw_kstr(&w, "version", "2.0.0-dev");
+        nmzp_mw_kint(&w, "min_major", 1);
+        nmzp_mw_kstr(&w, "auth", "hmac-sha256");
+        nmzp_mw_key(&w, "auth_methods");
+        nmzp_mw_arr(&w);
+        nmzp_mw_str(&w, "hmac-sha256");
+        nmzp_mw_str(&w, "password");
+        nmzp_mw_end_arr(&w);
+        nmzp_mw_kbin(&w, "nonce", ns, 32);
+        nmzp_mw_kint(&w, "max_frame", 4194304);
+        nmzp_mw_key(&w, "capabilities");
+        nmzp_mw_arr(&w);
+        nmzp_mw_str(&w, "events");
+        nmzp_mw_str(&w, "users");
+        nmzp_mw_str(&w, "projects");
+        nmzp_mw_str(&w, "paging");
+        nmzp_mw_str(&w, "heartbeat");
+        nmzp_mw_end_arr(&w);
+        nmzp_mw_kstr(&w, "status", "ok");
+        nmzp_mw_end_map(&w);
+        frame_vector("frame-greeting-users", NMZP_GREETING, 0, 0, 1, &p, 0,
+                     "a greeting that takes tokens and passwords (auth_methods), nonce Ns of auth.json");
+        nmzp_buf_clear(&p);
+        nmzp_mw_init(&w, &p);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "client", "neuromz-cli");
+        nmzp_mw_kstr(&w, "version", "2.0.0-dev");
+        nmzp_mw_kstr(&w, "auth", "password");
+        nmzp_mw_kbin(&w, "nonce", nc, 32);
+        nmzp_mw_kstr(&w, "user", k_pw_user);
+        nmzp_mw_end_map(&w);
+        frame_vector("frame-hello-password", NMZP_HELLO, 0, 0, 1, &p, 0,
+                     "a password hello: the user and nonce Nc, no proof yet (auth.json, password)");
+        nmzp_buf_clear(&p);
+        nmzp_mw_init(&w, &p);
+        nmzp_mw_map(&w);
+        nmzp_mw_kbin(&w, "salt", salt, 16);
+        nmzp_mw_kint(&w, "iterations", (long long)K_PW_ITERATIONS);
+        nmzp_mw_end_map(&w);
+        frame_vector("frame-challenge", NMZP_CHALLENGE, 0, 0, 0, &p, 0, "CHALLENGE: the user's salt and iterations");
+        nmzp_buf_clear(&p);
+        nmzp_mw_init(&w, &p);
+        nmzp_mw_map(&w);
+        nmzp_mw_kbin(&w, "proof", ppc, 32);
+        nmzp_mw_end_map(&w);
+        frame_vector("frame-proof", NMZP_PROOF, 0, 0, 0, &p, 0, "PROOF: ClientKey ^ HMAC(StoredKey, AuthMessage)");
+        nmzp_buf_clear(&p);
+        nmzp_mw_init(&w, &p);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "protocol", "1.0");
+        nmzp_mw_kstr(&w, "user", k_pw_user);
+        nmzp_mw_key(&w, "permissions");
+        nmzp_mw_arr(&w);
+        nmzp_mw_str(&w, "read");
+        nmzp_mw_str(&w, "train");
+        nmzp_mw_end_arr(&w);
+        nmzp_mw_kbin(&w, "proof", pps, 32);
+        nmzp_mw_kstr(&w, "session", "c2");
+        nmzp_mw_kstr(&w, "auth", "password");
+        nmzp_mw_kstr(&w, "project", "alice");
+        nmzp_mw_kint(&w, "max_frame", 4194304);
+        nmzp_mw_kint(&w, "max_frame_out", 4194304);
+        nmzp_mw_kint(&w, "max_inflight", 8);
+        nmzp_mw_kint(&w, "idle_timeout", 300);
+        nmzp_mw_kint(&w, "heartbeat_s", 5);
+        nmzp_mw_end_map(&w);
+        frame_vector("frame-welcome-password", NMZP_WELCOME, 0, 0, 0, &p, 0,
+                     "the welcome of a password login: HMAC(ServerKey, AuthMessage), the default project, the heartbeat");
+        memset(&pk, 0, sizeof pk);
+    }
     /* a request and its response */
     nmzp_buf_clear(&p);
     nmzp_mw_init(&w, &p);
@@ -813,6 +902,22 @@ static void auth_vectors(int write) {
                 {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                  "5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e",
                  "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"}};
+    static const struct {
+        const char *p_hex, *s_hex;
+        unsigned long c;
+        const char *dk;
+    } pb[] = { /* PBKDF2-HMAC-SHA256: RFC 7914 §11, and RFC 6070's inputs with SHA-256 (hex) */
+               {"706173737764", "73616c74", 1,
+                "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"},
+               {"50617373776f7264", "4e61436c", 80000,
+                "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"},
+               {"70617373776f7264", "73616c74", 1, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"},
+               {"70617373776f7264", "73616c74", 2, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"},
+               {"70617373776f7264", "73616c74", 4096, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"},
+               {"70617373776f726450415353574f524470617373776f7264",
+                "73616c7453414c5473616c7453414c5473616c7453414c5473616c7453414c5473616c74", 4096,
+                "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"},
+               {"7061737300776f7264", "7361006c74", 4096, "89b69d0516f829893c696226650a8687"}};
     size_t i;
     nonces(ns, nc);
     nmzp_auth_key(k_token, strlen(k_token), key);
@@ -849,6 +954,60 @@ static void auth_vectors(int write) {
     hexs(&o, "Nc", nc, 32, 0);
     hexs(&o, "proof_c", pc, 32, 0);
     hexs(&o, "proof_s", ps, 32, 0);
+    { /* §6.2: the password login of the test account */
+        unsigned char salt[16], sp[32], ppc[32], pps[32];
+        nmzp_pw_key pk;
+        pw_salt(salt);
+        nmzp_pbkdf2_sha256(k_password, strlen(k_password), salt, 16, K_PW_ITERATIONS, sp, 32);
+        nmzp_pw_keys(k_password, strlen(k_password), salt, 16, K_PW_ITERATIONS, &pk);
+        nmzp_pw_proof(&pk, ns, nc, salt, 16, K_PW_ITERATIONS, k_pw_user, ppc);
+        nmzp_pw_server_proof(pk.server_key, ns, nc, salt, 16, K_PW_ITERATIONS, k_pw_user, pps);
+        g_checked++;
+        if (!nmzp_pw_check(pk.stored_key, ns, nc, salt, 16, K_PW_ITERATIONS, k_pw_user, ppc)) {
+            fprintf(stderr, "password: the proof does not check\n");
+            g_fail++;
+        }
+        nmzp_buf_printf(&o, "  \"password_note\": \"PROTOCOL 6.2: SaltedPassword = PBKDF2-HMAC-SHA256(password, salt, "
+                            "iterations, 32); ClientKey = HMAC(SaltedPassword, 'neuromz client key'); StoredKey = "
+                            "SHA-256(ClientKey); ServerKey = HMAC(SaltedPassword, 'neuromz server key'); AuthMessage = "
+                            "'neuromz password' || Ns || Nc || u8 len(salt) || salt || u32le(iterations) || user; "
+                            "pw_proof_c = ClientKey ^ HMAC(StoredKey, AuthMessage); pw_proof_s = HMAC(ServerKey, "
+                            "AuthMessage)\",\n");
+        nmzp_buf_printf(&o, "  \"pw_user\": \"%s\",\n  \"pw_password\": \"%s\",\n  \"pw_iterations\": %lu,\n", k_pw_user,
+                        k_password, (unsigned long)K_PW_ITERATIONS);
+        hexs(&o, "pw_salt", salt, 16, 0);
+        hexs(&o, "pw_salted_password", sp, 32, 0);
+        hexs(&o, "pw_client_key", pk.client_key, 32, 0);
+        hexs(&o, "pw_stored_key", pk.stored_key, 32, 0);
+        hexs(&o, "pw_server_key", pk.server_key, 32, 0);
+        hexs(&o, "pw_proof_c", ppc, 32, 0);
+        hexs(&o, "pw_proof_s", pps, 32, 0);
+        memset(&pk, 0, sizeof pk);
+    }
+    nmzp_buf_str(&o, "  \"pbkdf2_sha256\": [\n");
+    for (i = 0; i < sizeof pb / sizeof pb[0]; i++) {
+        unsigned char dk[64];
+        char hex[129], ph[64], sh[80];
+        size_t pl = strlen(pb[i].p_hex) / 2, sl = strlen(pb[i].s_hex) / 2;
+        nmzp_buf pp, ss;
+        nmzp_buf_init(&pp);
+        nmzp_buf_init(&ss);
+        unhex(pb[i].p_hex, &pp);
+        unhex(pb[i].s_hex, &ss);
+        nmzp_pbkdf2_sha256(pp.data, pl, ss.data, sl, pb[i].c, dk, strlen(pb[i].dk) / 2);
+        nmzp_hex(dk, strlen(pb[i].dk) / 2, hex);
+        g_checked++;
+        if (strcmp(hex, pb[i].dk)) {
+            fprintf(stderr, "PBKDF2-HMAC-SHA256: case %lu gives %s\n", (unsigned long)i + 1, hex);
+            g_fail++;
+        }
+        (void)ph, (void)sh;
+        nmzp_buf_printf(&o, "    {\"password\": \"%s\", \"salt\": \"%s\", \"iterations\": %lu, \"dk\": \"%s\"}%s\n",
+                        pb[i].p_hex, pb[i].s_hex, pb[i].c, pb[i].dk, i + 1 < sizeof pb / sizeof pb[0] ? "," : "");
+        nmzp_buf_free(&pp);
+        nmzp_buf_free(&ss);
+    }
+    nmzp_buf_str(&o, "  ],\n");
     nmzp_buf_str(&o, "  \"hmac_sha256_rfc4231\": [\n");
     for (i = 0; i < sizeof rfc / sizeof rfc[0]; i++)
         nmzp_buf_printf(&o, "    {\"key\": \"%s\", \"data\": \"%s\", \"mac\": \"%s\"}%s\n", rfc[i].key, rfc[i].data, rfc[i].mac,
@@ -871,7 +1030,11 @@ static void auth_vectors(int write) {
             fprintf(stderr, "auth.json: missing or not JSON\n");
             g_fail++;
         } else {
-            static const char *const keys[] = {"K", "key_id", "Ns", "Nc", "proof_c", "proof_s", NULL};
+            static const char *const keys[] = {"K",          "key_id", "Ns",
+                                               "Nc",         "proof_c", "proof_s",
+                                               "pw_salt",    "pw_salted_password", "pw_client_key",
+                                               "pw_stored_key", "pw_server_key", "pw_proof_c",
+                                               "pw_proof_s", NULL};
             nmzp_buf have;
             const char *tok = nmzp_json_get_str(j, "token");
             int k;

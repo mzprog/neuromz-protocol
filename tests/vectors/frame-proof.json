@@ -1,0 +1,1 @@
+{"name": "frame-proof", "group": "frame", "size": 53, "note": "PROOF: ClientKey ^ HMAC(StoredKey, AuthMessage)", "type": 6, "type_name": "PROOF", "flags": 0, "id": 0, "length": 41, "payload": {"map": [["proof", {"bin": "ffb0207733a4ba90fa9c4b6a56ced48f0b5541f3458c128c19e0dd633a709422"}]]}}
