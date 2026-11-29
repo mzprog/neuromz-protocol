@@ -1721,10 +1721,67 @@ static void t_studies(void) {
         EXPECT(!strcmp(state, "succeeded"), "the importance job ended %s", state);
         EXPECT(simple("jobs.status", "id", jid, &rp) == 0, "jobs.status of the importance job");
         {
-            const nmzp_val *g = nmzp_get(nmzp_get(rp.v, "result"), "groups");
+            const nmzp_val *g = nmzp_get(nmzp_get(rp.v, "result"), "groups"), *res = nmzp_get(rp.v, "result");
+            long long tot = 0;
             EXPECT(g && g->type == NMZP_ARRAY && g->n == 2 && nmzp_get_str(g->items[0], "name"),
                    "the importance result has no 2 groups");
+            if (has_cap("importance-outputs")) /* P68: a seed per repeat, each repeat, a term per target */
+                EXPECT(nmzp_get(res, "seeds") && nmzp_get(res, "seeds")->n == 2 && nmzp_get(res, "target_base") &&
+                           g && g->n == 2 && nmzp_get(g->items[0], "repeats") && nmzp_get(g->items[0], "targets"),
+                       "importance-outputs: seeds, repeats and targets in the result");
+            if (has_cap("job-preparing")) /* P64: an importance job counts its passes over the data */
+                EXPECT(nmzp_get_str(rp.v, "unit") && !strcmp(nmzp_get_str(rp.v, "unit"), "passes") &&
+                           nmzp_get_int(rp.v, "total", &tot) && tot == 1 + 2 * 2 && nmzp_get(rp.v, "setup_s"),
+                       "job-preparing: an importance job's unit passes, total 5, setup_s (got total %lld)", tot);
         }
+        reply_free(&rp);
+        if (has_cap("jobs-delete")) { /* P63: a finished job is deleted; then it is gone */
+            EXPECT(simple("jobs.delete", "id", jid, &rp) == 0, "jobs.delete of a finished job: %s", rp.e.message);
+            reply_free(&rp);
+            simple("jobs.status", "id", jid, &rp);
+            EXPECT(is_error(&rp, "not_found"), "a deleted job is not_found: %s", g_why);
+            reply_free(&rp);
+            simple("jobs.delete", "id", "j999999999", &rp);
+            EXPECT(is_error(&rp, "not_found"), "jobs.delete of no job: %s", g_why);
+            reply_free(&rp);
+            simple("batches.delete", "id", "b999999999", &rp);
+            EXPECT(is_error(&rp, "not_found"), "batches.delete of no batch: %s", g_why);
+            reply_free(&rp);
+        }
+    }
+    if (has_cap("upload-resume")) { /* P67: a resumable upload names its file; the server holds nothing yet */
+        static const char data[] = "0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
+        char sha[65], bad[65];
+        size_t n = sizeof data - 1;
+        int k;
+        long long off = -1;
+        nmzp_sha256_hex(data, n, sha);
+        req_begin(&r, "datasets.upload_offset");
+        nmzp_mw_kstr(&r.w, "name", nm("resume"));
+        nmzp_mw_kint(&r.w, "size", (long long)n);
+        nmzp_mw_kstr(&r.w, "sha256", sha);
+        EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == 0,
+               "datasets.upload_offset of a new file: offset 0 (got %lld): %s", off, rp.e.message);
+        reply_free(&rp);
+        for (k = 0; k < 2; k++) {
+            snprintf(bad, sizeof bad, "%s", sha);
+            if (k) bad[0] = bad[0] == 'a' ? 'b' : 'a';
+            req_begin(&r, "datasets.upload");
+            nmzp_mw_kstr(&r.w, "name", nm("resume"));
+            nmzp_mw_kstr(&r.w, "format", "csv");
+            nmzp_mw_kbool(&r.w, "overwrite", 1);
+            nmzp_mw_kint(&r.w, "size", (long long)n);
+            nmzp_mw_kbool(&r.w, "resume", 1);
+            nmzp_mw_kint(&r.w, "offset", 0);
+            nmzp_mw_kstr(&r.w, "sha256", bad);
+            memset(&rp, 0, sizeof rp);
+            rp.status = nmzp_call_upload_mem(&g_c, req_end(&r), data, n, &rp.v, &rp.e);
+            nmzp_buf_free(&r.b);
+            if (!k) EXPECT(rp.status == 0, "a resumable upload from 0: %s", rp.e.message);
+            else EXPECT(is_error(&rp, "integrity_error"), "a resumable upload with another SHA-256: %s", g_why);
+            reply_free(&rp);
+        }
+        simple("datasets.delete", "name", nm("resume"), &rp);
         reply_free(&rp);
     }
     if (has_cap("gpu-release")) { /* keep_alive is a duration; release is an admin's */
