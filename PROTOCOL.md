@@ -69,9 +69,11 @@ for the server and its clients. The conversation:
 ```
 client                                  server
   | ---------- TCP connect -------------> |
-  | <--------- GREETING (id 0) ---------- |   magic, version, nonce, auth method, limits
+  | <--------- GREETING (id 0) ---------- |   magic, version, nonce, auth methods, limits
   | ---------- HELLO (id 0) ------------> |   magic, version, client nonce, key id, proof
-  | <--------- WELCOME (id 0) ----------- |   user, permissions, server proof   (or ERROR, close)
+  |                                       |   (a password login: HELLO names the user, then
+  |                                       |    CHALLENGE (salt) <- and PROOF -> , §5.5)
+  | <--------- WELCOME (id 0) ----------- |   user, permissions, project, server proof   (or ERROR, close)
   | ---------- REQUEST (id 1) ----------> |
   | ---------- REQUEST (id 2) ----------> |   several requests at once
   | <--------- RESPONSE (id 2) ---------- |   answers in any order
@@ -93,12 +95,13 @@ client                                  server
    (a training job keeps running: jobs belong to the server, not to the
    connection).
 
-Before WELCOME, the only frames are GREETING, HELLO, WELCOME and ERROR,
-each at most 65 536 bytes of payload. Anything else is a `protocol_error`.
+Before WELCOME, the only frames are GREETING, HELLO, CHALLENGE, PROOF,
+WELCOME and ERROR, each at most 65 536 bytes of payload. Anything else is a
+`protocol_error`.
 
 The protocol has no TLS of its own yet (§16.2): use it on a trusted
-network, through an SSH tunnel or a VPN. The token never travels (§6),
-but the rest of the conversation is readable on the path.
+network, through an SSH tunnel or a VPN. Neither a token nor a password
+travels (§6), but the rest of the conversation is readable on the path.
 
 ## 3. Frames
 
@@ -121,6 +124,8 @@ Frame types:
 | `0x01` | GREETING | server → client | 0 | §5.1 |
 | `0x02` | HELLO | client → server | 0 | §5.2 |
 | `0x03` | WELCOME | server → client | 0 | §5.3 |
+| `0x05` | CHALLENGE | server → client | 0 | a map: a password login's salt (§5.5) |
+| `0x06` | PROOF | client → server | 0 | a map: a password login's proof (§5.5) |
 | `0x10` | REQUEST | client → server | ≥ 1 | a map with `"op"` (§7) |
 | `0x11` | RESPONSE | server → client | the request's | a map: the result |
 | `0x12` | ERROR | server → client | the request's, or 0 | a map (§11) |
@@ -132,7 +137,8 @@ Frame types:
 | `0x21` | PONG | both | the PING's | the PING's payload |
 
 Type `0x04` is reserved for a future STARTTLS (§16.2); all other values are
-unknown. Rules for receivers:
+unknown. CHALLENGE and PROOF appear only in a password login, between
+HELLO and WELCOME. Rules for receivers:
 
 * **Size.** A frame whose `length` is over the receiver's limit is an
   error before its payload is read: `frame_too_large`. The limit is
@@ -142,9 +148,9 @@ unknown. Rules for receivers:
 * **Unknown type**: `unknown_frame`, and the connection closes.
 * **Flags or reserved bits set** that this version does not define, a
   frame in the wrong direction or out of place (a REQUEST before WELCOME,
-  a second HELLO, a HELLO after WELCOME, request id 0 on a REQUEST, an id
-  that is already in flight on a REQUEST): `protocol_error`, and the
-  connection closes.
+  a second HELLO, a HELLO after WELCOME, a PROOF without a CHALLENGE,
+  request id 0 on a REQUEST, an id that is already in flight on a
+  REQUEST): `protocol_error`, and the connection closes.
 * **Truncation.** A connection that closes in the middle of a frame has
   lost that frame; there is nothing to answer.
 
@@ -262,7 +268,8 @@ The map:
 | `"server"` | str | the server program (`"neuromz-server"`) |
 | `"version"` | str | the program's version (`"2.0.0-dev"`), not the protocol's |
 | `"min_major"` | int | the lowest protocol major it accepts (1) |
-| `"auth"` | str | `"hmac-sha256"` (§6) or `"none"` (every client is `anonymous`) |
+| `"auth"` | str | `"hmac-sha256"` (§6.1) or `"none"` (every client is `anonymous`) |
+| `"auth_methods"` | array of str | every method the server takes: `"hmac-sha256"` (a token), `"password"` (§6.2); empty with `"none"`. A client that finds no `auth_methods` reads `auth` alone |
 | `"nonce"` | bin | 32 random bytes from the operating system, new for every connection |
 | `"max_frame"` | int | the largest frame payload it accepts after the handshake (≥ 65 536) |
 | `"capabilities"` | array of str | what it supports beyond the core (§16.1) |
@@ -281,10 +288,11 @@ client will speak), then a map:
 |---|---|---|
 | `"client"` | str | the client program (`"neuromz-cli"`), at most 64 bytes |
 | `"version"` | str | its version, at most 32 bytes |
-| `"auth"` | str | `"hmac-sha256"` or `"none"` |
-| `"key_id"` | bin (8) | with `hmac-sha256`: which token (§6) |
-| `"nonce"` | bin (32) | with `hmac-sha256`: 32 random bytes of the client's |
-| `"proof"` | bin (32) | with `hmac-sha256`: the client's proof (§6) |
+| `"auth"` | str | `"hmac-sha256"`, `"password"` or `"none"` |
+| `"key_id"` | bin (8) | with `hmac-sha256`: which token (§6.1) |
+| `"nonce"` | bin (32) | with `hmac-sha256` or `password`: 32 random bytes of the client's |
+| `"proof"` | bin (32) | with `hmac-sha256`: the client's proof (§6.1) |
+| `"user"` | str | with `password`: the user name (the rules of names, §1) |
 | `"max_frame"` | int | optional: the largest frame payload the client accepts (≥ 65 536); the server's frames stay within it and its own `max_frame` |
 
 ### 5.3 WELCOME (server → client)
@@ -294,14 +302,17 @@ A map:
 | key | type | |
 |---|---|---|
 | `"protocol"` | str | the version in use, `"MAJOR.MINOR"` (`"1.0"`) |
-| `"user"` | str | the token's user (`"anonymous"` without authentication) |
-| `"permissions"` | array of str | `"read"`, `"train"`, `"admin"` (§6.3) |
-| `"proof"` | bin (32) | with `hmac-sha256`: the server's proof (§6) |
+| `"user"` | str | the user: the token's or the password's (`"anonymous"` without authentication) |
+| `"permissions"` | array of str | the session's scope: `"read"`, `"train"`, `"admin"` (§6.5) |
+| `"proof"` | bin (32) | with `hmac-sha256` or `password`: the server's proof (§6) |
 | `"session"` | str | the connection's id, as the server's log names it |
+| `"auth"` | str | the method used: `"hmac-sha256"`, `"password"`, `"none"` |
+| `"project"` | str | the user's default project: requests without `"project"` act in it (§7.1) |
 | `"max_frame"` | int | the limit for frames the client sends (as in the greeting) |
 | `"max_frame_out"` | int | the limit the server keeps to in what it sends (the smaller of both) |
 | `"max_inflight"` | int | requests the client may have in flight at once (§7.3) |
 | `"idle_timeout"` | int | seconds without frames, and nothing in flight, before the server closes (§10) |
+| `"heartbeat_s"` | int | the server answers a PING within this many seconds while the connection lives (§10) |
 
 ### 5.4 Versions
 
@@ -331,9 +342,41 @@ know.
   `protocol_error` saying that it speaks the NeuroMZ protocol, not HTTP, and
   closes.
 
+### 5.5 A password login: CHALLENGE and PROOF
+
+A client that logs in with a password (`"auth": "password"` in HELLO, with
+`"user"` and `"nonce"`, without `key_id` and `proof`) needs the user's salt
+before it can prove anything, so this login takes one more round trip:
+
+```
+S: GREETING   {"auth_methods": ["hmac-sha256", "password"], "nonce": Ns, ...}
+C: HELLO      {"auth": "password", "user": "alice", "nonce": Nc, ...}
+S: CHALLENGE  {"salt": bin (16), "iterations": 600000}
+C: PROOF      {"proof": bin (32)}
+S: WELCOME    {"user": "alice", "proof": bin (32), "project": "alice", ...}   (or ERROR, close)
+```
+
+* **CHALLENGE** (`0x05`, server → client, request id 0): `{"salt": bin,
+  "iterations": int}`, the user's salt (16–64 bytes) and PBKDF2 iteration
+  count. A client refuses a challenge outside 16–64 bytes of salt or
+  4 096–10 000 000 iterations (fewer than RFC 7677's minimum would make a
+  recorded login cheap to attack), and closes.
+* **PROOF** (`0x06`, client → server, request id 0): `{"proof": bin (32)}`,
+  `proof_c` of §6.2.
+* An unknown user name gets a CHALLENGE as well — with a salt derived from
+  the name and a secret of the server's, the same at every attempt — and
+  its PROOF fails like a wrong password: the answers do not tell which
+  names exist.
+
 ## 6. Authentication
 
-### 6.1 Challenge and response
+Two methods, each a challenge and response in which the secret never
+travels: tokens (`hmac-sha256`, §6.1) and passwords (`password`, §6.2). A
+server announces in `auth_methods` which it takes: a server with only a
+tokens file takes tokens, one with user accounts takes passwords and its
+users' API tokens (which are tokens of §6.1), and one may take both.
+
+### 6.1 Tokens: challenge and response
 
 Tokens are strings (the reference server makes `nmz_` and 48 hexadecimal
 digits: 192 random bits). The server does not keep tokens: it keeps
@@ -372,7 +415,59 @@ token must refuse such a server unless its user asked for it: an attacker
 on the path could otherwise rewrite the greeting and pose as the server
 (the reference client says so and stops).
 
-### 6.2 What it protects, and what not
+A user's **API token** is a token like any other (§6.1); the server keeps
+its `K` with the user it belongs to, its scope (`read`, `train` or `admin`,
+never more than its user's) and an optional expiry. A client may draw the
+token itself and send only `K` when it creates one (`tokens.create`,
+§12.7), so the token never travels at all.
+
+### 6.2 Passwords
+
+The server keeps, per user, a salt, an iteration count and two keys
+derived from the password — never the password, never what a client
+needs to log in:
+
+```
+SaltedPassword = PBKDF2-HMAC-SHA256(password, salt, iterations, 32)   RFC 8018; password = its UTF-8 bytes, not normalised
+ClientKey      = HMAC-SHA256(SaltedPassword, "neuromz client key")
+StoredKey      = SHA-256(ClientKey)                                       the server keeps StoredKey
+ServerKey      = HMAC-SHA256(SaltedPassword, "neuromz server key")        ... and ServerKey
+AuthMessage    = "neuromz password" || Ns || Nc || u8 len(salt) || salt || u32 le iterations || user
+proof_c        = ClientKey XOR HMAC-SHA256(StoredKey, AuthMessage)        PROOF
+proof_s        = HMAC-SHA256(ServerKey, AuthMessage)                      WELCOME
+```
+
+This is SCRAM's construction (RFC 5802, as SCRAM-SHA-256 of RFC 7677 uses
+it) with the protocol's own labels and framing. The client runs PBKDF2 (the
+slow part) and sends `proof_c`; the server computes `HMAC(StoredKey,
+AuthMessage)`, recovers `ClientKey = proof_c XOR` that, and checks in
+constant time that `SHA-256(ClientKey)` is its StoredKey; then it sends
+`proof_s`, which the client checks: the server proves it holds ServerKey.
+The server never runs PBKDF2 to log anyone in. A wrong password, an
+unknown user and a user without a password get the same ERROR
+`unauthorized` ("the user name or the password is not valid"), and the
+connection closes. [`tests/vectors/auth.json`](tests/vectors/auth.json)
+has the whole derivation for a test user, and PBKDF2's own vectors (RFC
+7914 §11, and RFC 6070's inputs with SHA-256).
+
+**Setting a password.** `users.create` and `users.passwd` (§12.7) take the
+**verifier** — salt, iterations, StoredKey and ServerKey — computed by the
+client, not the password. The iteration count must be at least what the
+server asks for (`server.capabilities` → `authentication` →
+`password_iterations`; 600 000 on the reference server).
+
+### 6.3 Failures and locks
+
+A server counts failed logins per user name — existing or not, so a lock
+tells nothing either — and per address. After too many (the reference
+server: 5 for a name, 20 for an address, within twice the lockout) it
+refuses further attempts for a while, doubling for each lockout in a row:
+ERROR `too_many_failures` (109, request id 0, the connection closes) with
+`details`: `{"retry_after_s": int}`, sent before anything is checked, so
+a locked name cannot be tried at all. A server may keep its locks in
+memory only.
+
+### 6.4 What it protects, and what not
 
 * **The token is never sent.** A passive eavesdropper sees `key_id`, the
   nonces and two proofs: not enough to compute a proof for another
@@ -397,17 +492,47 @@ on the path could otherwise rewrite the greeting and pose as the server
   WELCOME. `key_id` is constant for a token, so a passive observer can
   tell connections of the same token apart from others. TLS (§16.2) will
   close these gaps; until then, a trusted network, an SSH tunnel or a VPN.
+* **Passwords: the password never travels, and neither does ClientKey.**
+  An eavesdropper sees the salt, the iterations and both proofs; each
+  guess of the password costs it the full PBKDF2 (600 000 HMACs on the
+  reference server), so a good password holds, a weak one does not. An
+  attacker on the path can lower the iterations it sends to 4 096 (the
+  client's floor) to make its offline guessing cheaper; it still cannot
+  log in.
+* **The accounts file is not password-equivalent** (unlike the tokens
+  file): StoredKey and ServerKey do not log anyone in. Whoever reads it can
+  pose as the server to the clients (ServerKey) and guess passwords
+  offline at PBKDF2 cost. Whoever reads it **and** records a login can
+  recover that user's ClientKey from the proof and log in as them, as in
+  SCRAM. Keep it readable by the server's account only.
+* **A verifier travels when a password is set.** `users.create` and
+  `users.passwd` carry StoredKey and ServerKey in the clear: on an
+  untrusted path, set passwords through an SSH tunnel, or on the server's
+  machine (`neuromz-server --create-admin` never uses the network).
+* **API tokens** have the properties of the tokens above; an expired or
+  deleted one fails like a wrong one.
 
-### 6.3 Permissions
+### 6.5 Permissions, projects and roles
 
-| permission | allows |
+Models, datasets, jobs and batches live in **projects**, namespaces of
+their own: a name is unique within its project. Every user has a default
+project (WELCOME's `project`); a request names another with `"project"`
+(§7.1). A user's **role** in a project decides what they may do there:
+
+| role | allows |
 |---|---|
-| `read` | every listing and description; `predict`, `test`, `generate`, `trace`; downloading files; subscribing to jobs |
-| `train` | `read`, and creating, uploading and deleting **one's own** models and datasets, starting and cancelling **one's own** jobs |
-| `admin` | everything, on everyone's resources |
+| `reader` | every listing and description; `predict`, `test`, `generate`, `trace`; downloading files; subscribing to jobs |
+| `trainer` | `reader`, and creating, uploading, overwriting and deleting **one's own** models and datasets, starting, cancelling and retrying **one's own** jobs |
+| `owner` | `trainer` on everyone's things in the project, its settings (§12.9), its members, deleting it |
 
-Not allowed: `forbidden`. Every model, dataset and job has an `owner`;
-everyone who can read sees all of them.
+The session's **scope** (WELCOME's `permissions`) caps the role: `read`
+reads in every project, whatever the role; `train` gives the role in full;
+`admin` (an administrator of the server) is owner of every project and
+manages users. A project one is no member of does not exist as far as one
+can tell: `not_found`, never `forbidden`. A role or scope that is too low:
+`forbidden`. A server with a tokens file and no accounts has one project,
+`"default"`, and each token's permission is its role there (`read` →
+reader, `train` → trainer, `admin` → admin).
 
 ## 7. Requests and responses
 
@@ -422,7 +547,9 @@ arguments:
 
 `"op"` is a `str` (§12 lists them); unknown arguments are ignored; a
 missing or mistyped argument is `bad_request`; an unknown operation is
-`unknown_operation`. The client chooses the request id: any `u32` but 0
+`unknown_operation`. Every operation on models, datasets, jobs and
+batches takes an optional `"project"` (str): the project it acts in,
+the session's default project (WELCOME) without it (§6.5). The client chooses the request id: any `u32` but 0
 that is not in flight on this connection. Clients should not reuse ids on
 a connection (a counter from 1 does).
 
@@ -463,6 +590,26 @@ request.)
 
 The server ignores DATA, END and ABORT frames whose id is not in flight:
 they may have crossed the request's last frame on the wire.
+
+### 7.5 Lists in pages
+
+Every listing (`models.list`, `datasets.list`, `jobs.list`,
+`batches.list`, `projects.list`, `users.list`, `tokens.list`) answers
+with a page:
+
+```
+C: {"op": "jobs.list", "limit": 1000}
+S: {"items": [...1000 jobs...], "next": "j2417", "total": 3416}
+C: {"op": "jobs.list", "limit": 1000, "cursor": "j2417"}
+S: {"items": [...], "next": "j1417", "total": 3416}
+```
+
+`limit` (int, 1–1 000) is the most items in the answer (default: 100 for
+jobs and batches, 1 000 for the others); `cursor` (str) is the previous
+answer's `next`; `next` is nil on the last page; `total`, where given,
+counts every item that matches. A cursor is opaque to the client. A page
+of 1 000 short objects stays far below a payload's 262 144 values (§4.2),
+so a list can always be read, however long it grows.
 
 ## 8. Byte streams
 
@@ -525,8 +672,8 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | event | `seq` | `data` |
 |---|---|---|
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (queued, running with its device and configuration, queued again after running out of GPU memory) |
-| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float}` |
-| `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float}`: live only, at most 4 a second |
+| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int}` |
+| `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
 
 * `state`, `epoch` and `end` are **numbered** (`seq` 1, 2, 3 … per job) and
@@ -537,6 +684,13 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 * Several subscriptions (to the same or other jobs) may be open on one
   connection, each under its own request id. ABORT ends one (§7.4).
 * `after` is optional (default 0).
+* `done` and `total` count batches over the whole run (`total` = epochs ×
+  batches per epoch, 0 until it is known); a run that stops early ends
+  with `done` below `total`.
+* A job interrupted by a restart of the server (`interrupted`, §13.3)
+  ends its subscription with its last `state` event, without `MORE`. When
+  it runs again it is the same job (the same id, `attempt` + 1) and its
+  events start again from `seq` 1.
 
 ## 10. Keep-alive and timeouts
 
@@ -546,6 +700,20 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
   flight. The reference server pings a connection that has a subscription
   open and has sent nothing for 30 s, so dead clients and stale NAT
   entries show.
+* **The heartbeat.** A server promises (WELCOME's `heartbeat_s`, 5 s on
+  the reference server) to answer a PING within that time while the
+  connection lives, however busy its work is: requests run apart from the
+  connection's reader. So a client that waits for an answer — a long
+  `models.test`, a subscription — tells a slow server from a dead link:
+  it sends a PING after a few seconds of silence, and when nothing at all
+  arrives, not even the PONG, for a few times `heartbeat_s`, the
+  connection is lost. The reference client pings after 2 s of silence and
+  gives up after 10 s, instead of waiting out its request timeout. Both
+  ends also turn on TCP keepalive (probes after 10 s of silence, every
+  5 s, 3 unanswered = dead, as far as the system allows), which finds a
+  dead peer when neither side has anything to send. A job is the
+  server's, not the connection's: after a lost connection, `jobs.status`
+  tells what became of it.
 * **Idle.** A connection with nothing in flight that receives no frame for
   `idle_timeout` seconds (WELCOME; 300 on the reference server) is closed
   by the server, after an ERROR `timeout` with request id 0. A client that
@@ -584,7 +752,8 @@ connection stays open.
 | 105 | `timeout` | the handshake did not finish in time, or the connection was idle (§10) |
 | 106 | `too_many_connections` | the server is at its connection limit: try again later |
 | 107 | `shutting_down` | the server is stopping |
-| 108 | `unauthorized` | the token is not valid, or authentication is required (§6) |
+| 108 | `unauthorized` | the token, or the user name and password, are not valid, or authentication is required (§6) |
+| 109 | `too_many_failures` | too many failed logins for this name or address: `details` `{"retry_after_s": int}` (§6.3) |
 | 200 | `bad_request` | an invalid REQUEST payload, a missing or mistyped argument, a stream where none belongs |
 | 201 | `unknown_operation` | `op` names no operation |
 | 202 | `invalid_name` | a model or dataset name breaks §1 |
@@ -598,13 +767,19 @@ connection stays open.
 | 400 | `not_found` | no such model, dataset or job |
 | 401 | `conflict` | the name exists (without `"overwrite": true`), the job already finished, the model is busy |
 | 402 | `queue_full` | the job queue is full: try again later |
-| 403 | `quota_exceeded` | the user's storage quota would be exceeded |
+| 403 | `quota_exceeded` | the project's or the user's storage quota would be exceeded (§12.9) |
+| 404 | `budget_exceeded` | the day's GPU minutes are used up and the request asked for `cuda` (§12.9) |
 | 500 | `internal` | a bug in the server |
 | 501 | `unavailable` | the requested device is not available |
 | 502 | `out_of_memory` | the model and batch do not fit the device: try a smaller batch |
 | 503 | `numeric` | the loss became NaN or infinite |
 
-A job that fails reports the same three fields in its `error` (§13.3).
+`details` keys the protocol defines: `job` (str) — the job an error is
+about (a refused `jobs.train` that already had an id, `jobs.status`,
+`jobs.cancel`, `jobs.retry`, a subscription), so a client can name it and
+ask about it later; `retry_after_s` (int) with `too_many_failures`;
+`min_major`, `major`, `minor` with `unsupported_version` (§5.4). A job
+that fails reports the same three fields in its `error` (§13.3).
 Clients must handle codes they do not know by their range: 1xx the
 connection, 2xx the request, 3xx permission, 4xx the state of things, 5xx
 the server.
@@ -622,7 +797,7 @@ used (`"device"`).
 | op | arguments | permission | result |
 |---|---|---|---|
 | `health` | — | any | `{"status": "ok", "protocol": "1.0"}` |
-| `server.info` | — | any | `{"name", "version", "protocol", "library", "started": int, "uptime_s": int, "session", "user": {"name", "permissions": [str]}}` |
+| `server.info` | — | any | `{"name", "version", "protocol", "library", "started": int, "uptime_s": int, "session", "mode": str, "user": {"name", "permissions": [str], "auth": str, "token": str\|nil, "project": str, "admin": bool}}` (`mode`: `tokens`, `users`, `both` or `none`) |
 | `server.capabilities` | — | any | below |
 
 `server.capabilities`, enough to choose a device, a batch size and a save
@@ -630,6 +805,8 @@ policy before sending work:
 
 ```
 {"protocol": "1.0", "auth": true,
+ "authentication": {"mode": "users", "methods": ["hmac-sha256", "password"], "password_iterations": 600000,
+                    "max_failures": 5, "lockout_s": 300},
  "backends": [
    {"name": "cpu", "available": true, "device": "host CPU (6 threads)", "threads": 6},
    {"name": "cuda", "available": true, "device": "NVIDIA GeForce GTX 1660 Ti",
@@ -641,23 +818,28 @@ policy before sending work:
  "limits": {"max_frame_mb": 4, "max_upload_mb": 64, "max_model_mb": 512, "max_layer_size": 16384,
             "max_epochs": 1000, "max_concurrent_jobs": 2, "queue_size": 16, "quota_per_user_mb": 2048,
             "client_model_hours": 24, "keep_finished_hours": 24, "max_inflight": 8,
-            "idle_timeout_s": 300, "max_connections": 64},
+            "idle_timeout_s": 300, "max_connections": 64, "heartbeat_s": 5, "gpu_minutes_per_day": 0},
+ "settings": {"project": "alice", "values": {...the settings in force for the caller, as settings.show (§12.9)...}},
  "trace": {"enabled": true, "max_events": 2000},
  "dataset_formats": ["csv", "text", "idx-images", "idx-labels"],
- "capabilities": ["events", "generate", "trace", "server-paths", "f32"]}
+ "capabilities": ["events", "generate", "trace", "server-paths", "f32", "paging", "heartbeat", "settings",
+                  "retention", "persistent-jobs", "batches", "users", "projects", "api-tokens"]}
 ```
 
 An unavailable backend has `"available": false` and `"reason": str`.
 `memory_*` are MiB (`memory_used_mb` and `memory_peak_mb` are `float`).
+`limits` are the server's own (the system level of §12.9); `settings` are
+what applies to the caller in its default project, each with the level it
+comes from.
 
 ### 12.2 Models
 
 | op | arguments | permission | result |
 |---|---|---|---|
 | `models.create` | below | `train` | `{"model": model, "explanation": [str], "created": bool}` |
-| `models.list` | — | `read` | `{"items": [model]}` (without `layers` and `config`) |
+| `models.list` | `limit`?, `cursor`? | `read` | a page (§7.5) of `[model]`, sorted by name (without `layers` and `config`) |
 | `models.describe` | `name` | `read` | the model object (§13.1) |
-| `models.delete` | `name` | `train` (owner) or `admin` | `{}`; `conflict` while a job trains it |
+| `models.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it |
 | `models.upload` | `name`, `size`, `save`?, `overwrite`? + stream (§8.1) | `train` | `{"model": model, "created": bool}` |
 | `models.download` | `name` | `read` | download (§8.2): `{"name", "version", "size", "storage"}`, then the file |
 
@@ -709,9 +891,9 @@ device.
 |---|---|---|---|
 | `datasets.upload` | `name`, `format`, `size`, `labels`?, `overwrite`? + stream (§8.1) | `train` | `{"dataset": dataset, "created": bool}` |
 | `datasets.register` | `name`, `path`, `format`, `labels`?, `overwrite`? | `train` | `{"dataset": dataset, "created": bool}` |
-| `datasets.list` | — | `read` | `{"items": [dataset]}` |
+| `datasets.list` | `limit`?, `cursor`? | `read` | a page (§7.5) of `[dataset]`, sorted by name |
 | `datasets.describe` | `name` | `read` | the dataset object (§13.2) |
-| `datasets.delete` | `name` | `train` (owner) or `admin` | `{}`; a registered path is forgotten, the file stays |
+| `datasets.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; a registered path is forgotten, the file stays; `conflict` while a queued or running job reads it |
 
 `format`: `"csv"` (numbers, the first columns inputs, the rest targets; a
 text last column is a class label), `"text"` (UTF-8: names one per line,
@@ -730,9 +912,10 @@ the allowed roots, with `/` between its parts (no `..`, nothing absolute:
 | op | arguments | permission | result |
 |---|---|---|---|
 | `jobs.train` | below | `train` | the job object (§13.3) |
-| `jobs.list` | `state`? | `read` | `{"items": [job]}`, newest first; `state` filters |
+| `jobs.list` | `state`?, `batch`?, `owner`?, `all_projects`?, `limit`?, `cursor`? | `read` | a page (§7.5) of `[job]`, newest first; `state`, `batch` and `owner` filter; `all_projects` (bool): every project one sees instead of one |
 | `jobs.status` | `id` | `read` | the job object |
-| `jobs.cancel` | `id` | `train` (owner) or `admin` | the job object; `conflict` if it finished |
+| `jobs.cancel` | `id` | `train` (its owner, the project's owner) or `admin` | the job object; `conflict` if it finished |
+| `jobs.retry` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, queued again (`attempt` + 1); `conflict` unless it `failed`, was `cancelled` or `interrupted` |
 | `jobs.subscribe` | `id`, `after`? | `read` | a subscription (§9) |
 | `jobs.model` | `id` | `read` | download (§8.2) of the job's trained model, while the job is kept |
 
@@ -742,9 +925,25 @@ dataset used as the validation set, like `--val-file`); `device`; `save`
 option arguments, `["--epochs", "5", "--lr", "0.01"]`); `limit` (int: train
 on the first N samples); `header` (bool, CSV: whether the first line is a
 header; detected without it). Options override the model's stored
-training configuration for this run. The job is queued and run by one of
-the server's workers (at most `max_concurrent_jobs` at once):
-`queue_full`, or `unavailable` when the requested device cannot be used.
+training configuration for this run; `batch` (str: a batch of the same
+project, §12.10). The job is queued and run by one of the server's
+workers: `queue_full` when the server's, the project's or the user's
+queue is full, `invalid_argument` for more epochs than `max_epochs`
+allows, `unavailable` when the requested device cannot be used,
+`budget_exceeded` for `cuda` after the day's GPU minutes (§12.9). The
+server chooses the next job round robin between users, within each
+user's and each project's `max_concurrent_jobs`. A job that writes its
+model (`save: "server"`, or a client model) holds it while it is queued
+or running: a second such job on the same model is `conflict`.
+
+**Jobs outlive the server.** A server that stops (or crashes) keeps its
+queue: queued jobs are queued again when it starts; a job that was
+running is `interrupted`, and queued again by itself only when that is
+safe — its model and datasets are unchanged since it started, so the run
+gives what the first would have — or left `interrupted` for
+`jobs.retry`. A clean stop interrupts running jobs after their current
+batch without writing anything, so that they can resume. Each run of a
+job counts in `attempt`.
 
 **`jobs.cancel`**: a queued job is cancelled at once; a running one stops
 after its current batch (the model keeps the weights of the batches
@@ -822,6 +1021,96 @@ carried as bytes, not re-encoded: a web page or the program reads it as
 it is. `truncated` is true when the server's `max_events` cut it short.
 A server that disables traces answers `forbidden`.
 
+### 12.7 Users and API tokens
+
+On a server with accounts (capability `users`); otherwise `forbidden`.
+Passwords never travel: `users.create` and `users.passwd` take the
+**verifier** of §6.2 — `salt` (bin, 16), `iterations` (int, at least the
+server's `password_iterations`), `stored_key` and `server_key` (bin, 32
+each) — computed by the client.
+
+| op | arguments | permission | result |
+|---|---|---|---|
+| `users.list` | `limit`?, `cursor`? | `admin` | a page of `[user]` (§13.6), sorted by name |
+| `users.describe` | `name`? | oneself, or `admin` | the user (default: oneself) |
+| `users.create` | `name`, `admin`? (bool), the verifier? | `admin` | the user; without a verifier the user has no password (API tokens only). The user's own project (their name, or the name and `-2`, `-3`, … when taken) is created with them |
+| `users.passwd` | `name`?, the verifier | oneself from a password session, or `admin` | the user |
+| `users.delete` | `name` | `admin` | `{}`; their tokens go, their projects (with the data) pass to the admin who deletes them; `conflict` for the last admin |
+| `tokens.create` | `name`, `scope`? (`read`, `train` — the default — or `admin`), `expires_hours`?, `key`? (bin, 32), `user`? | oneself, or `admin` for `user` | `{"token": token}` (§13.6); without `key` the server draws the token and adds `"secret": str`, shown once |
+| `tokens.list` | `user`?, `all`? (bool, admin) | oneself, or `admin` | `{"items": [token], "next": nil}` |
+| `tokens.delete` | `name`, `user`? | oneself, or `admin` | `{}` |
+
+`key` is `SHA-256(token)` of a token the client drew (`nmz_` and 48 hex
+digits on the reference client): the token itself never crosses the
+network. A token's scope is at most its user's (`admin` for admins
+only), and a `read` session makes `read` tokens only.
+
+### 12.8 Projects
+
+| op | arguments | permission | result |
+|---|---|---|---|
+| `projects.list` | `limit`?, `cursor`? | `read` | a page of the projects one is a member of (every one for an admin), sorted by name |
+| `projects.describe` | `name`? | a member, or `admin` | the project (§13.7) (default: one's default project) |
+| `projects.create` | `name`, `owner`? (admin) | `train` | the project; the caller (or `owner`) is its owner; `conflict` if the name is taken |
+| `projects.delete` | `name`, `force`? (bool) | its owner, or `admin` | `{}`; `conflict` while it has queued or running jobs, or models and datasets (without `force`: with it they are deleted too). `"default"` stays |
+| `projects.grant` | `name`, `user`, `role` (`reader`, `trainer`, `owner`) | its owner, or `admin` | the project |
+| `projects.revoke` | `name`, `user` | its owner, or `admin` | the project; the project's owner stays |
+
+A project's name follows the rules of §1. A server with a tokens file and
+no accounts has the one project `"default"` (projects.create is
+`forbidden` there).
+
+### 12.9 Settings: quotas, limits, retention
+
+Settings are inherited **system → user → project**: the system level is
+the server's configuration; a user's and a project's levels may set a
+value, and a lower level may only **tighten** what the level above
+allows. What applies to a request is the stricter of its project's value
+(system → the project's owner → the project) and the acting user's
+(system → the user).
+
+| key | type | |
+|---|---|---|
+| `quota_mb` | int | MiB of models and datasets: a project's own, and everything a user created (0 = unlimited) |
+| `max_concurrent_jobs` | int ≥ 1 | jobs training at once (the system: the server's workers) |
+| `max_queued_jobs` | int ≥ 1 | jobs waiting (the system: the server's queue) |
+| `max_epochs` | int ≥ 1 | epochs of one job |
+| `max_upload_mb` | int ≥ 1 | the largest upload, MiB |
+| `gpu_minutes_per_day` | int | GPU time per user and per project per day (UTC), minutes (0 = unlimited). Over it, `auto` runs on the CPU; `cuda` waits for the next day (a request asking for `cuda` then is `budget_exceeded`) |
+| `dataset_retention` | str | when datasets are deleted (§14) |
+| `model_retention` | str | when stored (`save: "server"`) models are deleted (§14) |
+| `client_model_retention` | str | when `save: "client"` models are deleted (§14) |
+
+| op | arguments | permission | result |
+|---|---|---|---|
+| `settings.show` | `project`? \| `user`? \| `system`? (bool) | a member / oneself / anyone (an admin: any) | `{"level": "project"\|"user"\|"system", "target": str\|nil, "settings": {KEY: setting}, "usage": int}` |
+| `settings.set` | `project`? \| `user`?, `key`, `value` | the project's owner / `admin` | as `settings.show`; `invalid_argument` when the value would exceed the level above |
+
+A setting: `{"value": the effective value, "source": "system"|"user:NAME"|"project:NAME", "set": the value set at this level or nil, "what": str}`.
+`value` is an int or, for the retention keys, a str; `nil` in
+`settings.set` removes the level's own value (it inherits again).
+Without `project` and `user`, both operations act on the default project.
+`usage` is bytes: the project's, or the user's.
+
+An int limit is tighter when smaller (0, unlimited, is the loosest); a
+retention policy is tighter when it keeps every condition of the policy
+above, a `ttl` as short or shorter.
+
+### 12.10 Batches
+
+A batch groups jobs (one per file of a data set, say) and adds up their
+progress.
+
+| op | arguments | permission | result |
+|---|---|---|---|
+| `batches.create` | `label`? | `train` | `{"batch": batch}` (§13.5) |
+| `batches.list` | `limit`?, `cursor`? | `read` | a page of `[batch]`, newest first |
+| `batches.status` | `id` | `read` | the batch |
+| `batches.cancel` | `id` | `train` | the batch: its queued and running jobs (one's own, or every one for the project's owner) are cancelled |
+
+A job joins a batch with `"batch": id` in `jobs.train`; `jobs.list` with
+`"batch"` lists them. A batch is forgotten with its last job.
+
 ## 13. Objects
 
 ### 13.1 Model
@@ -858,10 +1147,11 @@ path). `sha256` is lowercase hexadecimal.
 ### 13.3 Job
 
 ```
-{"id": "j12", "type": "train", "state": "running", "owner": "alice",
+{"id": "j12", "type": "train", "state": "running", "project": "alice", "batch": "b3", "owner": "alice",
  "model": "xor", "dataset": "xor", "validation": nil,
- "device_requested": "auto", "device": "cuda", "save": "server",
+ "device_requested": "auto", "device": "cuda", "save": "server", "attempt": 1,
  "created": 1795874520, "started": 1795874520, "finished": nil,
+ "done": 41, "total": 200, "unit": "batches", "waiting": nil,
  "config": "sgd lr 0.5, momentum 0.9, batch 4, max epochs 200, target loss 0.001, shuffle on",
  "progress": {"epoch": 41, "epochs": 200, "batch": 1, "batches": 1, "loss": 0.21,
               "accuracy": 0.75, "val_loss": nil, "val_accuracy": nil,
@@ -869,14 +1159,57 @@ path). `sha256` is lowercase hexadecimal.
  "result": nil, "error": nil, "output_model": nil, "gpu_memory_peak_mb": nil}
 ```
 
-`state`: `queued` → `running` → `succeeded` | `failed` | `cancelled`.
-`progress` is nil until the job starts. `result` (when it succeeded, or
+`state`: `queued` → `running` → `succeeded` | `failed` | `cancelled`, or
+`interrupted` (the server stopped while it ran: §12.4); `failed`,
+`cancelled` and `interrupted` go back to `queued` with `jobs.retry`.
+`done` and `total` count batches (`total` 0 until known); `waiting`
+(str) says why a queued job does not run yet (another job of the user's,
+the GPU budget, ...). `progress` is nil until the job starts. `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
 "accuracy", "val_loss", "val_accuracy" (float or nil), "converged": bool,
 "stopped": bool, "best_epoch": int}`, as the library reports them.
-`error`: `{"code": int, "name": str, "message": str}` (§11). `output_model`:
-where the trained model went (§14). Finished jobs are kept for
-`keep_finished_hours`; a restart of the server forgets jobs.
+`error`: `{"code": int, "name": str, "message": str}` (§11); an
+interrupted job's is `shutting_down`. `output_model`: where the trained
+model went (§14). Finished jobs are kept for `keep_finished_hours`, across
+restarts.
+
+### 13.4 Model and dataset: where they are, and when they go
+
+Models and datasets carry `"project"`, `"expires"` (a time, when a `ttl`
+retention applies, else nil) and, when the retention says so,
+`"deleted_when_downloaded": true` (models) or
+`"deleted_after_training": true` (datasets).
+
+### 13.5 Batch
+
+```
+{"id": "b3", "project": "alice", "owner": "alice", "label": "monthly shards", "created": 1795874400,
+ "state": "running", "jobs": 66, "jobs_finished": 40,
+ "counts": {"queued": 24, "running": 2, "succeeded": 40, "failed": 0, "cancelled": 0, "interrupted": 0},
+ "done": 1040, "total": 1716, "total_unknown": 24, "unit": "batches"}
+```
+
+`state`: `empty`, `queued`, `running`, then `succeeded`, `failed`,
+`cancelled` or `interrupted` (the worst of its jobs). `total_unknown`
+counts jobs that have not started, whose batches are not known yet.
+
+### 13.6 User and token
+
+```
+{"name": "alice", "admin": false, "password": true, "created": 1795874000, "default_project": "alice",
+ "projects": [{"name": "alice", "role": "owner"}, {"name": "shared", "role": "reader"}], "tokens": 1}
+{"user": "alice", "name": "ci", "scope": "read", "key_id": "894d4c6a4159dd49", "created": 1795874100,
+ "expires": nil, "last_used": 1795875000}
+```
+
+### 13.7 Project
+
+```
+{"name": "shared", "owner": "alice", "created": 1795874200, "default": false,
+ "members": [{"user": "alice", "role": "owner"}, {"user": "bob", "role": "trainer"}], "usage": 1048576}
+```
+
+`default` is true for the caller's default project; `usage` is bytes.
 
 ## 14. Where models are kept (`save`)
 
@@ -884,9 +1217,10 @@ Every model has a `storage`:
 
 * `"server"`: kept in the server's model store; survives restarts; counts
   towards the owner's quota.
-* `"client"`: kept for the client only: not written to the server's
-  store, forgotten `client_model_hours` after its last use (`expires`) and
-  at a restart. The client downloads it to keep it.
+* `"client"`: kept for the client: apart from the server's store, and
+  deleted by its retention (below) — after a whole download, after a time
+  unused, or both. It survives restarts. The client downloads it to keep
+  it.
 
 Operations that create or change a model take `"save": "server"` or
 `"client"`; without it the server's default applies. A server allows one
@@ -901,7 +1235,21 @@ or both (`server.capabilities` → `save`); others get `save_not_allowed`.
     was; the result becomes a new `client` model named `NAME.jID` (e.g.
     `xor.j12`), in `output_model`, also downloadable with `jobs.model`.
   * A cancelled job writes the batches it finished, by the same rules; a
-    failed job writes nothing.
+    failed or interrupted job writes nothing.
+
+**Retention** (settings `dataset_retention`, `model_retention`,
+`client_model_retention`, §12.9): `"keep"`, or conditions — any of which
+deletes — separated by commas:
+
+| condition | applies to | deletes |
+|---|---|---|
+| `ttl:HOURS` | all three | after HOURS without use (a download, an inference, a job) |
+| `downloaded` | stored and client models | after a whole download of the current version (`models.download`, `jobs.model`) |
+| `delete_after_training` | datasets | once a job trained on it and no queued or running job reads it |
+
+Nothing in use goes: a model a job holds, a dataset a job will read. The
+reference server applies retention once a minute; its default for client
+models is `ttl:24` (`client_model_hours`).
 
 ## 15. Limits
 
@@ -915,6 +1263,9 @@ or both (`server.capabilities` → `save`); others get `save_not_allowed`.
 * Uploads (`size`) over `max_upload_mb` MiB, a model over `max_model_mb`
   MiB: `payload_too_large`. An answer that would not fit in one frame for
   the client (`max_frame_out`): `payload_too_large` — ask for less.
+* Quotas and limits per user and per project are settings (§12.9): an
+  upload over `max_upload_mb`, a store over `quota_mb`
+  (`quota_exceeded`), more epochs than `max_epochs`.
 * `epochs` above `max_epochs`: `invalid_argument`. A model description
   with a number (units, filters, a dimension) above `max_layer_size`:
   `invalid_argument`, before anything is built.
@@ -949,6 +1300,18 @@ name optional parts; in protocol 1 so far:
 | `trace` | `models.trace` is enabled |
 | `server-paths` | `datasets.register` is allowed |
 | `f32` | `bin (f32)` inputs |
+| `paging` | lists in pages: `limit`, `cursor`, `next` (§7.5) |
+| `heartbeat` | WELCOME's `heartbeat_s`, PING answered within it (§10) |
+| `settings` | `settings.show`, `settings.set` (§12.9) |
+| `retention` | retention policies; client models survive restarts (§14) |
+| `persistent-jobs` | jobs survive restarts; `interrupted`, `jobs.retry` (§12.4) |
+| `batches` | `batches.*`, `"batch"` in `jobs.train` (§12.10) |
+| `users` | password logins (§6.2) and `users.*` (§12.7) |
+| `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
+| `api-tokens` | `tokens.*` (§12.7) |
+
+A server with a tokens file only has the first ten and the one project
+`"default"`; a server with accounts has all of them.
 
 ### 16.2 TLS, later
 
@@ -975,7 +1338,12 @@ payload as JSON with `bin` as hexadecimal, or the reason it is invalid).
   proof computed from a test token, a welcome, requests, a stream with its
   END, an error, and invalid frames;
 * `auth.json`: the key, key id and proofs for a test token and nonces,
-  and HMAC-SHA256 checks (RFC 4231).
+  and HMAC-SHA256 checks (RFC 4231); the password login of a test user
+  (salt, iterations, SaltedPassword, ClientKey, StoredKey, ServerKey and
+  both proofs, §6.2) and PBKDF2-HMAC-SHA256 checks (RFC 7914 §11, RFC
+  6070's inputs with SHA-256); `frame-greeting-users`,
+  `frame-hello-password`, `frame-challenge`, `frame-proof` and
+  `frame-welcome-password` are that login's frames.
 
 The vectors are written by the C implementation (`nmzp`) and checked by
 its tests in CI; another implementation passes when it decodes every valid

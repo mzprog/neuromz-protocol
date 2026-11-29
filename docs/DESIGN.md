@@ -6,7 +6,8 @@ in [neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/2.0.0-dev/doc
 the reference server's in
 [neuromz-server/docs/DESIGN.md](https://github.com/mzprog/neuromz-server/blob/2.0.0-dev/docs/DESIGN.md).
 Decisions here are numbered P1, P2, …; P1–P17 are the HTTP stage of early
-development (withdrawn), P18 onwards the NeuroMZ protocol; P38–P41, P43 and
+development (withdrawn), P18 onwards the NeuroMZ protocol (P48–P54: users,
+projects, settings, paging, the heartbeat, persistent jobs); P38–P41, P43 and
 P46 are shared by every NeuroMZ repository. The records P18–P42 call the HTTP
 stage "protocol 1" and the binary protocol "protocol 2"; since P44 the
 binary protocol is protocol 1.
@@ -105,7 +106,7 @@ P24. **Authentication: HMAC-SHA256 challenge and response, keyed by
     nonces; the server answers with its own proof, so the client knows it
     reached the server that holds its token (mutual). Every proof is
     compared in constant time; an unknown key id and a wrong proof get the
-    same answer. The limits are written down in PROTOCOL §6.2: the tokens
+    same answer. The limits are written down in PROTOCOL §6.4: the tokens
     file is now token-equivalent for this protocol, a recorded handshake
     allows offline guessing of weak tokens (the generated ones have 192
     random bits), and nothing after the handshake is protected. A client
@@ -120,7 +121,7 @@ P25. **TLS deferred; the handshake leaves the door open.** TLS is a large
     reserved now) instead of HELLO, both run TLS on the same connection,
     and the handshake starts again inside it with a new nonce; the proofs
     could then bind the TLS channel. Until then: a trusted network, an SSH
-    tunnel or a VPN — PROTOCOL §2 and §6.2 say so.
+    tunnel or a VPN — PROTOCOL §2 and §6.4 say so.
 
 P26. **Several requests at once on one connection, answered in any
     order.** The client numbers its requests; the server runs each in its
@@ -369,6 +370,105 @@ P47. **Warnings are errors here, not in the projects that fetch `nmzp`.**
     that to `src/client.c`; the checks still see every warning, because
     `linux-check.sh` turns `-DNMZP_WERROR=ON` on everywhere (P46).
 
+P48. **Passwords: SCRAM's construction, our own framing, one more round
+    trip.** A password login needs the user's salt before the client can
+    prove anything, and the greeting comes before the client says who it
+    is, so the login adds two frames: HELLO names the user, the server's
+    CHALLENGE (`0x05`) gives the salt and the iteration count, the
+    client's PROOF (`0x06`) answers, WELCOME carries the server's proof.
+    The derivation is SCRAM-SHA-256's (RFC 5802 / 7677): PBKDF2-HMAC-SHA256
+    of the password, ClientKey and ServerKey from it, the server keeping
+    StoredKey = SHA-256(ClientKey) and ServerKey. Of the options, it is the
+    one where the server's file does not log anyone in (a SHA-256 of the
+    password, or the derived key itself, would be password-equivalent, as
+    the tokens file is), the password never travels, the server proves
+    itself, and the server never runs PBKDF2 at login (the client does),
+    so a flood of logins costs the server HMACs, not 600 000 of them each.
+    SCRAM's text format (`n,,n=user,r=...`) is left out: the protocol
+    already has typed maps, and one framing to implement is enough; the
+    AuthMessage binds both nonces, the salt, the iterations and the user.
+    PBKDF2, HMAC and SHA-256 are the library's own (P15), checked against
+    RFC 7914's and RFC 6070's vectors and, for the whole login, against an
+    independent implementation (Python's hashlib) when the vectors were
+    written. Setting a password sends the verifier, computed by the
+    client, never the password. The client refuses fewer than 4 096 or more
+    than 10 000 000 iterations: an attacker on the path could otherwise ask
+    for one iteration and make a recorded login cheap to guess; the
+    reference server asks for 600 000 (OWASP, 2023).
+
+P49. **Unknown names look like known ones; locks count names that do not
+    exist.** An unknown user gets a CHALLENGE too, with a salt that is an
+    HMAC of the name under a secret the server keeps — the same at every
+    attempt and across restarts, so comparing two challenges tells
+    nothing — and its proof is checked against a StoredKey nobody has a
+    preimage of, along the same code path, then refused with the same
+    words as a wrong password. Failed logins are counted per name (known
+    or not) and per address; a lock answers `too_many_failures` (109,
+    `details.retry_after_s`) before any check, so a lock reveals nothing
+    and stops guessing at once. A new error code rather than
+    `unauthorized`, because a client should wait, not ask for another
+    password.
+
+P50. **Projects are namespaces in the protocol, and invisible when they are
+    not yours.** Every operation on models, datasets, jobs and batches
+    takes `"project"`, defaulting to the session's project (WELCOME): one
+    connection can work in several projects, and a request says where it
+    acts, which a stateful "use project" frame would hide. A project one
+    is not a member of answers `not_found`, never `forbidden`, so its
+    existence is not told. Roles (reader, trainer, owner) are per project;
+    the session's scope (`read`, `train`, `admin`) caps them, so a read
+    token stays a read token in its owner's projects. A tokens-only server
+    has the one project `"default"`, and its tokens' permissions are their
+    roles there: both kinds of server are valid, and a client tells them
+    apart by `auth_methods` and the capabilities `users` and `projects`.
+
+P51. **Settings are inherited, and only ever tightened.** Quotas, limits
+    and retention policies have three levels — the system (the server's
+    configuration), a user, a project — and a lower level may only make a
+    value stricter. That keeps an administrator's limit a limit whatever a
+    project owner sets, and gives one rule for every key: smaller for
+    numbers (0, unlimited, the loosest), a superset of conditions for
+    retention. A project's chain runs through its owner, and a request
+    obeys the stricter of its project's value and the acting user's.
+    `settings.show` says for each value where it comes from, as the
+    server's `--print-config` does for its configuration.
+
+P52. **Lists come in pages, and every page is readable.** The field report
+    found `jobs.list` unreadable after a few thousand jobs: the answer had
+    more values than a payload may hold (P32), so the server's own client
+    library refused it. Every listing takes `limit` (at most 1 000) and an
+    opaque `cursor`, and answers `next` and, where cheap, `total`; 1 000
+    short objects stay well below 262 144 values. Cursors are the last
+    item's key (a name, or a job's id, newest first), so pages stay
+    consistent while items are added. A server that does not page (an
+    older one) has no `paging` capability.
+
+P53. **A heartbeat on the connection, and TCP keepalive under it.** In the
+    field report a dead WiFi link looked like a slow server for ten minutes.
+    The server now promises (WELCOME's `heartbeat_s`) to answer a PING
+    within a few seconds whatever it is doing — its connection reader is
+    never busy with work — so a waiting client pings after two seconds of
+    silence and calls the connection lost after ten seconds without any
+    frame, not even the PONG. Only answers to the client's own heartbeat
+    (its payload `nmzp heartbeat`) are swallowed by the library; a PING a
+    program sends itself is answered as before. Keepalive (10 s, then every
+    5 s, 3 probes) finds a dead peer when neither side sends: it is set in
+    `sock.c`, the portability layer. Every error about a job names it
+    (`details.job`), and jobs outlive connections, so a client can ask
+    after a drop what happened.
+
+P54. **Jobs outlive the server; batches add them up.** A restart used to
+    forget every job (S13). Now a queued job stays queued, and one that was
+    running is `interrupted` and queued again by itself only when that
+    gives the result it would have had — its model's version and its
+    datasets' SHA-256 unchanged since it started — else left for
+    `jobs.retry`; `attempt` counts the runs. A stop interrupts running jobs
+    without writing anything, for the same reason. Progress is `done` and
+    `total` batches; a batch groups jobs and adds their progress up. The
+    states keep their names (`queued`, `succeeded`): renaming them to
+    `pending` and `done` would break every client for nothing; `interrupted`
+    is the one new state.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
@@ -400,7 +500,7 @@ P17. Fuzzed under sanitizers — *kept*, P36.
 
 ## Deferred
 
-TLS (P25); paging of lists; resumable uploads; per-model access lists
-beyond owner and admin; job types for `step`, `gradcheck` and `compare`;
+TLS (P25); resumable uploads; per-model access lists
+beyond projects and their roles; job types for `step`, `gradcheck` and `compare`;
 the PHP client library (`neuromz-php`: pure PHP, then a C extension with
 the same API).

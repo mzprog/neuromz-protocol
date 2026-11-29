@@ -14,6 +14,51 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### Users, projects, settings, paging, a heartbeat, persistent jobs — 2026-11-29
+
+- **Password logins** (§5.5, §6.2, P48): HELLO with `"auth": "password"`
+  and the user, then the new frames CHALLENGE (`0x05`: salt, iterations)
+  and PROOF (`0x06`); SCRAM-SHA-256's construction (PBKDF2-HMAC-SHA256,
+  ClientKey, StoredKey, ServerKey). The password never travels; the
+  server keeps StoredKey and ServerKey. `nmzp_pbkdf2_sha256`,
+  `nmzp_pw_keys`, `nmzp_pw_proof`, `nmzp_pw_server_proof`,
+  `nmzp_pw_check`; the client logs in with `nmzp_client_login`. PBKDF2 is
+  checked against RFC 7914 §11 and RFC 6070's inputs with SHA-256; the
+  whole login was checked against an independent implementation.
+- **Unknown names and locks** (§6.3, P49): an unknown user gets a fake,
+  stable salt; error `too_many_failures` (109) with
+  `details.retry_after_s`.
+- **Greeting `auth_methods`**; WELCOME's `auth`, `project`,
+  `heartbeat_s`.
+- **Projects and roles** (§6.5, P50): `"project"` in every request on
+  models, datasets, jobs and batches; reader, trainer, owner, capped by
+  the session's scope; `projects.*`, `users.*`, `tokens.*` (API tokens,
+  drawn by the client: only their SHA-256 travels).
+- **Settings** (§12.9, P51): quotas, limits, the GPU budget and retention
+  policies, system → user → project, only ever tightened; `settings.show`,
+  `settings.set`; error `budget_exceeded` (404).
+- **Paging** (§7.5, P52): `limit`, `cursor`, `next`, `total` on every
+  list — the field report's unreadable `jobs.list` is read in pages now.
+- **The heartbeat** (§10, P53): the server answers PING within
+  `heartbeat_s`; the client pings after 2 s of silence and reports a lost
+  connection after 10 s (`ping_ms`, `lost_ms`); TCP keepalive in
+  `sock.c` (`nmzp_keepalive`). Errors carry `details.job`;
+  `nmzp_error.job` and `.retry_after_s` read them.
+- **Persistent jobs and batches** (§12.4, §12.10, §13, P54): the state
+  `interrupted`, `jobs.retry`, `attempt`, `done`/`total`; `batches.*`.
+- **Retention** (§14): `keep`, `ttl:HOURS`, `downloaded`,
+  `delete_after_training`; client models survive restarts.
+- Capabilities `paging`, `heartbeat`, `settings`, `retention`,
+  `persistent-jobs`, `batches`, `users`, `projects`, `api-tokens`.
+- Vectors: the test user's login in `auth.json` (with PBKDF2's vectors) and
+  the frames `frame-greeting-users`, `frame-hello-password`,
+  `frame-challenge`, `frame-proof`, `frame-welcome-password`; every
+  earlier vector is unchanged.
+- Conformance: paging, the heartbeat, the password login (with `--user`
+  and `--password -` for a known account, `NMZP_PASSWORD`), projects and
+  settings, batches and errors naming the job; its raw sessions turn the
+  client's heartbeat off. The fuzzer reads CHALLENGE and PROOF frames.
+
 ### GCC 12 and Clang warnings, linux-check.sh — 2026-11-28
 
 - **Fixed: undefined behaviour when a connection broke** (`src/client.c`).
