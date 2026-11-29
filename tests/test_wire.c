@@ -517,7 +517,9 @@ static void test_names_time_hosts(void) {
 static void test_connect_errors(void) {
     char err[600];
     nmzp_socket s;
-    s = nmzp_connect("127.0.0.1", 1, 2000, err, sizeof err);
+    /* 5 s: Windows retries a SYN answered by a reset twice, so a refusal takes
+     * about 2 s there even on 127.0.0.1 (at once elsewhere) */
+    s = nmzp_connect("127.0.0.1", 1, 5000, err, sizeof err);
     CHECK(s == NMZP_NO_SOCKET);
     CHECK(strstr(err, "nothing listens on that port") != NULL);
     CHECK(strstr(err, "progress") == NULL); /* never "Operation now in progress" */

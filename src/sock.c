@@ -246,19 +246,20 @@ nmzp_socket nmzp_connect(const char *host, int port, int timeout_ms, char *err, 
                 code = e; /* refused at once, no route, ... */
             } else {
                 int w = wait_for(s, 1, timeout_ms);
-                if (w == 1) {
-                    int soerr = 0;
+                if (w == 0) {
+                    timed_out = 1;
+                } else {
+                    /* the reason the connect failed (the field report saw EINPROGRESS here); Windows
+                     * reports a failed connect in select's exception set (w = -1), the reason here too */
+                    int soerr = 0, got;
 #if defined(_WIN32)
                     int len = sizeof soerr;
 #else
                     socklen_t len = sizeof soerr;
 #endif
-                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len) == 0 && soerr == 0) r = 0;
-                    else code = soerr; /* the reason the connect failed (the field report saw EINPROGRESS here) */
-                } else if (w == 0) {
-                    timed_out = 1;
-                } else {
-                    code = last_error();
+                    got = getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len) == 0;
+                    if (w == 1 && got && soerr == 0) r = 0;
+                    else code = got && soerr ? soerr : last_error();
                 }
             }
         }
