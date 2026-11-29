@@ -318,7 +318,8 @@ nmzp_socket nmzp_listen(const char *bind, int port, int backlog, int *bound, cha
 /* Wait up to timeout_ms for a connection: the socket, or NMZP_NO_SOCKET
  * (*timed_out = 1 when nothing came). peer: "address:port". */
 nmzp_socket nmzp_accept(nmzp_socket s, int timeout_ms, int *timed_out, char *peer, size_t peern);
-int nmzp_send_all(nmzp_socket s, const void *p, size_t n); /* 0 = ok */
+int nmzp_send_all(nmzp_socket s, const void *p, size_t n); /* 0 = ok, -2 = no progress for the send timeout */
+int nmzp_socket_send_timeout(nmzp_socket s, int ms); /* SO_SNDTIMEO: sending that makes no progress for ms fails (P63) */
 /* > 0 bytes, 0 = closed by the peer, -1 = error, -2 = nothing within timeout_ms */
 long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms);
 void nmzp_close(nmzp_socket s);
@@ -364,11 +365,13 @@ typedef struct nmzp_client {
     int max_frame_in;  /* announced in HELLO (0: the server's) */
     int ping_ms;       /* §10 heartbeat: PING after this much silence while waiting (default 2000; 0 = off) */
     int lost_ms;       /* ... and the connection is lost after this much (default 10000) */
+    int send_stall_ms; /* sending that makes no progress for this long: the connection is lost (default
+                          10000, P63: a link lost during an upload is said in seconds; 0 = the system's) */
     /* from the handshake */
     int connected, major, minor;
     char server[64], server_version[32], user[64], session[32];
     char permissions[64];   /* "read,train" */
-    char capabilities[512]; /* "events,generate,..." */
+    char capabilities[1024]; /* "events,generate,..." */
     char auth_methods[64];  /* the greeting's: "hmac-sha256,password" */
     char auth_used[16];     /* "hmac-sha256", "password", "none" */
     char default_project[65]; /* WELCOME's "project" */

@@ -536,8 +536,38 @@ static void test_connect_errors(void) {
     }
 }
 
+
+/* P63: a peer that takes nothing more (a lost link): sending fails within
+ * the send timeout instead of waiting for the system's retransmissions */
+static void test_send_stall(void) {
+    char err[600], peer[64];
+    int port = 0, to = 0, r;
+    double t0;
+    nmzp_socket ls = nmzp_listen("127.0.0.1", 0, 4, &port, err, sizeof err), cs, as;
+    static char block[1 << 20];
+    size_t sent = 0;
+    CHECK(ls != NMZP_NO_SOCKET);
+    if (ls == NMZP_NO_SOCKET) return;
+    cs = nmzp_connect("127.0.0.1", port, 5000, err, sizeof err);
+    as = nmzp_accept(ls, 5000, &to, peer, sizeof peer); /* accepted, and never read */
+    CHECK(cs != NMZP_NO_SOCKET && as != NMZP_NO_SOCKET);
+    if (cs == NMZP_NO_SOCKET || as == NMZP_NO_SOCKET) return;
+    CHECK(nmzp_socket_send_timeout(cs, 300) == 0);
+    t0 = nmzp_clock();
+    for (r = 0; r == 0 && sent < ((size_t)1 << 30);) { /* the buffers fill, then nothing moves */
+        r = nmzp_send_all(cs, block, sizeof block);
+        if (r == 0) sent += sizeof block;
+    }
+    CHECK(r == -2);
+    CHECK(nmzp_clock() - t0 < 20.0);
+    nmzp_close(cs);
+    nmzp_close(as);
+    nmzp_close(ls);
+}
+
 int main(void) {
     test_connect_errors();
+    test_send_stall();
     test_mpack_write();
     test_mpack_read();
     test_utf8();

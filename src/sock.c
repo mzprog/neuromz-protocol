@@ -37,6 +37,7 @@ static int last_error(void) { return WSAGetLastError(); }
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 typedef int sys_socket;
@@ -378,14 +379,31 @@ nmzp_socket nmzp_accept(nmzp_socket ls, int timeout_ms, int *timed_out, char *pe
     return (nmzp_socket)c;
 }
 
+/* sending that makes no progress for ms fails (P63): a blocking send()
+ * returns what it sent before the timeout, or the timeout's error */
+int nmzp_socket_send_timeout(nmzp_socket ns, int ms) {
+#if defined(_WIN32)
+    DWORD t = ms > 0 ? (DWORD)ms : 0;
+    return setsockopt(sys(ns), SOL_SOCKET, SO_SNDTIMEO, (const char *)&t, sizeof t) == 0 ? 0 : -1;
+#else
+    struct timeval tv;
+    tv.tv_sec = ms > 0 ? ms / 1000 : 0;
+    tv.tv_usec = ms > 0 ? (ms % 1000) * 1000 : 0;
+    return setsockopt(sys(ns), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0 ? 0 : -1;
+#endif
+}
+
 int nmzp_send_all(nmzp_socket s, const void *p, size_t n) {
     const char *c = (const char *)p;
     while (n > 0) {
         int chunk = n > 1048576 ? 1048576 : (int)n;
         int k = (int)send(sys(s), c, chunk, SEND_FLAGS);
         if (k <= 0) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+            if (k < 0 && WSAGetLastError() == WSAETIMEDOUT) return -2; /* nothing went for the send timeout */
+#else
             if (k < 0 && errno == EINTR) continue;
+            if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
 #endif
             return -1;
         }

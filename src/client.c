@@ -30,6 +30,7 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     c->connect_timeout_ms = 10000; /* a host that does not answer is said in 10 s, not after the reply timeout (P61) */
     c->ping_ms = 2000;
     c->lost_ms = 10000;
+    c->send_stall_ms = 10000;
     c->sock = NMZP_NO_SOCKET;
     nmzp_buf_init(&c->rx);
 }
@@ -76,7 +77,15 @@ static int broken(nmzp_client *c, nmzp_error *e, const char *msg) {
 
 int nmzp_client_send(nmzp_client *c, int type, int flags, uint32_t id, const void *p, size_t n) {
     if (c->sock == NMZP_NO_SOCKET) return -1;
-    if (nmzp_frame_send(c->sock, type, flags, id, p, n)) {
+    int r = nmzp_frame_send(c->sock, type, flags, id, p, n);
+    if (r == -2) {
+        snprintf(c->err, sizeof c->err,
+                 "sending to %s:%d stalled: nothing could be sent for %d s, so the connection is lost (the network, or "
+                 "the server)",
+                 c->host, c->port, (c->send_stall_ms + 999) / 1000);
+        return -1;
+    }
+    if (r) {
         snprintf(c->err, sizeof c->err, "sending to %s:%d failed: the connection is gone", c->host, c->port);
         return -1;
     }
@@ -243,6 +252,7 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         set_err(c, e, msg);
         return -1;
     }
+    if (c->send_stall_ms > 0) nmzp_socket_send_timeout(c->sock, c->send_stall_ms);
     nmzp_frame_init(&f);
     nmzp_buf_init(&hello);
     /* the greeting */
