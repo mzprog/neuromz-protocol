@@ -26,7 +26,7 @@ env:
   # Testing is local (DESIGN P40); this workflow is kept for the badge.
   # The server pins this repository too; a commit that changes only CI or
   # documentation here needs no new pin there.
-  NMZ_SERVER_REF: ${{ inputs.server_ref != '' && inputs.server_ref || '942906447acc4c077e4d9d3cf9fcf477640ba153' }}
+  NMZ_SERVER_REF: ${{ inputs.server_ref != '' && inputs.server_ref || '47976021db7a636c91eaa781bb13d3e478286b12' }}
 
 jobs:
   linux:
@@ -112,7 +112,8 @@ jobs:
           printf 'trainer train %s\nreader read %s\n' "$trainer" "$reader" > run/tokens.conf
           ./build/neuromz-server --port 0 --port-file run/port --models-dir run/models \
               --datasets-dir run/datasets --tokens-file run/tokens.conf --log-file run/server.log \
-              --set network.idle_timeout_s=10 &
+              --set network.idle_timeout_s=10 --set auth.accounts_file=run/accounts.json --set jobs.dir=run/jobs \
+              --set logging.audit_file=run/audit.log &
           pid=$!
           for i in $(seq 200); do [ -s run/port ] && break; sleep 0.1; done
           port=$(tr -d '\r\n' < run/port)
