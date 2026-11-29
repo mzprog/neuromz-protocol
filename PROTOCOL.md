@@ -859,7 +859,7 @@ policy before sending work:
  "capabilities": ["events", "generate", "trace", "server-paths", "f32", "paging", "heartbeat", "settings",
                   "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
-                  "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "users", "projects",
+                  "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "users", "projects",
                   "api-tokens"]}
 ```
 
@@ -1065,7 +1065,15 @@ allows, `unavailable` when the requested device cannot be used,
 server chooses the next job round robin between users, within each
 user's and each project's `max_concurrent_jobs`. A job that writes its
 model (`save: "server"`, or a client model) holds it while it is queued
-or running: a second such job on the same model is `conflict`.
+or running (deleting or replacing the model is `conflict` meanwhile).
+**Jobs on one model run in the order they came** (P71, capability
+`model-queue`): a later job of any type on the same model is accepted and
+waits (`waiting`: "for jN (an earlier job on model M)") until every earlier
+job on that model has ended, while other models' jobs are scheduled around
+it; the hold passes from one writing job straight to the next. When an
+earlier job fails or is cancelled, the model's later queued jobs are
+cancelled, their `error` naming it ("job jN, ahead of it on model M,
+failed: ..."). An older server answers the second job with `conflict`.
 
 **Jobs outlive the server.** A server that stops (or crashes) keeps its
 queue: queued jobs are queued again when it starts; a job that was
@@ -1542,6 +1550,7 @@ name optional parts; in protocol 1 so far:
 | `importance-outputs` | overlapping importance groups; `seeds`, `repeats`, `targets`, `target_base` in the result (§12.4) |
 | `data-windows-2` | `window.scale_range`, `scale_only`, a `scale_targets` mode per target, `rows` (§12.3) |
 | `train-curriculum` | `shuffle_files_from` in `jobs.train` (§12.4) |
+| `model-queue` | jobs on one model queue in order instead of `conflict` (§12.4) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

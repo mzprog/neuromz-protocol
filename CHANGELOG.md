@@ -16,6 +16,9 @@ protocol, which is protocol 1 since P44.
 
 ### The remaining gaps of a study — 2026-11-29
 
+- **Jobs on one model queue in order** (capability `model-queue`, P71)
+  instead of `conflict`; a failed or cancelled job cancels its model's later
+  jobs, naming it.
 - **`jobs.delete`, `batches.delete`** (capability `jobs-delete`, P63):
   finished jobs and batches are forgotten; running ones are `conflict`; a
   reader may not.

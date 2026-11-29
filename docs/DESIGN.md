@@ -617,6 +617,20 @@ P70. **A curriculum in one run** (capability `train-curriculum`):
     (patience ended the run before its epochs) and `target_loss`, so a
     client words a run that reached its epoch limit as such.
 
+P71. **Jobs on one model queue in order** (capability `model-queue`). A
+    second job on a model a job was training was `conflict` ("is being
+    trained by job j124"), so a curriculum call and its shuffled call could
+    not be submitted together into one batch. Now every job on a model —
+    training, predict, importance — waits for the earlier ones on that model
+    (FIFO by submission, shown in `waiting`), and the server schedules other
+    models' jobs around it. Readers wait too: a predict job submitted after
+    a training job is meant to read the trained model. The model stays held
+    for the whole queue (the hold passes from one writing job to the next),
+    so it cannot be deleted or replaced in a gap. A failed or cancelled job
+    cancels its model's later queued jobs with an error that names it: they
+    were submitted counting on it. A job retried later queues behind
+    whatever is then queued on its model.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
