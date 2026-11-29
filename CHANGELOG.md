@@ -14,6 +14,16 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### The GPU's per-thread states; connecting on Windows — 2026-11-29
+
+- **`thread_states`, `thread_states_busy`, `thread_states_mb`** per GPU in
+  `server.capabilities` (§12.1, P62): optional; a number that grows with
+  the requests is a leak (the library's decision 203 fixed one).
+- **Fixed on Windows**: a refused connection said "The operation completed
+  successfully (error 0)"; the reason now comes from `SO_ERROR` there too
+  ("nothing listens on that port", P61). `test_wire` waits 5 s for the
+  refusal, which takes about 2 s on Windows.
+
 ### Datasets in binary, columns, windows, several files, predict and importance jobs, the GPU's release — 2026-11-29
 
 - **`.nmzd`** (§13.8, P56): a binary table (float32 rows, shape, column

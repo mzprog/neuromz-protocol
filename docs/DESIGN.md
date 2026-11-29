@@ -523,6 +523,17 @@ P61. **A connection that cannot be made says why.** The field report saw
     connect timeout (10 s, its own), with what to check. On Windows the
     keepalive probe count is set to P53's 3 where the system takes
     `TCP_KEEPCNT` (Windows 10 1703 and later); older systems keep 10.
+    On Windows a failed non-blocking connect shows in `select`'s exception
+    set, and its reason is in `SO_ERROR` there too (as on POSIX), not in
+    `WSAGetLastError()`, which a successful `select` leaves at 0.
+
+P62. **What a GPU holds per thread is visible.** A server that ran a
+    thread per request kept ~8 MiB of GPU state per finished thread on
+    Windows (the library's decision 203), until the card paged to the host
+    and epochs took 28 times longer; nothing the protocol showed made it
+    visible. `server.capabilities` gives, per GPU, `thread_states`,
+    `thread_states_busy` and `thread_states_mb`: optional fields, so older
+    clients ignore them and older servers just lack them.
 
 ## The HTTP stage (withdrawn)
 

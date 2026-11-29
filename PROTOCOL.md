@@ -813,6 +813,7 @@ policy before sending work:
    {"name": "cuda", "available": true, "device": "NVIDIA GeForce GTX 1660 Ti",
     "compute_capability": "7.5", "memory_total_mb": 6144, "memory_free_mb": 5120,
     "memory_limit_mb": 4096, "memory_used_mb": 0.0, "memory_peak_mb": 0.0, "jobs_running": 0,
+    "thread_states": 2, "thread_states_busy": 0, "thread_states_mb": 8.0,
     "holding": {"released": false, "idle_release_minutes": 5, "in_use": 0, "idle_s": 42.0,
                 "release_in_s": 258.0, "keep_alive_s": nil, "released_mb_total": 0.0}}],
  "default_device": "cuda",
@@ -838,6 +839,12 @@ to answer), how many jobs or requests use it, how long it has been idle
 and when it will be released (nil with `idle_release_minutes` 0), and
 for how long a `keep_alive` keeps it.
 `memory_*` are MiB (`memory_used_mb` and `memory_peak_mb` are `float`).
+A GPU may also have `thread_states` (P62): the per-thread states the
+server's GPU library keeps (a stream, a math-library handle and buffers
+each), `thread_states_busy` of them held by a thread now, and
+`thread_states_mb` (`float`) the memory they hold, part of
+`memory_used_mb`. They are as many as threads compute at once; a number
+that grows with the requests is a leak. Clients show them when present.
 `limits` are the server's own (the system level of §12.9); `settings` are
 what applies to the caller in its default project, each with the level it
 comes from.
