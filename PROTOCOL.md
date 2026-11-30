@@ -820,7 +820,11 @@ Each operation lists its arguments (the REQUEST map besides `"op"`), the
 permission it needs, and its result (the RESPONSE map). `device` is
 `"auto"`, `"cpu"` or `"cuda"`, optional; without it the server's default
 applies. Operations that compute say in their result which device they
-used (`"device"`).
+used (`"device"`). `gpu_driver` (P75, capability `gpu-driver`) is `"native"` or
+`"cudnn"`, optional, in every operation and job that takes `device`: which
+GPU code computes it (cuDNN for the convolutions where the server has it;
+elsewhere the native code); without it the server's default. An older
+server ignores it.
 
 ### 12.1 The server
 
@@ -860,7 +864,7 @@ policy before sending work:
                   "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
                   "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "build-id",
-                  "queue-hold", "users", "projects",
+                  "queue-hold", "gpu-driver", "users", "projects",
                   "api-tokens"]}
 ```
 
@@ -870,6 +874,10 @@ server's version and the builds of the server and of its library, each
 tree) and the build date, UTC; `server.info` has the builds too, and
 `protocol_build`. A client that finds a server older than itself names the
 build it talks to. An older server has none of them.
+
+The CUDA backend also says its GPU driver (P75): `"gpu_driver"` (the
+server's default), `"cudnn"` (cuDNN's version, or nil with
+`"cudnn_reason"`) and `"cudnn_convs"` (the convolution calls cuDNN computed).
 
 The CPU backend may also say which CPU code runs (P72): `"cpu_kernels"`
 (`"fast"` or `"reference"`, the server's `[compute] cpu_kernels`) and
@@ -1580,6 +1588,7 @@ name optional parts; in protocol 1 so far:
 | `model-queue` | jobs on one model queue in order instead of `conflict` (§12.4) |
 | `build-id` | `build`, `library_build`, `protocol_build` in `server.info`; `version`, `build`, `library_build` in `server.capabilities` (P73) |
 | `queue-hold` | a batch's jobs past the queue's limits are `held`, not `queue_full` (§12.4, P74; not with `max_held` 0) |
+| `gpu-driver` | `gpu_driver` in requests and jobs; the cuda backend's `gpu_driver`, `cudnn`, `cudnn_convs` (§12, P75) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

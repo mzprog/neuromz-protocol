@@ -24,6 +24,9 @@ protocol, which is protocol 1 since P44.
   job past the queue's limits is `held` (a new job state, its `waiting`
   naming the limit) and joins the queue in order as places free, instead
   of `queue_full`.
+- **`gpu_driver`** (capability `gpu-driver`, P75): `native` or `cudnn` in
+  operations and jobs that compute; the cuda backend's `gpu_driver`,
+  `cudnn`, `cudnn_reason`, `cudnn_convs` in `server.capabilities`.
 
 ### The remaining gaps of a study — 2026-11-29
 

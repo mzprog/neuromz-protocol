@@ -668,6 +668,18 @@ P74. **A batch is accepted whole** (capability `queue-hold`). A batch of 20
     restart keeps it held. An older server answers `queue_full`; an older
     client shows `held` as a word.
 
+P75. **Which GPU code computes a request is the request's choice**
+    (capability `gpu-driver`). The library has two GPU drivers since its
+    decision 210: its own kernels with cuBLAS (`native`) and NVIDIA's cuDNN
+    for the convolutions (`cudnn`), 2–4× faster on large convolutions and a
+    little slower on tiny ones. `gpu_driver` is an optional argument wherever
+    `device` is (operations that compute, jobs), the server's
+    `gpu_driver` the default; the cuda backend in `server.capabilities` says
+    that default, cuDNN's version or why it is missing, and how many
+    convolution calls cuDNN computed. A server without cuDNN runs the native
+    code for `cudnn` (the result is the same within float rounding), so the
+    argument never fails a request that the server would otherwise compute.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
