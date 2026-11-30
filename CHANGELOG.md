@@ -14,6 +14,12 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### The Linux check of the Windows commits — 2026-11-30
+
+- **The build id of a tree inside another repository** (P73): a source
+  tree without its own `.git` was stamped with the enclosing repository's
+  commit; its SHA is now `unknown`.
+
 ### A field report's fixes; the Windows check — 2026-11-30
 
 - **Build ids** (capability `build-id`, P73): `build`, `library_build`,

@@ -644,7 +644,9 @@ P73. **Every component says its build** (capability `build-id`). A field
     report's client warned that a server was "older" without being able to
     say which build it was talking to. A build is "SHA DATE": the git short
     SHA of the source (`-dirty` for a modified tree) and the build date
-    (UTC), stamped at every build. `server.info` has `build`,
+    (UTC), stamped at every build (`unknown` for a tree that is not the top
+    of its own checkout, such as an archive unpacked inside another
+    repository). `server.info` has `build`,
     `library_build` and `protocol_build`; `server.capabilities` has
     `version`, `build` and `library_build`, so a client that warns about
     missing capabilities names the server's build in the same call it
