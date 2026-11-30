@@ -700,7 +700,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 
 | event | `seq` | `data` |
 |---|---|---|
-| `state` | ≥ 1 | the job object (§13.3), when its state changes (queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
+| `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
 | `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int}` |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
@@ -827,7 +827,7 @@ used (`"device"`).
 | op | arguments | permission | result |
 |---|---|---|---|
 | `health` | — | any | `{"status": "ok", "protocol": "1.0"}` |
-| `server.info` | — | any | `{"name", "version", "protocol", "library", "started": int, "uptime_s": int, "session", "mode": str, "user": {"name", "permissions": [str], "auth": str, "token": str\|nil, "project": str, "admin": bool}}` (`mode`: `tokens`, `users`, `both` or `none`) |
+| `server.info` | — | any | `{"name", "version", "build", "protocol", "library", "library_build", "protocol_build", "started": int, "uptime_s": int, "session", "mode": str, "user": {"name", "permissions": [str], "auth": str, "token": str\|nil, "project": str, "admin": bool}}` (`mode`: `tokens`, `users`, `both` or `none`) |
 | `server.capabilities` | — | any | below |
 | `server.release` | — | `admin` | `{"freed_mb": float, "held_mb": float, "context_released": bool}`: the GPU's memory given back now (P60); `conflict` while a job or request computes on it, `unavailable` without a usable GPU |
 
@@ -835,7 +835,7 @@ used (`"device"`).
 policy before sending work:
 
 ```
-{"protocol": "1.0", "auth": true,
+{"protocol": "1.0", "version": "2.0.0-dev", "build": "23ef77c 2026-11-29", "library_build": "4f9caa1 2026-11-29", "auth": true,
  "authentication": {"mode": "users", "methods": ["hmac-sha256", "password"], "password_iterations": 600000,
                     "max_failures": 5, "lockout_s": 300},
  "backends": [
@@ -859,9 +859,17 @@ policy before sending work:
  "capabilities": ["events", "generate", "trace", "server-paths", "f32", "paging", "heartbeat", "settings",
                   "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
-                  "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "users", "projects",
+                  "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "build-id",
+                  "queue-hold", "users", "projects",
                   "api-tokens"]}
 ```
+
+`version`, `build` and `library_build` (P73, capability `build-id`): the
+server's version and the builds of the server and of its library, each
+`"SHA DATE"` — the git short SHA of the source (`-dirty` for a modified
+tree) and the build date, UTC; `server.info` has the builds too, and
+`protocol_build`. A client that finds a server older than itself names the
+build it talks to. An older server has none of them.
 
 The CPU backend may also say which CPU code runs (P72): `"cpu_kernels"`
 (`"fast"` or `"reference"`, the server's `[compute] cpu_kernels`) and
@@ -1078,6 +1086,19 @@ it; the hold passes from one writing job straight to the next. When an
 earlier job fails or is cancelled, the model's later queued jobs are
 cancelled, their `error` naming it ("job jN, ahead of it on model M,
 failed: ..."). An older server answers the second job with `conflict`.
+
+**A batch is accepted whole** (P74, capability `queue-hold`): a job
+submitted with `batch` past the queue's limits (`queue_size`,
+`max_queued_jobs`) is `held` instead of `queue_full`. It waits outside the
+queue (`waiting` names the limit), and held jobs join the queue in the
+order they were submitted as places free; the limits still bound the queue
+itself, and the server's `max_held` bounds what is held (past it, and for
+any job without `batch`, `queue_full` as before). A held job is a waiting
+job everywhere else: it keeps its place in its model's queue, `jobs.cancel`
+ends it `cancelled` at once (it never started), `batches.cancel` ends every
+held job of the batch in the same step as its other jobs, `jobs.delete` is
+`conflict`, and it stays held over a restart. An older server answers
+`queue_full`.
 
 **Jobs outlive the server.** A server that stops (or crashes) keeps its
 queue: queued jobs are queued again when it starts; a job that was
@@ -1357,8 +1378,10 @@ path). `sha256` is lowercase hexadecimal.
 `datasets` (the names, in order) beside `dataset` (the first). A predict or
 importance job's `result` is its own map (§12.4).
 
-`state`: `queued` → `preparing` → `running` → `succeeded` | `failed` |
+`state`: (`held` →) `queued` → `preparing` → `running` → `succeeded` | `failed` |
 `cancelled`, or `interrupted` (the server stopped while it ran: §12.4);
+`held` (P74, capability `queue-hold`) is a batch's job waiting for a place
+in the queue, its `waiting` naming the limit;
 `failed`, `cancelled` and `interrupted` go back to `queued` with
 `jobs.retry`. `preparing` (P64, capability `job-preparing`): the job reads
 its model and its data; `setup_s` is the seconds so far, then (from
@@ -1555,6 +1578,8 @@ name optional parts; in protocol 1 so far:
 | `data-windows-2` | `window.scale_range`, `scale_only`, a `scale_targets` mode per target, `rows` (§12.3) |
 | `train-curriculum` | `shuffle_files_from` in `jobs.train` (§12.4) |
 | `model-queue` | jobs on one model queue in order instead of `conflict` (§12.4) |
+| `build-id` | `build`, `library_build`, `protocol_build` in `server.info`; `version`, `build`, `library_build` in `server.capabilities` (P73) |
+| `queue-hold` | a batch's jobs past the queue's limits are `held`, not `queue_full` (§12.4, P74; not with `max_held` 0) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

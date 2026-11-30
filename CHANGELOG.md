@@ -14,6 +14,17 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### A field report's fixes; the Windows check — 2026-11-30
+
+- **Build ids** (capability `build-id`, P73): `build`, `library_build`,
+  `protocol_build` in `server.info`; `version`, `build`, `library_build` in
+  `server.capabilities`, each "SHA DATE". The library has
+  `nmzp_build_id()` (stamped at every build by `cmake/build_id.cmake`).
+- **A batch is accepted whole** (capability `queue-hold`, P74): a batch's
+  job past the queue's limits is `held` (a new job state, its `waiting`
+  naming the limit) and joins the queue in order as places free, instead
+  of `queue_full`.
+
 ### The remaining gaps of a study — 2026-11-29
 
 - **`cpu_kernels` and `cpu_isa`** for the CPU in `server.capabilities`

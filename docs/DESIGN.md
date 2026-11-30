@@ -638,6 +638,36 @@ P72. **Which CPU code a server runs is visible.** The library has two CPU
     it runs, so `server.capabilities` names it for the CPU backend
     (`cpu_kernels`, `cpu_isa`): optional fields, ignored by older clients.
 
+### A field report's three small fixes (2026-11-30)
+
+P73. **Every component says its build** (capability `build-id`). A field
+    report's client warned that a server was "older" without being able to
+    say which build it was talking to. A build is "SHA DATE": the git short
+    SHA of the source (`-dirty` for a modified tree) and the build date
+    (UTC), stamped at every build. `server.info` has `build`,
+    `library_build` and `protocol_build`; `server.capabilities` has
+    `version`, `build` and `library_build`, so a client that warns about
+    missing capabilities names the server's build in the same call it
+    already makes. The greeting does not carry it: an unauthenticated peer
+    learns the version and nothing finer (§5.1). This library has
+    `nmzp_build_id()`. An older server sends none of the fields.
+
+P74. **A batch is accepted whole** (capability `queue-hold`). A batch of 20
+    jobs met a per-user queue of 16 (`max_queued_jobs`): the 17th was
+    `queue_full`, so a sweep had to be fed by hand. A job submitted with
+    `batch` past the queue's limits is now `held`: a new state outside the
+    queue, with `waiting` naming the limit, and the held jobs join the queue
+    in the order they were submitted as places free. The limits still bound
+    the queue itself — what is held does not count in it — and the server's
+    `max_held` bounds what is held (past it, and for any job without
+    `batch`, `queue_full` as before). Everywhere else a held job is a
+    waiting job: it keeps its place in its model's queue (P71), cancelling
+    it ends it `cancelled` at once (it never started), `batches.cancel`
+    ends every held job of the batch in the same step as the others (none
+    is moved into the queue meanwhile), `jobs.delete` is `conflict`, and a
+    restart keeps it held. An older server answers `queue_full`; an older
+    client shows `held` as a word.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
