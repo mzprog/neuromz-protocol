@@ -885,7 +885,8 @@ policy before sending work:
                   "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
                   "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "build-id",
-                  "queue-hold", "gpu-driver", "nmzd-f64", "upload-zstd", "users", "projects",
+                  "queue-hold", "gpu-driver", "nmzd-f64", "upload-zstd", "generate-2", "generate-stream",
+                  "users", "projects",
                   "api-tokens"]}
 ```
 
@@ -1243,6 +1244,29 @@ running-text models return passages (one per seed `seed`, `seed+1`, …):
 ```
 {"kind": "text", "texts": ["Alice was beginning to get very tired..."], "device": "cpu"}
 ```
+
+With capability `generate-2` (P78) a model with a BPE tokenizer (GPT-2)
+generates too (running text, `length` in tokens), and the request may add
+`top_p` (float, 0..1: nucleus sampling), `stop` (a str, or a list of at
+most 16: the text ends before the first of them, which is not included),
+`repetition_penalty` (float, 1..100) and `end` (bool: stop at the
+end-of-text token).
+
+**`models.generate_stream`** (`read`, capability `generate-stream`, P78):
+the same request for one running text (`count` 1; a model of items is
+`invalid_argument`), answered as a download (§8.2) while it is generated:
+
+```
+C: REQUEST         {"op": "models.generate_stream", "name": "gpt2", "prime": "Hello", "length": 40, "top_p": 0.9}
+S: RESPONSE MORE   {"kind": "text", "device": "cpu"}
+S: DATA     MORE   " there"                       (each piece of the text as it becomes final)
+S: DATA     MORE   ", how are you?"
+S: END             {"size": 20, "sha256": <32 bytes>}
+```
+
+The DATA frames carry the generated text only (not the prime), in UTF-8
+pieces whose concatenation is the text (a piece may end inside a
+character); a stop text never appears. ABORT ends the generation.
 
 ### 12.6 Trace
 
@@ -1614,6 +1638,8 @@ name optional parts; in protocol 1 so far:
 | `gpu-driver` | `gpu_driver` in requests and jobs; the cuda backend's `gpu_driver`, `cudnn`, `cudnn_convs` (§12, P75) |
 | `nmzd-f64` | `.nmzd` version 2 (float64 columns) in `datasets.upload`; windows scaled from double values (§13.8, P76) |
 | `upload-zstd` | `"encoding": "zstd"` in `datasets.upload`: one zstd frame of the original bytes from `offset` (§8.1, P77) |
+| `generate-2` | `models.generate` for BPE models; `top_p`, `stop` (a list), `repetition_penalty`, `end` (§12.5, P78) |
+| `generate-stream` | `models.generate_stream`: one text as DATA frames while it is generated (§12.5, P78) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

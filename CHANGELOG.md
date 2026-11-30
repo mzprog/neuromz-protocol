@@ -16,6 +16,10 @@ protocol, which is protocol 1 since P44.
 
 ### 2.0.0 items — 2026-11-30
 
+- **Generation streamed, and its options** (P78, §12.5): `models.generate`
+  takes BPE models and `top_p`, `stop` (a list), `repetition_penalty`,
+  `end` (capability `generate-2`); `models.generate_stream` sends one text
+  as DATA frames while it is generated (capability `generate-stream`).
 - **Compressed uploads** (capability `upload-zstd`, P77, §8.1): a
   `datasets.upload` may carry one zstd frame (`"encoding": "zstd"`); sizes,
   offsets and the SHA-256 stay the original bytes', so dedup, caches and

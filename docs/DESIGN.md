@@ -740,6 +740,20 @@ P77. **Compressed uploads: one zstd frame, every offset in original
       Level 9 is within 2–4 points of 19 at a tenth of its time, and its
       compression (30–40 MB/s here) keeps ahead of most links.
 
+P78. **Generation streamed, and its options** (capabilities `generate-2`,
+    `generate-stream`; the library's decision 216). `models.generate` took
+    character models only and answered when a text was whole. Now it
+    takes BPE models too (GPT-2, imported or trained), with `top_p`, a
+    list of `stop` texts, `repetition_penalty` and `end`; and
+    `models.generate_stream` sends one text as it is produced. The stream
+    is a download's framing (§8.2: RESPONSE MORE, DATA, END with size and
+    SHA-256), so every client that can download can stream, and ABORT
+    stops the generation. A new op rather than a flag on the old one: a
+    server before it answers `unknown_operation`, never an answer of an
+    unexpected shape, and the program checks the capability first. An
+    older server without `generate-2` would ignore the new fields, so the
+    program refuses to send them there (naming the server's build).
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
