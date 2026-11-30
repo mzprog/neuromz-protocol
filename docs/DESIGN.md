@@ -682,6 +682,19 @@ P75. **Which GPU code computes a request is the request's choice**
     code for `cudnn` (the result is the same within float rounding), so the
     argument never fails a request that the server would otherwise compute.
 
+P76. **`.nmzd` version 2: float64 columns** (capability `nmzd-f64`; the
+    library's decision 215). A study's raw prices (gold at 2650.123) lost
+    their last digits in float32 before a window was scaled from them. A
+    `.nmzd` may now store chosen columns as float64 (§13.8, version 2: a
+    dtype per column), and a server with `nmzd-f64` takes such a file in
+    `datasets.upload`, keeps a CSV's inexact columns in double in its own
+    parsed copy, and scales windows from the double values. A file
+    without float64 columns is still version 1. A server without the
+    capability answers a version-2 upload with `invalid_argument`
+    (".nmzd version 2 (this library reads 1)"), so the program checks the
+    capability first and names the server and its build instead of
+    uploading.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.

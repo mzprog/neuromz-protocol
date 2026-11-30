@@ -864,7 +864,7 @@ policy before sending work:
                   "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
                   "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "build-id",
-                  "queue-hold", "gpu-driver", "users", "projects",
+                  "queue-hold", "gpu-driver", "nmzd-f64", "users", "projects",
                   "api-tokens"]}
 ```
 
@@ -1450,22 +1450,23 @@ counts jobs that have not started, whose batches are not known yet.
 
 ### 13.8 Binary datasets (`.nmzd`)
 
-A table of float32 numbers with its shape and column names (P56): what
-the program's `pack` writes and `datasets.upload` takes with `format`
-`"nmzd"`. Little-endian throughout; a string is u32 length + bytes
+A table of numbers with its shape and column names (P56): what the
+program's `pack` writes and `datasets.upload` takes with `format`
+`"nmzd"`. Version 1 holds float32 values; version 2 (P76, capability
+`nmzd-f64`) a dtype per column, float32 or float64. Little-endian throughout; a string is u32 length + bytes
 (UTF-8, at most 4096 bytes, no NUL).
 
 | offset | bytes | field |
 |---|---|---|
 | 0 | 8 | magic `89 4E 4D 5A 44 0D 0A 1A` (`\x89NMZD\r\n\x1a`) |
-| 8 | 4 | u32 version = 1 |
+| 8 | 4 | u32 version = 1, or 2 when a column is float64 (P76) |
 | 12 | 4 | u32 flags: bit 0 = the first row is a CSV's first row not yet decided (a header or data); other bits 0 |
 | 16 | 8 | u64 rows (1 .. 2^31 − 1) |
 | 24 | 4 | u32 columns (1 .. 1 000 000) |
-| 28 | 4 | u32 dtype = 1 (float32) |
-| 32 | … | per column: string name, u32 class count C (0 = numbers, at most 10 000), C × string class name |
+| 28 | 4 | u32 dtype = 1 (float32; version 1) or 3 (one per column; version 2) |
+| 32 | … | per column: string name, [version 2: u32 dtype, 1 = float32 or 2 = float64], u32 class count C (0 = numbers, at most 10 000; none for a float64 column), C × string class name |
 | … | 4 | u32 section count S (at most 64), then S × (string tag, u32 length, bytes): unknown tags are skipped |
-| … | rows × columns × 4 | the values, row after row, IEEE-754 binary32; a column with classes holds class ids 0 .. C − 1 |
+| … | rows × row width | the values, row after row, each column IEEE-754 binary32 (or binary64 for a float64 column of version 2: finite, within ±3·10^38); a column with classes holds class ids 0 .. C − 1 |
 | end | 4 | u32 CRC-32 (IEEE, reflected 0xEDB88320) of every byte before |
 
 The sections a server's own cache writes (flag bit 0) keep what deciding
@@ -1475,7 +1476,8 @@ column: u32 the line of the first field that is no number, u32 the line
 of the first empty label, string its text). A `.nmzd` sent by a client
 has flag 0 and its header decided. The values of the CSV reader (§12.3:
 what `strtod` reads, finite and within ±3·10^38) and of a `.nmzd` are the
-same floats.
+same floats; a server with `nmzd-f64` also keeps a CSV's numbers that
+float32 cannot hold exactly in double, and scales windows from them (P76).
 
 ## 14. Where models are kept (`save`)
 
@@ -1589,6 +1591,7 @@ name optional parts; in protocol 1 so far:
 | `build-id` | `build`, `library_build`, `protocol_build` in `server.info`; `version`, `build`, `library_build` in `server.capabilities` (P73) |
 | `queue-hold` | a batch's jobs past the queue's limits are `held`, not `queue_full` (§12.4, P74; not with `max_held` 0) |
 | `gpu-driver` | `gpu_driver` in requests and jobs; the cuda backend's `gpu_driver`, `cudnn`, `cudnn_convs` (§12, P75) |
+| `nmzd-f64` | `.nmzd` version 2 (float64 columns) in `datasets.upload`; windows scaled from double values (§13.8, P76) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

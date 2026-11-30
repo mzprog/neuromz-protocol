@@ -14,6 +14,12 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### 2.0.0 items — 2026-11-30
+
+- **`.nmzd` version 2: float64 columns** (capability `nmzd-f64`, P76,
+  §13.8): a dtype per column, float32 or float64, so a study's prices keep
+  their digits until a window is scaled. Version 1 is unchanged.
+
 ### The Linux check of the Windows commits — 2026-11-30
 
 - **The build id of a tree inside another repository** (P73): a source
