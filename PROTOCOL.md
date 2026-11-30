@@ -670,6 +670,27 @@ DATA ends its request with `conflict`. ABORT gives the bytes up. A server
 without the capability ignores `resume` and takes the stream as the whole
 file, so a client checks the capability first.
 
+**Compressed** (P77, capability `upload-zstd`). A `datasets.upload` with
+`"encoding": "zstd"` carries one zstd frame (RFC 8878) instead of the raw
+bytes: the frame of the file's bytes from `offset` on (from 0 without a
+resume). Every number of the upload still counts the original bytes:
+`size` is the file's size (as above), `offset` and
+`datasets.upload_offset` are offsets in the original file, and
+`"sha256"` (optional without a resume; checked when given) names the
+original file. END's `size` and `sha256` are the stream's, the
+compressed bytes on the wire, as always. The server decodes as the DATA
+frames arrive and keeps the decoded bytes; a resumed upload sends a new
+frame of the rest. The stream must decode to exactly `size - offset`
+bytes, in one frame with nothing after it (`integrity_error` otherwise,
+also for a damaged frame; the server stops decoding at that size, so a
+small stream cannot make it write more), and the frame's window may not
+exceed the server's limit (`payload_too_large`; the reference server
+takes up to 128 MiB, what `zstd --long=27` writes, and says so in the
+error). `encoding` other than `"zstd"` is `bad_request`, and so is any
+encoding on a server that announces no `upload-zstd`. Dedup, the
+dataset's SHA-256 and every cache stay keyed on the original bytes: a
+file sent compressed and the same file sent plain are one content.
+
 ### 8.2 Downloads (server → client)
 
 ```
@@ -864,7 +885,7 @@ policy before sending work:
                   "retention", "persistent-jobs", "batches", "datasets-nmzd", "data-columns", "data-windows",
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
                   "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "build-id",
-                  "queue-hold", "gpu-driver", "nmzd-f64", "users", "projects",
+                  "queue-hold", "gpu-driver", "nmzd-f64", "upload-zstd", "users", "projects",
                   "api-tokens"]}
 ```
 
@@ -1592,6 +1613,7 @@ name optional parts; in protocol 1 so far:
 | `queue-hold` | a batch's jobs past the queue's limits are `held`, not `queue_full` (§12.4, P74; not with `max_held` 0) |
 | `gpu-driver` | `gpu_driver` in requests and jobs; the cuda backend's `gpu_driver`, `cudnn`, `cudnn_convs` (§12, P75) |
 | `nmzd-f64` | `.nmzd` version 2 (float64 columns) in `datasets.upload`; windows scaled from double values (§13.8, P76) |
+| `upload-zstd` | `"encoding": "zstd"` in `datasets.upload`: one zstd frame of the original bytes from `offset` (§8.1, P77) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

@@ -695,6 +695,51 @@ P76. **`.nmzd` version 2: float64 columns** (capability `nmzd-f64`; the
     capability first and names the server and its build instead of
     uploading.
 
+P77. **Compressed uploads: one zstd frame, every offset in original
+    bytes** (capability `upload-zstd`, §8.1). A study measured 82–88%
+    smaller uploads with `zstd --long=27` on windowed time-series shards,
+    and the program sent them raw. Choices:
+    - **zstd 1.5.7, vendored** (`third_party/zstd`, BSD; VENDORED.md has
+      the source, the tarball's SHA-256 and the files kept): no system
+      library to install anywhere, the same C code on every platform
+      (`ZSTD_DISABLE_ASM`), compiled with its own warning flags so the
+      project's `-Werror` and `/W4 /WX` never meet vendored code. Only
+      `src/zstd_wrap.c` includes it (`nmzp_zenc_*`, `nmzp_zdec_*`,
+      `nmzp_call_upload_zstd`).
+    - **One frame per stream, offsets in original bytes.** The server
+      decodes as data arrives and keeps decoded bytes, so a link lost
+      midway leaves a prefix of the file, `datasets.upload_offset` says
+      its length, and a resume compresses the rest as a new frame. Offsets
+      in compressed bytes would tie a resume to one compressor's exact
+      output; this way the client may even resume uncompressed.
+    - **The SHA-256 stays the original's.** The dataset, dedup, the
+      client's hash cache and the server's parsed copies are keyed on what
+      the file is, not on how it travelled; END checks the wire.
+    - **Bounded on the server.** The frame must decode to exactly
+      `size - offset` bytes (decoding stops at the bound: a 256 MiB bomb in
+      30 KiB writes nothing past the size the upload announced), and its
+      window may not pass the server's limit (`upload_zstd_window_mb`,
+      128: each compressed upload being received holds at most that, or
+      its file's size if smaller, since the frame records its content
+      size).
+    - **The window: 2^27 (128 MiB) with long-distance matching**, as
+      `zstd --long=27`; the program's level is 9 (`compress_level`):
+      measured on two real study CSVs and their `.nmzd` copies, sent to a
+      local server, the remaining fraction and the time of the whole
+      upload:
+
+      | file | bytes | plain | zstd 1 | zstd 3 | **zstd 9** | zstd 19 |
+      |---|---|---|---|---|---|---|
+      | M15 study CSV (6,037 × 78) | 3,631,795 | 100% | 34.1% 0.09 s | 36.0% 0.12 s | **32.7% 0.20 s** | 29.7% 1.97 s |
+      | the same, `.nmzd` float32 | 2,745,971 | 100% | 46.1% 0.09 s | 44.1% 0.10 s | **42.5% 0.13 s** | 40.6% 1.13 s |
+      | the same, `.nmzd` float64 prices | 3,905,387 | 100% | 53.7% 0.11 s | 48.5% 0.15 s | **37.0% 0.25 s** | 34.7% 1.65 s |
+      | M5 study CSV (6,037 × 146) | 7,764,079 | 100% | 15.0% 0.16 s | 16.3% 0.18 s | **13.8% 0.27 s** | 12.1% 4.51 s |
+      | the same, `.nmzd` float32 | 9,026,555 | 100% | 11.9% 0.22 s | 11.8% 0.22 s | **10.7% 0.27 s** | 9.8% 2.77 s |
+      | the same, `.nmzd` float64 prices | 10,596,759 | 100% | 15.8% 0.25 s | 14.4% 0.26 s | **11.5% 0.33 s** | 10.4% 4.66 s |
+
+      Level 9 is within 2–4 points of 19 at a tenth of its time, and its
+      compression (30–40 MB/s here) keeps ahead of most links.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.

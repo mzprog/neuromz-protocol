@@ -16,6 +16,13 @@ protocol, which is protocol 1 since P44.
 
 ### 2.0.0 items — 2026-11-30
 
+- **Compressed uploads** (capability `upload-zstd`, P77, §8.1): a
+  `datasets.upload` may carry one zstd frame (`"encoding": "zstd"`); sizes,
+  offsets and the SHA-256 stay the original bytes', so dedup, caches and
+  resume are unchanged. zstd 1.5.7 is vendored under `third_party/zstd`
+  (BSD; `VENDORED.md`), built with `ZSTD_DISABLE_ASM` and its own warning
+  flags; `nmzp_call_upload_zstd`, `nmzp_zenc_*`, `nmzp_zdec_*` (bounded:
+  window and output). Level 9 by default, with a 128 MiB window.
 - **`.nmzd` version 2: float64 columns** (capability `nmzd-f64`, P76,
   §13.8): a dtype per column, float32 or float64, so a study's prices keep
   their digits until a window is scaled. Version 1 is unchanged.

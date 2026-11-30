@@ -160,4 +160,7 @@ the library, the program and the server move in lockstep at 2.x
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT — see [`LICENSE`](LICENSE). The compression of uploads uses zstd
+1.5.7, vendored in [`third_party/zstd`](third_party/zstd) under its own
+BSD license ([`VENDORED.md`](third_party/zstd/VENDORED.md) says where it
+came from and what was kept); nothing needs to be installed for it.

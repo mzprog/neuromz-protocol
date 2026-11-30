@@ -565,6 +565,92 @@ static void test_send_stall(void) {
     nmzp_close(ls);
 }
 
+/* zstd for uploads (P77): round trips in any chunking, and the decoder's bounds */
+static int zsink(void *user, const void *p, size_t n) { return nmzp_buf_add((nmzp_buf *)user, p, n); }
+
+static void test_zstd(void) {
+    const size_t n = 3u << 20; /* 3 MiB: a CSV-like text, compressible */
+    char *src = malloc(n), err[200];
+    nmzp_buf z, out;
+    nmzp_zenc *enc;
+    nmzp_zdec *dec;
+    size_t i, at, step;
+    CHECK(src != NULL);
+    if (!src) return;
+    for (i = 0, at = 0; at < n; i++) { /* rows of prices */
+        int k = snprintf(src + at, n - at, "%zu,%.3f,%.3f,%d\n", i, 2650.0 + (double)(i % 997) * 0.013,
+                         2649.0 + (double)(i * 7 % 389) * 0.011, (int)(i % 3));
+        if (k <= 0 || (size_t)k >= n - at) break;
+        at += (size_t)k;
+    }
+    memset(src + at, '\n', n - at);
+    CHECK(!strcmp(nmzp_zstd_version(), "1.5.7"));
+    for (step = 1000; step <= n; step *= 37) { /* the compressor fed in pieces of any size */
+        nmzp_buf_init(&z);
+        nmzp_buf_init(&out);
+        enc = nmzp_zenc_new(NMZP_ZSTD_LEVEL, NMZP_ZSTD_WINDOW_LOG, n, err, sizeof err);
+        CHECK(enc != NULL);
+        for (at = 0; enc && at < n; at += step) {
+            size_t k = n - at < step ? n - at : step;
+            CHECK(nmzp_zenc_feed(enc, src + at, k, at + k == n, &z, err, sizeof err) == 0);
+        }
+        nmzp_zenc_free(enc);
+        CHECK(z.len > 0 && z.len < n / 2);
+        if (step == 1000) printf("  zstd level %d: %zu bytes of rows -> %zu (%.1f%%)\n", NMZP_ZSTD_LEVEL, n, z.len, 100.0 * (double)z.len / (double)n);
+        dec = nmzp_zdec_new(NMZP_ZSTD_WINDOW_LOG, n);
+        for (at = 0; dec && at < z.len; at += 777) { /* and the decoder in other pieces */
+            size_t k = z.len - at < 777 ? z.len - at : 777;
+            CHECK(nmzp_zdec_feed(dec, z.data + at, k, zsink, &out, err, sizeof err) == 0);
+        }
+        CHECK(dec && nmzp_zdec_done(dec) && nmzp_zdec_out(dec) == n);
+        CHECK(out.len == n && !memcmp(out.data, src, n));
+        /* nothing may follow the frame */
+        CHECK(dec && nmzp_zdec_feed(dec, "x", 1, zsink, &out, err, sizeof err) == -1 && strstr(err, "after the end"));
+        nmzp_zdec_free(dec);
+        /* a limit below the content: refused once the output would pass it, never written past it */
+        nmzp_buf_clear(&out);
+        dec = nmzp_zdec_new(NMZP_ZSTD_WINDOW_LOG, n - 1);
+        CHECK(dec && nmzp_zdec_feed(dec, z.data, z.len, zsink, &out, err, sizeof err) == -1 && strstr(err, "more than"));
+        CHECK(out.len <= n - 1);
+        nmzp_zdec_free(dec);
+        /* a damaged byte */
+        if (z.len > 100) {
+            nmzp_buf_clear(&out);
+            z.data[z.len / 2] ^= 0x55;
+            dec = nmzp_zdec_new(NMZP_ZSTD_WINDOW_LOG, n);
+            CHECK(dec && (nmzp_zdec_feed(dec, z.data, z.len, zsink, &out, err, sizeof err) == -1 || !nmzp_zdec_done(dec) ||
+                          out.len != n || memcmp(out.data, src, n)));
+            nmzp_zdec_free(dec);
+        }
+        nmzp_buf_free(&z);
+        nmzp_buf_free(&out);
+    }
+    { /* a bomb: 256 MiB of zeros in a few KiB, against the limit an upload of 1 MiB announces */
+        const size_t big = 256u << 20, piece = 1u << 20;
+        char *zeros = calloc(1, piece);
+        nmzp_buf_init(&z);
+        nmzp_buf_init(&out);
+        enc = nmzp_zenc_new(1, NMZP_ZSTD_WINDOW_LOG, big, err, sizeof err);
+        for (at = 0; enc && zeros && at < big; at += piece) CHECK(nmzp_zenc_feed(enc, zeros, piece, at + piece == big, &z, err, sizeof err) == 0);
+        nmzp_zenc_free(enc);
+        CHECK(z.len < 64u << 10);
+        dec = nmzp_zdec_new(NMZP_ZSTD_WINDOW_LOG, 1u << 20);
+        CHECK(dec && nmzp_zdec_feed(dec, z.data, z.len, zsink, &out, err, sizeof err) == -1 && strstr(err, "more than"));
+        CHECK(out.len <= 1u << 20);
+        nmzp_zdec_free(dec);
+        /* the same frame against a smaller window limit: refused for its window, before any output */
+        nmzp_buf_clear(&out);
+        dec = nmzp_zdec_new(20, big);
+        CHECK(dec && nmzp_zdec_feed(dec, z.data, z.len, zsink, &out, err, sizeof err) == -1 && strstr(err, "window"));
+        CHECK(out.len == 0);
+        nmzp_zdec_free(dec);
+        nmzp_buf_free(&z);
+        nmzp_buf_free(&out);
+        free(zeros);
+    }
+    free(src);
+}
+
 int main(void) {
     test_connect_errors();
     test_send_stall();
@@ -577,6 +663,7 @@ int main(void) {
     test_sha256();
     test_json();
     test_names_time_hosts();
+    test_zstd();
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

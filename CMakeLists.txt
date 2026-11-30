@@ -58,7 +58,19 @@ if(NMZP_SANITIZE)
   target_link_options(nmzp_warnings INTERFACE -fsanitize=address,undefined)
 endif()
 
-add_library(nmzp STATIC src/buf.c src/mpack.c src/frame.c src/sock.c src/client.c src/util.c src/json.c src/build_id.c)
+# zstd 1.5.7, vendored (third_party/zstd/VENDORED.md): the compression of uploads (P77). Its own target with
+# no warnings of ours (our -Werror and /W4 /WX are for NeuroMZ's code), the same C code on every platform
+# (ZSTD_DISABLE_ASM: MSVC cannot build its x86-64 assembly), one thread, no legacy formats.
+file(GLOB NMZP_ZSTD_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/common/*.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/compress/*.c ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/decompress/*.c)
+add_library(nmzp_zstd STATIC ${NMZP_ZSTD_SOURCES})
+target_include_directories(nmzp_zstd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
+target_compile_definitions(nmzp_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
+target_compile_options(nmzp_zstd PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,/W0,-w>)
+set_target_properties(nmzp_zstd PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
+add_library(nmzp STATIC src/buf.c src/mpack.c src/frame.c src/sock.c src/client.c src/util.c src/json.c src/build_id.c
+            src/zstd_wrap.c)
 add_library(nmzp::nmzp ALIAS nmzp)
 target_include_directories(nmzp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The build id (nmzp_build_id): the source's git short SHA and the build date, written at every
@@ -72,7 +84,7 @@ add_custom_target(nmzp_build_id
 add_dependencies(nmzp nmzp_build_id)
 target_include_directories(nmzp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set_target_properties(nmzp PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(nmzp PRIVATE nmzp_warnings)
+target_link_libraries(nmzp PRIVATE nmzp_warnings nmzp_zstd)
 if(WIN32)
   target_link_libraries(nmzp PUBLIC ws2_32 bcrypt)
 else()

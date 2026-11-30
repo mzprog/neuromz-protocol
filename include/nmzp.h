@@ -431,6 +431,34 @@ typedef int (*nmzp_write_fn)(void *user, const void *p, size_t n);
 int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn write, void *user,
                        nmzp_error *e);
 int nmzp_write_to_buf(void *user, const void *p, size_t n); /* user = an nmzp_buf */
+
+/* Compressed uploads (§8.1, P77, capability "upload-zstd"): one zstd frame per
+ * upload stream (zstd 1.5.7, vendored: third_party/zstd). A window of
+ * 2^NMZP_ZSTD_WINDOW_LOG bytes (128 MiB, as `zstd --long=27`) with
+ * long-distance matching; the frame records its content size. */
+#define NMZP_ZSTD_WINDOW_LOG 27
+#define NMZP_ZSTD_LEVEL 9 /* the program's default level (P77: 86-89% smaller on the measured CSVs, 30+ MB/s) */
+const char *nmzp_zstd_version(void); /* "1.5.7" */
+typedef struct nmzp_zenc nmzp_zenc;
+/* a compressor for one frame of `total` bytes (level 1..19; err: why, on NULL) */
+nmzp_zenc *nmzp_zenc_new(int level, int window_log, uint64_t total, char *err, size_t errn);
+/* in[0..n) compressed, appended to out (end: these are the last bytes, the frame is closed); 0 ok, -1 err */
+int nmzp_zenc_feed(nmzp_zenc *z, const void *in, size_t n, int end, nmzp_buf *out, char *err, size_t errn);
+void nmzp_zenc_free(nmzp_zenc *z);
+typedef struct nmzp_zdec nmzp_zdec;
+/* a decompressor for one frame, bounded: a window of at most 2^window_log_max bytes, at most `limit` bytes out */
+nmzp_zdec *nmzp_zdec_new(int window_log_max, uint64_t limit);
+/* in[0..n) decoded, each piece to write(user, p, k); -1 (err) for a damaged stream, a window or output past the
+ * bounds, data after the frame, or write failing */
+int nmzp_zdec_feed(nmzp_zdec *z, const void *in, size_t n, nmzp_write_fn write, void *user, char *err, size_t errn);
+int nmzp_zdec_done(const nmzp_zdec *z);     /* 1: the frame ended */
+uint64_t nmzp_zdec_out(const nmzp_zdec *z); /* bytes decoded so far */
+void nmzp_zdec_free(nmzp_zdec *z);
+/* a compressed upload: req has the upload's fields ("size": the file's bytes, for a resume "offset", and
+ * "encoding": "zstd"); `count` bytes (size - offset) are read from read(), compressed at `level` and
+ * sent as one frame; END's size and SHA-256 are the compressed stream's. *wire (if not NULL): the bytes sent. */
+int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, int level, nmzp_read_fn read,
+                          void *user, nmzp_val **out, nmzp_error *e, uint64_t *wire);
 /* a subscription (§9): *head = the RESPONSE map; each event to fn (non-zero:
  * unsubscribe, ABORT); 0 when the subscription ended with its last event
  * (or after fn stopped it) */

@@ -680,6 +680,130 @@ done:
     return r;
 }
 
+/* a compressed upload (§8.1, P77): the file's bytes read, compressed as one zstd frame and sent as it grows */
+int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, int level, nmzp_read_fn rd, void *user,
+                          nmzp_val **out, nmzp_error *e, uint64_t *wire) {
+    nmzp_frame f;
+    nmzp_sha256 sh;
+    unsigned char digest[32];
+    nmzp_buf end, z;
+    nmzp_mw w;
+    nmzp_zenc *enc = NULL;
+    char *chunk = NULL, zerr[200];
+    uint32_t id;
+    uint64_t read_n = 0, sent = 0;
+    size_t csize, zpos = 0;
+    int r, last = 0;
+    nmzp_error tmp;
+    if (!e) e = &tmp;
+    memset(e, 0, sizeof *e);
+    if (out) *out = NULL;
+    if (wire) *wire = 0;
+    nmzp_frame_init(&f);
+    nmzp_buf_init(&end);
+    nmzp_buf_init(&z);
+    if (!(enc = nmzp_zenc_new(level, NMZP_ZSTD_WINDOW_LOG, count, zerr, sizeof zerr))) {
+        set_err(c, e, zerr);
+        snprintf(e->name, sizeof e->name, "internal");
+        e->code = NMZP_E_INTERNAL;
+        return 1;
+    }
+    if ((r = send_request(c, req, NMZP_MORE, &id, e)) != 0) goto done;
+    csize = c->max_frame < CHUNK ? c->max_frame : CHUNK;
+    nmzp_sha256_init(&sh);
+    if (!(chunk = malloc(csize))) {
+        r = broken(c, e, "out of memory");
+        goto done;
+    }
+    while (!last) {
+        /* read and compress until a frame's worth of compressed bytes is ready, or the file ends */
+        while (z.len - zpos < csize && !last) {
+            size_t want = count - read_n < csize ? (size_t)(count - read_n) : csize;
+            long k = want ? rd(user, chunk, want) : 0;
+            if (want && k <= 0) { /* the source gave up: abort the upload */
+                nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
+                r = next_of(c, id, &f, c->timeout_ms, e);
+                set_err(c, NULL, "reading the file to upload failed");
+                e->code = NMZP_E_CANCELLED;
+                snprintf(e->name, sizeof e->name, "cancelled");
+                snprintf(e->message, sizeof e->message, "reading the file to upload failed");
+                r = r < 0 ? r : 1;
+                goto done;
+            }
+            read_n += (uint64_t)k;
+            last = read_n == count;
+            if (zpos > (1u << 20)) { /* drop what was sent, now and then */
+                memmove(z.data, z.data + zpos, z.len - zpos);
+                z.len -= zpos;
+                zpos = 0;
+            }
+            if (nmzp_zenc_feed(enc, chunk, (size_t)k, last, &z, zerr, sizeof zerr)) {
+                nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
+                next_of(c, id, &f, c->timeout_ms, e);
+                set_err(c, e, zerr);
+                e->code = NMZP_E_INTERNAL;
+                snprintf(e->name, sizeof e->name, "internal");
+                r = 1;
+                goto done;
+            }
+        }
+        while (z.len - zpos >= (last ? 1 : csize)) { /* whole frames, then (at the end) the rest */
+            size_t n = z.len - zpos < csize ? z.len - zpos : csize;
+            nmzp_sha256_update(&sh, z.data + zpos, n);
+            if (nmzp_client_send(c, NMZP_DATA, NMZP_MORE, id, z.data + zpos, n)) {
+                r = broken(c, e, c->err);
+                goto done;
+            }
+            zpos += n;
+            sent += n;
+            { /* an early refusal (too large, forbidden, a bad stream): stop sending */
+                int q = nmzp_client_recv(c, &f, 0);
+                if (q < 0) {
+                    r = broken(c, e, c->err);
+                    goto done;
+                }
+                if (q == 1 && f.h.type == NMZP_ERROR && (f.h.id == id || f.h.id == 0)) {
+                    read_error(&f.payload, e);
+                    if (f.h.id == 0) nmzp_client_close(c);
+                    r = 1;
+                    goto done;
+                }
+            }
+        }
+    }
+    if (wire) *wire = sent;
+    nmzp_sha256_final(&sh, digest);
+    nmzp_mw_init(&w, &end);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "size", (long long)sent);
+    nmzp_mw_kbin(&w, "sha256", digest, 32);
+    nmzp_mw_end_map(&w);
+    if (nmzp_client_send(c, NMZP_END, 0, id, end.data, end.len)) {
+        r = broken(c, e, c->err);
+        goto done;
+    }
+    r = next_of(c, id, &f, c->timeout_ms, e);
+    if (r == 1) {
+        if (f.h.type == NMZP_ERROR) {
+            read_error(&f.payload, e);
+            r = 1;
+        } else if (f.h.type == NMZP_RESPONSE && !(f.h.flags & NMZP_MORE)) {
+            r = response(c, &f, out, e);
+        } else {
+            r = broken(c, e, "an unexpected frame after an upload");
+        }
+    } else if (r == 0) {
+        r = 1;
+    }
+done:
+    nmzp_zenc_free(enc);
+    free(chunk);
+    nmzp_buf_free(&z);
+    nmzp_buf_free(&end);
+    nmzp_frame_free(&f);
+    return r;
+}
+
 /* ---------------------------------------------------------- downloads */
 
 int nmzp_write_to_buf(void *user, const void *p, size_t n) { return nmzp_buf_add((nmzp_buf *)user, p, n); }
