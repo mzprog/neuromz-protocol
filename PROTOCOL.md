@@ -863,6 +863,10 @@ policy before sending work:
                   "api-tokens"]}
 ```
 
+The CPU backend may also say which CPU code runs (P72): `"cpu_kernels"`
+(`"fast"` or `"reference"`, the server's `[compute] cpu_kernels`) and
+`"cpu_isa"` (the fast kernels' instruction set, `"avx2+fma"` or
+`"portable C"`). Clients show them when present.
 An unavailable backend has `"available": false` and `"reason": str`. A
 usable GPU has `holding` (P60): whether the server has given its memory
 back (`released`: then the memory figures are the last ones seen before

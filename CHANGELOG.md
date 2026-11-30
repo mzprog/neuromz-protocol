@@ -16,6 +16,8 @@ protocol, which is protocol 1 since P44.
 
 ### The remaining gaps of a study — 2026-11-29
 
+- **`cpu_kernels` and `cpu_isa`** for the CPU in `server.capabilities`
+  (P72): which CPU code the server runs.
 - **Jobs on one model queue in order** (capability `model-queue`, P71)
   instead of `conflict`; a failed or cancelled job cancels its model's later
   jobs, naming it.

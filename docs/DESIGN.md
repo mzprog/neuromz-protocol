@@ -631,6 +631,13 @@ P71. **Jobs on one model queue in order** (capability `model-queue`). A
     were submitted counting on it. A job retried later queues behind
     whatever is then queued on its model.
 
+P72. **Which CPU code a server runs is visible.** The library has two CPU
+    paths since its decision 208: the reference loops (bit for bit the
+    results of every earlier release) and fast kernels (deterministic,
+    within documented tolerances). A server's results depend on which one
+    it runs, so `server.capabilities` names it for the CPU backend
+    (`cpu_kernels`, `cpu_isa`): optional fields, ignored by older clients.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
