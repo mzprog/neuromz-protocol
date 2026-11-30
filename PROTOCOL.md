@@ -872,6 +872,8 @@ policy before sending work:
     "holding": {"released": false, "idle_release_minutes": 5, "in_use": 0, "idle_s": 42.0,
                 "release_in_s": 258.0, "keep_alive_s": nil, "released_mb_total": 0.0}}],
  "default_device": "cuda",
+ "model_cache": {"limit_mb": 2048, "idle_minutes": 30, "models": 1, "in_use": 0, "mb": 482.6, "hits": 14,
+                 "misses": 1, "evicted": 0},
  "presets": [{"name": "mnist-cnn", "summary": "small convolutional network for MNIST digits", "input": "1x28x28"}],
  "save": {"default": "server", "allowed": ["server", "client"]},
  "limits": {"max_frame_mb": 4, "max_upload_mb": 64, "max_model_mb": 512, "max_layer_size": 16384,
@@ -886,7 +888,7 @@ policy before sending work:
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
                   "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "build-id",
                   "queue-hold", "gpu-driver", "nmzd-f64", "upload-zstd", "generate-2", "generate-stream",
-                  "users", "projects",
+                  "model-cache", "users", "projects",
                   "api-tokens"]}
 ```
 
@@ -919,6 +921,12 @@ each), `thread_states_busy` of them held by a thread now, and
 `thread_states_mb` (`float`) the memory they hold, part of
 `memory_used_mb`. They are as many as threads compute at once; a number
 that grows with the requests is a leak. Clients show them when present.
+`model_cache` (P79, capability `model-cache`): the models the server keeps
+loaded for inference — the bound (`limit_mb`; 0 = no cache) and the idle
+time after which one is freed (`idle_minutes`; 0 = none), how many it holds
+now (`models`, `in_use` of them computing), their memory (`mb`, `float`),
+and the lookups since the start (`hits`, `misses`; `evicted`: freed for the
+bound). Counts only: no model names (they may be other projects').
 `limits` are the server's own (the system level of §12.9); `settings` are
 what applies to the caller in its default project, each with the level it
 comes from.
@@ -1181,6 +1189,15 @@ already done only when `save` writes them, §14).
 ### 12.5 Inference
 
 Synchronous: the answer is the RESPONSE.
+
+**Where the model came from** (P79, capability `model-cache`): every answer
+of `models.predict`, `models.test` and `models.generate`, and the RESPONSE
+head of `models.generate_stream`, may add `"model_cache"`: `"hit"` (a copy
+the server kept loaded), `"miss"` (read from its file, and kept if it fits)
+or `"off"` (the server keeps none), and `"load_s"` (`float`: the seconds
+the lookup and any read took). A server never answers from a copy older
+than the model's last write, nor one the caller may not read. Clients may
+show them; an older server sends neither.
 
 **`keep_alive`** (P60, capability `gpu-release`) on `models.predict`,
 `models.test`, `models.generate` and every job: how long the server keeps
@@ -1640,6 +1657,7 @@ name optional parts; in protocol 1 so far:
 | `upload-zstd` | `"encoding": "zstd"` in `datasets.upload`: one zstd frame of the original bytes from `offset` (§8.1, P77) |
 | `generate-2` | `models.generate` for BPE models; `top_p`, `stop` (a list), `repetition_penalty`, `end` (§12.5, P78) |
 | `generate-stream` | `models.generate_stream`: one text as DATA frames while it is generated (§12.5, P78) |
+| `model-cache` | `model_cache`, `load_s` in inference answers; `model_cache` in `server.capabilities` (§12.1, §12.5, P79) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

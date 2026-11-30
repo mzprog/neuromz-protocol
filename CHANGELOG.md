@@ -14,6 +14,15 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### The model cache — 2026-11-30
+
+- **A server may keep models loaded for inference** (P79, capability
+  `model-cache`, §12.1, §12.5): inference answers and a generate stream's
+  head add `model_cache` (`hit`, `miss`, `off`) and `load_s`;
+  `server.capabilities` adds a `model_cache` map (limit, idle minutes,
+  models held, MiB, hits, misses). Never a copy older than the model's last
+  write, never one the caller may not read.
+
 ### 2.0.0 items — 2026-11-30
 
 - **Generation streamed, and its options** (P78, §12.5): `models.generate`

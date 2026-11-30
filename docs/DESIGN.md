@@ -754,6 +754,19 @@ P78. **Generation streamed, and its options** (capabilities `generate-2`,
     older server without `generate-2` would ignore the new fields, so the
     program refuses to send them there (naming the server's build).
 
+P79. **A server may keep models loaded; it says so** (capability
+    `model-cache`; the server's S55). Nothing in a request changes: the
+    cache is the server's business, bounded by its configuration, and a
+    client cannot ask for it or around it (a request's `keep_alive` keeps
+    a kept model longer, as it keeps the GPU). The answers add two fields,
+    `model_cache` (`hit`, `miss`, `off`) and `load_s`, so a client can tell
+    a slow first answer from a slow model; `server.capabilities` adds a
+    `model_cache` map of counts and MiB, without names, since the cache
+    spans projects. The protocol's promise is the part a client relies on:
+    no answer from a copy older than the model's last write, and none from
+    a model the caller may not read. Additive: an older client ignores the
+    fields, an older server sends none.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.
