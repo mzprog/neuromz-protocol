@@ -28,6 +28,8 @@ extern "C" {
 #define NMZP_VERSION_MAJOR 1
 #define NMZP_VERSION_MINOR 0
 #define NMZP_VERSION_PATCH 0
+/* this library's build: "SHA DATE" (git short SHA, "-dirty" for a modified tree; UTC date) */
+const char *nmzp_build_id(void);
 #define NMZP_DEFAULT_PORT 6769 /* N-R-M-Z on a phone keypad (PROTOCOL §2) */
 
 /* ------------------------------------------------------------ buffers */

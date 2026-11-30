@@ -58,9 +58,19 @@ if(NMZP_SANITIZE)
   target_link_options(nmzp_warnings INTERFACE -fsanitize=address,undefined)
 endif()
 
-add_library(nmzp STATIC src/buf.c src/mpack.c src/frame.c src/sock.c src/client.c src/util.c src/json.c)
+add_library(nmzp STATIC src/buf.c src/mpack.c src/frame.c src/sock.c src/client.c src/util.c src/json.c src/build_id.c)
 add_library(nmzp::nmzp ALIAS nmzp)
 target_include_directories(nmzp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# The build id (nmzp_build_id): the source's git short SHA and the build date, written at every
+# build into a generated header (rewritten only when it changes); "unknown" without git.
+find_package(Git QUIET)
+set(NMZP_BUILD_ID_H ${CMAKE_CURRENT_BINARY_DIR}/generated/nmzp_build_id.h)
+add_custom_target(nmzp_build_id
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${NMZP_BUILD_ID_H} -DPREFIX=NMZP "-DGIT=${GIT_EXECUTABLE}"
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_id.cmake
+  BYPRODUCTS ${NMZP_BUILD_ID_H} VERBATIM)
+add_dependencies(nmzp nmzp_build_id)
+target_include_directories(nmzp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set_target_properties(nmzp PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(nmzp PRIVATE nmzp_warnings)
 if(WIN32)
