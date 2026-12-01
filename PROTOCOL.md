@@ -604,12 +604,14 @@ C: {"op": "jobs.list", "limit": 1000, "cursor": "j2417"}
 S: {"items": [...], "next": "j1417", "total": 3416}
 ```
 
-`limit` (int, 1–1 000) is the most items in the answer (default: 100 for
-jobs and batches, 1 000 for the others); `cursor` (str) is the previous
+`limit` (int, 1–1 000) is the most items in the answer (default: 1 000 for
+models and datasets, 100 for the others); `cursor` (str) is the previous
 answer's `next`; `next` is nil on the last page; `total`, where given,
 counts every item that matches. A cursor is opaque to the client. A page
 of 1 000 short objects stays far below a payload's 262 144 values (§4.2),
-so a list can always be read, however long it grows.
+so a list can always be read, however long it grows. (`tokens.list`
+answers with every token of the user in one page, `next` nil: a user has
+few.)
 
 ## 8. Byte streams
 
@@ -906,7 +908,8 @@ server's default), `"cudnn"` (cuDNN's version, or nil with
 The CPU backend may also say which CPU code runs (P72): `"cpu_kernels"`
 (`"fast"` or `"reference"`, the server's `[compute] cpu_kernels`) and
 `"cpu_isa"` (the fast kernels' instruction set, `"avx2+fma"` or
-`"portable C"`). Clients show them when present.
+`"portable C"`; `"reference loops"` with the reference kernels). Clients
+show them when present.
 An unavailable backend has `"available": false` and `"reason": str`. A
 usable GPU has `holding` (P60): whether the server has given its memory
 back (`released`: then the memory figures are the last ones seen before
@@ -1361,6 +1364,7 @@ allows. What applies to a request is the stricter of its project's value
 | `max_epochs` | int ≥ 1 | epochs of one job |
 | `max_upload_mb` | int ≥ 1 | the largest upload, MiB |
 | `gpu_minutes_per_day` | int | GPU time per user and per project per day (UTC), minutes (0 = unlimited). Over it, `auto` runs on the CPU; `cuda` waits for the next day (a request asking for `cuda` then is `budget_exceeded`) |
+| `max_keep_alive_minutes` | int | the longest `keep_alive` a request may ask (§12.5), minutes (0 = unlimited) |
 | `dataset_retention` | str | when datasets are deleted (§14) |
 | `model_retention` | str | when stored (`save: "server"`) models are deleted (§14) |
 | `client_model_retention` | str | when `save: "client"` models are deleted (§14) |
@@ -1484,7 +1488,8 @@ retention applies, else nil) and, when the retention says so,
 ```
 {"id": "b3", "project": "alice", "owner": "alice", "label": "monthly shards", "created": 1795874400,
  "state": "running", "jobs": 66, "jobs_finished": 40,
- "counts": {"queued": 24, "running": 2, "succeeded": 40, "failed": 0, "cancelled": 0, "interrupted": 0},
+ "counts": {"queued": 24, "running": 2, "succeeded": 40, "failed": 0, "cancelled": 0, "interrupted": 0,
+            "preparing": 0, "held": 0},
  "done": 1040, "total": 1716, "total_unknown": 24, "unit": "batches"}
 ```
 
@@ -1625,7 +1630,7 @@ name optional parts; in protocol 1 so far:
 
 | capability | |
 |---|---|
-| `events` | `jobs.subscribe` (every 2.0 server has it) |
+| `events` | `jobs.subscribe` (every server of protocol 1 has it) |
 | `generate` | `models.generate` |
 | `trace` | `models.trace` is enabled |
 | `server-paths` | `datasets.register` is allowed |
@@ -1663,7 +1668,10 @@ name optional parts; in protocol 1 so far:
 | `api-tokens` | `tokens.*` (§12.7) |
 
 A server with a tokens file has every one but the last three and the one
-project `"default"`; a server with accounts has all of them. A client
+project `"default"`; a server with accounts has all of them. Some follow
+the server's configuration: `trace` (traces enabled), `server-paths`
+(directories to register from), `queue-hold` (`max_held` above 0) and
+`upload-zstd` (a zstd window above 0) on the reference server. A client
 checks the capability before it sends an argument a server may not know:
 an older server would ignore it, or refuse the operation.
 
@@ -1675,31 +1683,37 @@ it sends a STARTTLS frame (type `0x04`, reserved now) instead of HELLO;
 both then run a TLS handshake on the same TCP connection, and the server
 sends a new GREETING (with a new nonce) inside TLS, where the handshake of
 §5 proceeds as usual. The proofs could then also bind the TLS channel
-(an RFC 9266 exporter in the HMAC input). Nothing in 2.0 depends on it.
+(an RFC 9266 exporter in the HMAC input). Nothing in protocol 1 depends on it.
 
 ## 17. Test vectors
 
 [`tests/vectors/`](tests/vectors/) holds canonical bytes: `NAME.bin` and,
 next to it, `NAME.json` saying what the bytes are (the frame's fields, the
 payload as JSON with `bin` as hexadecimal, or the reason it is invalid).
-`index.json` lists them in three groups:
+`index.json` lists them in six groups:
 
-* `payload`: valid payloads — every encoding of §4.1 at its boundaries, in
+* `value`: valid values — every encoding of §4.1 at its boundaries, in
   canonical form (§4.3), plus non-canonical forms a reader must accept;
-* `payload-invalid`: payloads a reader must refuse (§4.2), each with the
-  rule it breaks;
+* `value-invalid`: values a reader must refuse (§4.2), each with the rule
+  it breaks;
+* `payload`: whole payloads — requests (`payload-request-create`,
+  `-train`, and the requests of P56–P60: `-train-datasets`, `-predict`,
+  `-importance`), an error, an END, an `epoch` event, a `bin (f32)`;
+* `payload-invalid`: payloads that are not exactly one map (§4.2);
 * `frame`: whole frames — every frame type, a greeting, a hello with its
-  proof computed from a test token, a welcome, requests, a stream with its
-  END, an error, and invalid frames;
-* `payload-request-train-datasets`, `payload-request-predict`,
-  `payload-request-importance`: the requests of P56–P60;
-* `auth.json`: the key, key id and proofs for a test token and nonces,
-  and HMAC-SHA256 checks (RFC 4231); the password login of a test user
-  (salt, iterations, SaltedPassword, ClientKey, StoredKey, ServerKey and
-  both proofs, §6.2) and PBKDF2-HMAC-SHA256 checks (RFC 7914 §11, RFC
-  6070's inputs with SHA-256); `frame-greeting-users`,
-  `frame-hello-password`, `frame-challenge`, `frame-proof` and
-  `frame-welcome-password` are that login's frames.
+  proof computed from a test token, a welcome, the password login's
+  frames, requests, a stream with its END, an error;
+* `frame-invalid`: frames a receiver must refuse (§3): flags or reserved
+  bits set, an unknown or reserved type, a frame over the limit, a
+  truncated one, HTTP, a hello without the magic.
+
+Beside them, `auth.json` (not in the index) has the key, key id and
+proofs for a test token and nonces, and HMAC-SHA256 checks (RFC 4231); the
+password login of a test user (salt, iterations, SaltedPassword,
+ClientKey, StoredKey, ServerKey and both proofs, §6.2) and
+PBKDF2-HMAC-SHA256 checks (RFC 7914 §11, RFC 6070's inputs with SHA-256);
+`frame-greeting-users`, `frame-hello-password`, `frame-challenge`,
+`frame-proof` and `frame-welcome-password` are that login's frames.
 
 The vectors are written by the C implementation (`nmzp`) and checked by
 its tests in CI; another implementation passes when it decodes every valid
