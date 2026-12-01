@@ -1,7 +1,7 @@
 # neuromz-protocol — design
 
 Why the NeuroMZ protocol looks the way it does. The protocol itself is
-[`PROTOCOL.md`](../PROTOCOL.md); the library's design (decisions 1–172) is
+[`PROTOCOL.md`](../PROTOCOL.md); the library's design (decisions 1–219) is
 in [neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/2.0.0-dev/docs/DESIGN.md),
 the reference server's in
 [neuromz-server/docs/DESIGN.md](https://github.com/mzprog/neuromz-server/blob/2.0.0-dev/docs/DESIGN.md).
@@ -298,7 +298,7 @@ P41. **The repositories pin each other by full commit SHA.** Every
 
 P43. **Platform code stays in the portability layers; nothing depends on
     Python.** Code that differs between operating systems lives only in each
-    repository's portability layer: the library's `src/platform.c` (file
+    repository's portability layer: the library's `src/platform/platform.c` (file
     names, the process-wide lock, loading shared libraries such as cuBLAS),
     the program's `src/platform.c`, the protocol's `src/sock.c` (sockets,
     randomness, sleeping, clocks) and the server's `src/plat.c` (with
