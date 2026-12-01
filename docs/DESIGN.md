@@ -789,6 +789,14 @@ P81. **`holding` says why the GPU was released.** `release_reason`
     does not call an explicit release an idle one. Additive: an older
     client ignores them, an older server does not send them.
 
+P82. **Windows from the series, per batch; a validation mask.** A server
+    cuts a run's windows from one copy of the series when each batch
+    needs them (the server's S65), so `max_dataset_memory_mb` bounds the
+    series, not the windows; `server.capabilities` reports
+    `limits.max_dataset_memory_mb` and `datasets` (what jobs hold now).
+    `window.val_rows` (capability `val-window-rows`): the validation
+    dataset's column of window ends. Additive.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.

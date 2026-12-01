@@ -16,6 +16,9 @@ protocol, which is protocol 1 since P44.
 
 ### A model's structure — 2026-12-01
 
+- **P82**: windows are cut per batch on the server (`max_dataset_memory_mb`
+  bounds the series); `datasets` in `server.capabilities`;
+  `window.val_rows` (capability `val-window-rows`).
 - **P81**: `holding` has `release_reason` and `released_s` when the GPU
   was released.
 - **P80** (capability `model-structure`): `models.download` with

@@ -1067,9 +1067,12 @@ changes; it is why a call on a known dataset starts at once.
   default every input column) over the window's rows; `scale_targets`
   (str): `none` (default), `same` (as the inputs) or `diff` (the scale
   without the offset, for targets that are differences). A sample is the
-  window's input columns, `[size, inputs]` row after row. A window
-  dataset larger than the server's `max_dataset_memory_mb` is
-  `invalid_argument`. With capability `data-windows-2` (P69):
+  window's input columns, `[size, inputs]` row after row. A server cuts
+  the windows from the series when each batch needs them (P82): a window
+  dataset whose series and targets are larger than the server's
+  `max_dataset_memory_mb` is `invalid_argument`. `val_rows` (str, a
+  column; capability `val-window-rows`, P82): the validation dataset's
+  column of window ends, in place of `rows`. With capability `data-windows-2` (P69):
   `scale_range` ([LO, HI], numbers, LO < HI; minmax only): the window's
   [min, max] goes to [LO, HI] instead of [0, 1]; `scale_only` (a column
   list of inputs, none of them a scale column): divided by the window's
