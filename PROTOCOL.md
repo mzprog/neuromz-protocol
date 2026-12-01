@@ -890,7 +890,7 @@ policy before sending work:
                   "train-datasets", "predict-jobs", "importance-jobs", "gpu-release", "jobs-delete", "job-preparing",
                   "upload-resume", "importance-outputs", "data-windows-2", "train-curriculum", "model-queue", "build-id",
                   "queue-hold", "gpu-driver", "nmzd-f64", "upload-zstd", "generate-2", "generate-stream",
-                  "model-cache", "users", "projects",
+                  "model-cache", "model-structure", "users", "projects",
                   "api-tokens"]}
 ```
 
@@ -943,7 +943,8 @@ comes from.
 | `models.describe` | `name` | `read` | the model object (§13.1) |
 | `models.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it |
 | `models.upload` | `name`, `size`, `save`?, `overwrite`? + stream (§8.1) | `train` | `{"model": model, "created": bool}` |
-| `models.download` | `name`, `optimizer`? | `read` | download (§8.2): `{"name", "version", "size", "storage", "optimizer"}`, then the file |
+| `models.download` | `name`, `optimizer`?, `parameters`? | `read` | download (§8.2): `{"name", "version", "size", "storage", "optimizer", "parameters"?}`, then the file |
+| `models.parameters` | `name`, `layers`?, `max_columns`? | `read` | download (§8.2): `{"name", "version", "tensors", "max_columns", "size"}`, then the values (below; P80) |
 
 **`models.create`** builds a model the way `neuromz new` does — the same
 grammar, presets, defaults and explanation (the library's `nmz_model_new`).
@@ -995,6 +996,26 @@ predicts, tests and trains on (with a fresh optimizer). The RESPONSE's
 ignores it and does not send the field, so a client that needs the slim
 file strips the state itself. Only a download with the optimizer state
 counts as a whole download for retention (`downloaded`, §14).
+
+**A model's structure, and the values to show** (P80, capability
+`model-structure`). `parameters` (bool, default true): false sends the
+model's structure (the library's `NMZ_SAVE_STRUCTURE`, its decision 221):
+the file without any parameter value or optimizer state — layers,
+parameter names and shapes, vocabulary, tokenizer, classes, normalization,
+settings — which the library loads as a structure-only net that describes
+but does not compute. The RESPONSE adds `"parameters": false`. GPT-2
+small's structure is 1.1 MiB; its file is 476 MiB. It is not a whole
+download for retention.
+
+**`models.parameters`** sends the values of chosen parameters, for a
+client that holds the structure and shows weights: `layers` (an array of
+0-based layer indices; absent = every layer) and `max_columns` (an integer;
+absent or 0 = every column, else the first N of every row, a row being a
+tensor's last dimension). The bytes, little-endian, for every parameter of
+every chosen layer in order: u32 layer, u32 parameter index, u32 rank,
+rank × u32 shape, u32 columns kept, then rows × columns kept float32 (row
+after row). A layer that does not exist is `bad_request`. The head's
+`tensors` counts them.
 
 ### 12.3 Datasets
 
@@ -1663,6 +1684,7 @@ name optional parts; in protocol 1 so far:
 | `generate-2` | `models.generate` for BPE models; `top_p`, `stop` (a list), `repetition_penalty`, `end` (§12.5, P78) |
 | `generate-stream` | `models.generate_stream`: one text as DATA frames while it is generated (§12.5, P78) |
 | `model-cache` | `model_cache`, `load_s` in inference answers; `model_cache` in `server.capabilities` (§12.1, §12.5, P79) |
+| `model-structure` | `models.download` `"parameters": false` (a model's structure) and `models.parameters` (§12.2, P80) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |

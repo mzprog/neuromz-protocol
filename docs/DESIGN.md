@@ -767,6 +767,22 @@ P79. **A server may keep models loaded; it says so** (capability
     a model the caller may not read. Additive: an older client ignores the
     fields, an older server sends none.
 
+P80. **A model is described from its structure, never downloaded for
+    it** (capability `model-structure`; the library's decision 221, the
+    server's S61, the program's C42). A client's `show` of a server's
+    model downloaded the whole file to print a table (GPT-2 small: 476 MiB,
+    228 s on a LAN). `models.download` with `"parameters": false` sends the
+    structure (no values, no optimizer state: 1.1 MiB for GPT-2), and
+    `models.parameters` the values a view prints (chosen layers, whole or
+    their first N columns), in a binary layout of its own rather than a
+    map of arrays: a tensor's values stay float32 bytes, as the protocol's
+    other arrays do. Both are downloads (§8.2), so a large `--full` is
+    streamed in chunks like a file. Only the client's `save` downloads a
+    model. Additive: an older server lacks the capability (the client
+    then downloads the model, and says so); an older client never asks.
+    The same day: `server.capabilities` lists `nmzd` in `dataset_formats`
+    (it was left out although `datasets.upload` takes it).
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.

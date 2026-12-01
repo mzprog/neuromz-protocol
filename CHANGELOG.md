@@ -14,6 +14,14 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### A model's structure — 2026-12-01
+
+- **P80** (capability `model-structure`): `models.download` with
+  `"parameters": false` sends a model's structure without its values, and
+  `models.parameters` the values of chosen layers (whole, or their first
+  N columns), so a client describes and shows a server's model without
+  downloading it. `server.capabilities`' `dataset_formats` lists `nmzd`.
+
 ### The model cache — 2026-11-30
 
 - **A server may keep models loaded for inference** (P79, capability
