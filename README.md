@@ -16,11 +16,11 @@ version is `1.0.0-dev`; development happens on the `1.0.0-dev` branch).
 
 | | |
 |---|---|
-| [`PROTOCOL.md`](PROTOCOL.md) | the protocol, version **2.0**, byte by byte: enough to write a client or a server from it alone |
+| [`PROTOCOL.md`](PROTOCOL.md) | the protocol, protocol **1**, byte by byte: enough to write a client or a server from it alone |
 | [`tests/vectors/`](tests/vectors/) | canonical bytes of every encoding, frame and handshake, with typed JSON descriptions: what another implementation tests against |
 | [`conformance/`](conformance/conformance.c) | `nmz-conformance`: checks a live server against the protocol |
 | [`include/nmzp.h`](include/nmzp.h), [`src/`](src/) | `nmzp`, the protocol in C11 (frames, the payload codec, the handshake and HMAC-SHA256, a client, sockets, SHA-256), shared by the server and the program |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | why it looks the way it does (P18–P37, P42, P44 and P45; P1–P17 were the HTTP stage of early development; P38–P41 and P43 are shared by every repository) |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | why it looks the way it does (P18–P79; P1–P17 were the HTTP stage of early development; P38–P41, P43 and P46 are shared by every repository) |
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -35,7 +35,7 @@ application will reach a server).
 
 ```
 client                                    server            TCP port 6769
-  | <---- GREETING  magic, version 2.0, nonce Ns, auth, max_frame, capabilities
+  | <---- GREETING  magic, version 1.0, nonce Ns, auth, max_frame, capabilities
   | ----> HELLO     magic, version, key id, nonce Nc, proof = HMAC(SHA-256(token), label | Ns | Nc)
   | <---- WELCOME   user, permissions, the server's proof, max_inflight, idle_timeout
   | ----> REQUEST id 1  {"op": "models.create", "name": "xor", "args": ["2", "4", "1"]}
@@ -52,13 +52,18 @@ client                                    server            TCP port 6769
   arrays of numbers as `bin` of little-endian float32.
 * **Authentication**: the server keeps SHA-256 of each token (its tokens
   file); that hash keys an HMAC over both nonces, the server proves the
-  same back. No token on the wire, no replay; the limits are in
-  [§6.2](PROTOCOL.md#62-what-it-protects-and-what-not). TLS is deferred,
+  same back; a password login (SCRAM's construction, PBKDF2 on the
+  client) keeps the password off the wire too. No token on the wire, no
+  replay; the limits are in
+  [§6.4](PROTOCOL.md#64-what-it-protects-and-what-not). TLS is deferred,
   with a STARTTLS frame type reserved for it.
-* **Requests**: `server.*`, `models.*` (create, list, describe, delete,
-  upload, download, predict, test, generate, trace), `datasets.*` (upload,
-  register, list, describe, delete), `jobs.*` (train, list, status,
-  cancel, subscribe, model) — everything the program's remote mode does;
+* **Requests**: `health`, `server.*` (info, capabilities, release),
+  `models.*` (create, list, describe, delete, upload, download, predict,
+  test, generate, generate_stream, trace), `datasets.*` (upload,
+  upload_offset, register, list, describe, delete), `jobs.*` (train,
+  predict, importance, list, status, cancel, delete, retry, subscribe,
+  model, output), `batches.*`, `users.*`, `tokens.*`, `projects.*`,
+  `settings.*` — everything the program's remote mode does;
   answers in any order; errors with stable numeric codes
   (`203 invalid_argument`, `402 queue_full`, …).
 * **Streams**: uploads, downloads and traces in DATA frames closed by END
@@ -73,26 +78,32 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure    # unit tests, the vectors, a fuzz run
 build/nmz-conformance --host 127.0.0.1:6769 --token TRAIN_OR_ADMIN_TOKEN [--read-token READ_TOKEN]
+                       [--user U --password P]   # P "-": from NMZP_PASSWORD; checks the password login
 ```
 
 (`build/Release/nmz-conformance.exe` with Visual Studio.) The suite brings
 its own tiny datasets, names everything it creates with a random prefix
 and deletes it at the end, so it can run against a shared server. It checks
-25 areas — the greeting, the handshake and both proofs, refused tokens and
+31 areas — the greeting, the handshake and both proofs, refused tokens and
 replayed proofs, bad magic, versions and HTTP, malformed, oversized,
 truncated and unknown frames, refused requests, interleaved requests and
 uploads, the in-flight limit and ABORT, upload integrity, then every
 operation (server, capabilities, errors, datasets, models, model files, a
 training job and its events, cancelling and unsubscribing, disconnects in
-streams, job lists, the save policy, inference, trace, permissions, the
-idle timeout, clean-up) — and prints TAP-like lines; the exit status is 0
-only when every check passed.
+streams, job lists, the save policy, inference, trace, permissions, paging,
+the heartbeat, the password login, projects and settings, batches, datasets
+parsed once with columns, windows, predict and importance jobs, the idle
+timeout, clean-up) — and prints TAP-like lines (an area it cannot check
+against this server, such as permissions without `--read-token`, says
+`# SKIP`); the exit status is 0 only when every check passed.
 
-Tests: `test_wire` (124 checks: the codec at its boundaries and every
+Tests: `wire` (`test_wire`, 6,142 checks: the codec at its boundaries and every
 refusal, frames, the prefix, HMAC-SHA256 with RFC 4231 cases, the proofs,
-UTF-8, SHA-256, JSON, names, addresses), `nmz-vectors check` (the 129
-vectors), `vectors-written` (this implementation writes exactly the
-committed vectors), and `fuzz_wire` (random and mutated frames and payloads;
+PBKDF2 and the password proofs, UTF-8, SHA-256, JSON, names, addresses,
+connection errors, a stalled send, zstd), `vectors` (`nmz-vectors check`:
+the 130 vectors of `index.json` and the derivations of `auth.json`, 145
+checks), `vectors-written` (this implementation writes exactly the
+committed vectors), and `fuzz` (`fuzz_wire`: random and mutated frames and payloads;
 under ASan + UBSan on Linux). The vectors have also been checked against an
 independent implementation (msgpack-python and Python's `hmac`: every
 canonical vector agrees byte for byte); that check lives outside this
