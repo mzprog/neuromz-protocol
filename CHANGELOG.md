@@ -295,8 +295,8 @@ gone, and protocol 1 lives on only in this history (tag `v1.0.0`). Design:
 The first version. Design: [`docs/DESIGN.md`](docs/DESIGN.md) P1–P17.
 
 #### Added
-- **The protocol** ([`PROTOCOL.md`](PROTOCOL.md), [`openapi.yaml`](openapi.yaml),
-  OpenAPI 3.1): HTTP/1.1 + JSON under `/v1`; a bearer token (and
+- **The protocol** ([`PROTOCOL.md`](PROTOCOL.md), `openapi.yaml`,
+  OpenAPI 3.1, removed in 2.0.0): HTTP/1.1 + JSON under `/v1`; a bearer token (and
   `?access_token=` for GET, for `EventSource`) with the permissions `read`,
   `train` and `admin`; one error shape with codes; `X-Request-Id` and
   `X-NeuroMZ-Protocol` on every response.
