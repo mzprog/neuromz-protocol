@@ -1,5 +1,7 @@
 # neuromz-protocol
 
+[![CI](https://github.com/mzprog/neuromz-protocol/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mzprog/neuromz-protocol/actions/workflows/ci.yml?query=branch%3Amain)
+
 The network protocol of [NeuroMZ](https://github.com/mzprog/neuromz): how
 clients create models, upload data, train, follow the progress, run
 inference and fetch traces on a NeuroMZ server. The NeuroMZ protocol
