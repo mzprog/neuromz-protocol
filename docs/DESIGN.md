@@ -783,6 +783,12 @@ P80. **A model is described from its structure, never downloaded for
     The same day: `server.capabilities` lists `nmzd` in `dataset_formats`
     (it was left out although `datasets.upload` takes it).
 
+P81. **`holding` says why the GPU was released.** `release_reason`
+    (`"idle"`: the server's idle minutes; `"request"`: `server.release`)
+    and `released_s` (seconds since) when `released` is true, so a client
+    does not call an explicit release an idle one. Additive: an older
+    client ignores them, an older server does not send them.
+
 ## The HTTP stage (withdrawn)
 
 Kept for the record; where the protocol replaced a decision, it says so.

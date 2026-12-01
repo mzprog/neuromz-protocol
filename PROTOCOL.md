@@ -914,7 +914,8 @@ An unavailable backend has `"available": false` and `"reason": str`. A
 usable GPU has `holding` (P60): whether the server has given its memory
 back (`released`: then the memory figures are the last ones seen before
 the release, `memory_free_mb` is nil, and nothing on the GPU was started
-to answer), how many jobs or requests use it, how long it has been idle
+to answer; with `release_reason`, `"idle"` or `"request"` for
+`server.release`, and `released_s`, how long ago: P81), how many jobs or requests use it, how long it has been idle
 and when it will be released (nil with `idle_release_minutes` 0), and
 for how long a `keep_alive` keeps it.
 `memory_*` are MiB (`memory_used_mb` and `memory_peak_mb` are `float`).

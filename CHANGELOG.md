@@ -16,6 +16,8 @@ protocol, which is protocol 1 since P44.
 
 ### A model's structure — 2026-12-01
 
+- **P81**: `holding` has `release_reason` and `released_s` when the GPU
+  was released.
 - **P80** (capability `model-structure`): `models.download` with
   `"parameters": false` sends a model's structure without its values, and
   `models.parameters` the values of chosen layers (whole, or their first
