@@ -24,7 +24,7 @@ extern "C" {
 #define NMZP_PROTOCOL_MINOR 0
 /* This library, the repository's version: "1.0.0-dev" until its first
  * release, 1.0.0 (docs/DESIGN.md P39). */
-#define NMZP_VERSION "1.0.0-dev"
+#define NMZP_VERSION "1.0.0"
 #define NMZP_VERSION_MAJOR 1
 #define NMZP_VERSION_MINOR 0
 #define NMZP_VERSION_PATCH 0

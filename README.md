@@ -13,8 +13,8 @@ an HMAC-SHA256 challenge so the token never travels, several requests at
 once, files in chunks with their SHA-256, and training progress pushed on
 the same connection. There is no HTTP.
 
-NeuroMZ is in active development, with no releases yet (this repository's
-version is `1.0.0-dev`; development happens on the `1.0.0-dev` branch).
+This is the protocol's 1.0.0, released with NeuroMZ 2.0.0 on 2026-12-02
+(development continues on the `1.0.0-dev` branch).
 
 | | |
 |---|---|
@@ -166,8 +166,8 @@ This is protocol 1 (PROTOCOL [§5.4](PROTOCOL.md#54-versions) and
 [§16](PROTOCOL.md#16-versions-and-extensions)): its number changes only
 when the bytes on the wire change incompatibly, and then it is a new
 major, negotiated in the handshake; additions within protocol 1 come with
-capabilities. This repository versions the protocol: it is `1.0.0-dev`
-until its first release, 1.0.0, and its MAJOR is the protocol's number;
+capabilities. This repository versions the protocol: it is 1.0.0, its
+first release, and its MAJOR is the protocol's number;
 the library, the program and the server move in lockstep at 2.x
 ([DESIGN](docs/DESIGN.md) P39). Changes: [`CHANGELOG.md`](CHANGELOG.md).
 

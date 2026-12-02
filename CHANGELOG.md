@@ -5,14 +5,29 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This repository versions the protocol: its MAJOR is the protocol's number
 ([PROTOCOL §16](PROTOCOL.md#16-versions-and-extensions)).
 
-## Unreleased (1.0.0-dev)
+## 1.0.0 — 2026-12-02
 
-Nothing is released yet; this repository's first release will be 1.0.0,
-for protocol 1 ([`docs/DESIGN.md`](docs/DESIGN.md) P38–P39). The version
-numbers below (1.0.0, 2.0.0) were development snapshots: their tags and
-GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
-is the HTTP stage of early development and "protocol 2" the binary
-protocol, which is protocol 1 since P44.
+The first release of the NeuroMZ protocol, protocol 1 (NeuroMZ 1.0 of 2017
+had no network protocol): how the `neuromz` program and `neuromz-server`
+talk, and the C library both use for it.
+
+- **The wire:** framed messages over one TCP connection (port 6769), with
+  payloads in a MessagePack subset, byte streams for uploads and downloads
+  (zstd-compressed when both ends agree), pushed events for job progress,
+  keep-alive and errors with stable names.
+- **Authentication:** an HMAC-SHA256 challenge–response for tokens and
+  for passwords (PBKDF2): neither ever crosses the network.
+- **Operations:** models, datasets, training and inference jobs, batches,
+  projects, users and quotas, with capabilities for additions within
+  protocol 1.
+- **Checked:** the specification (`PROTOCOL.md`), test vectors, a fuzzer
+  and a conformance suite run against the reference server.
+
+The version numbers 1.0.0 and 2.0.0 in the entries below were development
+snapshots, withdrawn on 2026-11-28 ([`docs/DESIGN.md`](docs/DESIGN.md)
+P38–P39). In those entries "protocol 1" is the HTTP stage of early
+development and "protocol 2" the binary protocol, which is protocol 1 since
+P44; the entries dated after that are the development of this release.
 
 ### CI — 2026-12-02
 
