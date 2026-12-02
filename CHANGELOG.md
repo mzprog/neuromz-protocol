@@ -14,6 +14,12 @@ GitHub releases were withdrawn on 2026-11-28. In those entries "protocol 1"
 is the HTTP stage of early development and "protocol 2" the binary
 protocol, which is protocol 1 since P44.
 
+### CI — 2026-12-02
+
+- CI's conformance run uses the server at 2216b56 (the library's Linux
+  check of the CUDA module); its failure details work under macOS's bash
+  3.2; the README badge shows `master`, the release branch.
+
 ### A model's structure — 2026-12-01
 
 - **P82**: windows are cut per batch on the server (`max_dataset_memory_mb`
