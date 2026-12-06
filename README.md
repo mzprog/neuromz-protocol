@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/mzprog/neuromz-protocol/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mzprog/neuromz-protocol/actions/workflows/ci.yml?query=branch%3Amaster)
 
-The network protocol of [NeuroMZ](https://github.com/mzprog/neuromz): how
+The network protocol of [NeuroMZ](https://github.com/mzprog/neuromz), a neural network manager
+system in C: how
 clients create models, upload data, train, follow the progress, run
 inference and fetch traces on a NeuroMZ server. The NeuroMZ protocol
 (protocol 1) is a binary protocol of its own over one TCP connection — in
@@ -14,7 +15,7 @@ once, files in chunks with their SHA-256, and training progress pushed on
 the same connection. There is no HTTP.
 
 This is the protocol's 1.0.0, released with NeuroMZ 2.0.0 on 2026-12-02
-(development continues on the `1.0.0-dev` branch).
+(development continues on the `2.1.0-dev` branch).
 
 | | |
 |---|---|
@@ -22,7 +23,7 @@ This is the protocol's 1.0.0, released with NeuroMZ 2.0.0 on 2026-12-02
 | [`tests/vectors/`](tests/vectors/) | canonical bytes of every encoding, frame and handshake, with typed JSON descriptions: what another implementation tests against |
 | [`conformance/`](conformance/conformance.c) | `nmz-conformance`: checks a live server against the protocol |
 | [`include/nmzp.h`](include/nmzp.h), [`src/`](src/) | `nmzp`, the protocol in C11 (frames, the payload codec, the handshake and HMAC-SHA256, a client, sockets, SHA-256), shared by the server and the program |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | why it looks the way it does (P18–P79; P1–P17 were the HTTP stage of early development; P38–P41, P43 and P46 are shared by every repository) |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | the design principles: how the protocol is built and why |
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -132,7 +133,7 @@ directory of them.
 
 ```cmake
 include(FetchContent)
-# no releases yet: pin a full commit SHA of the 1.0.0-dev branch, as the server and the program do
+# pin a release tag, or a full commit SHA of the 2.1.0-dev branch as the server and the program do
 FetchContent_Declare(neuromz_protocol GIT_REPOSITORY https://github.com/mzprog/neuromz-protocol.git GIT_TAG <commit SHA>)
 FetchContent_MakeAvailable(neuromz_protocol)
 target_link_libraries(app PRIVATE nmzp::nmzp)
@@ -169,7 +170,7 @@ major, negotiated in the handshake; additions within protocol 1 come with
 capabilities. This repository versions the protocol: it is 1.0.0, its
 first release, and its MAJOR is the protocol's number;
 the library, the program and the server move in lockstep at 2.x
-([DESIGN](docs/DESIGN.md) P39). Changes: [`CHANGELOG.md`](CHANGELOG.md).
+([DESIGN](docs/DESIGN.md), Versions and repositories). Changes: [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 

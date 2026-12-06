@@ -5,6 +5,40 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This repository versions the protocol: its MAJOR is the protocol's number
 ([PROTOCOL §16](PROTOCOL.md#16-versions-and-extensions)).
 
+## 1.1.0 — unreleased (with NeuroMZ 2.1.0)
+
+Additive within protocol 1: an older client or server works as before.
+
+- **`model-dedupe`:** a model's object has `upload_sha256` when its current
+  version is an uploaded file, so a client does not upload the same file
+  again as a new version.
+- **`server.info`:** the caller's `role` in a project (`role_project`, the
+  request's optional `project`) and `usage`, the bytes the caller owns.
+- **`model-ops`:** `models.step` (one training step, in place: no new
+  version), `models.gradcheck`, `models.set` (the training settings, in
+  place) and `models.reinit` (a new version); `conflict` while a training
+  job of the model waits or runs; `last_only` in `models.trace`.
+- **The C client waits for a job's events until its end** when the
+  heartbeat is on (`nmzp_call_events`): it gave up after its timeout
+  (600 s in the program) while the job waited in the queue. A lost
+  connection is still noticed by the heartbeat.
+- **`generate-settings`:** a text model's `length`, `temperature` and `end` are stored with it (`models.create`, `models.set`); `models.generate` uses them, a request's fields override them for that request, and a request with no length for a model with none is `invalid_argument` (there is no default length any more; the temperature's default is 0.7); `end` is a str, no longer a bool; `models.create` takes the library's new text-model syntax and answers `line`.
+- **`datasets-derive`:** `datasets.derive`, a new CSV dataset with columns added or replaced by name.
+- **`job-warnings`:** collapse warnings of training jobs in epoch events and job objects.
+- **`hold-limits`:** `batches.create` `jobs`, refused whole when they do not fit; a batch's `expected`; held jobs limited per user.
+- **`train-validations`:** `jobs.train` `validations`, several validation datasets joined in order.
+- **`model-delete`:** `models.delete` of a model deletes its saved versions too; `latest` goes back to the newest version; the reply names what was deleted.
+- **`importance-partial`:** `jobs.importance` `sample`, `targets_ci95`, a cancelled job's finished repeats.
+- **`storage`:** `storage.usage`, `datasets.list` `sha256`; nothing deleted by default.
+- **`job-metrics`:** `checkpoint_every` (`MODEL@checkpoint`), `val_auc` in epoch events, `jobs.status` `history`.
+- **`job-queue`:** `jobs.pause`, `jobs.resume`, `jobs.move`; a waiting job's `order` and `paused`.
+- **`model-versions`:** `jobs.train` `as` saves the trained model as the read-only `MODEL@AS` too; reading operations take `NAME@LABEL`.
+- **`job-tags`:** `tags` in job requests and objects, `jobs.list` `tag`.
+- **`download-resume`:** downloads take `offset`; their head has the whole
+  file's `sha256`; a model names the job that made it (`job`).
+- **`text-rows`:** a text model trains on a `csv` dataset of input,output
+  rows, and builds its vocabulary from one.
+
 ## 1.0.0 — 2026-12-02
 
 The first release of the NeuroMZ protocol, protocol 1 (NeuroMZ 1.0 of 2017
@@ -24,10 +58,10 @@ talk, and the C library both use for it.
   and a conformance suite run against the reference server.
 
 The version numbers 1.0.0 and 2.0.0 in the entries below were development
-snapshots, withdrawn on 2026-11-28 ([`docs/DESIGN.md`](docs/DESIGN.md)
-P38–P39). In those entries "protocol 1" is the HTTP stage of early
-development and "protocol 2" the binary protocol, which is protocol 1 since
-P44; the entries dated after that are the development of this release.
+snapshots, withdrawn on 2026-11-28. In those entries "protocol 1" is the
+HTTP interface of early development and "protocol 2" the binary protocol,
+which was renumbered protocol 1 on 2026-11-28; the entries dated after that
+are the development of this release.
 
 ### CI — 2026-12-02
 
@@ -37,12 +71,12 @@ P44; the entries dated after that are the development of this release.
 
 ### A model's structure — 2026-12-01
 
-- **P82**: windows are cut per batch on the server (`max_dataset_memory_mb`
+- **Windows per batch**: windows are cut per batch on the server (`max_dataset_memory_mb`
   bounds the series); `datasets` in `server.capabilities`;
   `window.val_rows` (capability `val-window-rows`).
-- **P81**: `holding` has `release_reason` and `released_s` when the GPU
+- **Why the GPU was released**: `holding` has `release_reason` and `released_s` when the GPU
   was released.
-- **P80** (capability `model-structure`): `models.download` with
+- **A model's structure** (capability `model-structure`): `models.download` with
   `"parameters": false` sends a model's structure without its values, and
   `models.parameters` the values of chosen layers (whole, or their first
   N columns), so a client describes and shows a server's model without
@@ -50,111 +84,110 @@ P44; the entries dated after that are the development of this release.
 
 ### The model cache — 2026-11-30
 
-- **A server may keep models loaded for inference** (P79, capability
+- **A server may keep models loaded for inference** (capability
   `model-cache`, §12.1, §12.5): inference answers and a generate stream's
   head add `model_cache` (`hit`, `miss`, `off`) and `load_s`;
   `server.capabilities` adds a `model_cache` map (limit, idle minutes,
   models held, MiB, hits, misses). Never a copy older than the model's last
   write, never one the caller may not read.
 
-### 2.0.0 items — 2026-11-30
+### Streamed generation, compressed uploads, float64 datasets — 2026-11-30
 
-- **Generation streamed, and its options** (P78, §12.5): `models.generate`
+- **Generation streamed, and its options** (§12.5): `models.generate`
   takes BPE models and `top_p`, `stop` (a list), `repetition_penalty`,
   `end` (capability `generate-2`); `models.generate_stream` sends one text
   as DATA frames while it is generated (capability `generate-stream`).
-- **Compressed uploads** (capability `upload-zstd`, P77, §8.1): a
+- **Compressed uploads** (capability `upload-zstd`, §8.1): a
   `datasets.upload` may carry one zstd frame (`"encoding": "zstd"`); sizes,
   offsets and the SHA-256 stay the original bytes', so dedup, caches and
   resume are unchanged. zstd 1.5.7 is vendored under `third_party/zstd`
   (BSD; `VENDORED.md`), built with `ZSTD_DISABLE_ASM` and its own warning
   flags; `nmzp_call_upload_zstd`, `nmzp_zenc_*`, `nmzp_zdec_*` (bounded:
   window and output). Level 9 by default, with a 128 MiB window.
-- **`.nmzd` version 2: float64 columns** (capability `nmzd-f64`, P76,
-  §13.8): a dtype per column, float32 or float64, so a study's prices keep
+- **`.nmzd` version 2: float64 columns** (capability `nmzd-f64`,
+  §13.8): a dtype per column, float32 or float64, so raw prices keep
   their digits until a window is scaled. Version 1 is unchanged.
 
-### The Linux check of the Windows commits — 2026-11-30
+### Build ids of nested source trees — 2026-11-30
 
-- **The build id of a tree inside another repository** (P73): a source
+- **The build id of a tree inside another repository**: a source
   tree without its own `.git` was stamped with the enclosing repository's
   commit; its SHA is now `unknown`.
 
-### A field report's fixes; the Windows check — 2026-11-30
+### Build ids, held jobs, the GPU driver; the Windows check — 2026-11-30
 
-- **Build ids** (capability `build-id`, P73): `build`, `library_build`,
+- **Build ids** (capability `build-id`): `build`, `library_build`,
   `protocol_build` in `server.info`; `version`, `build`, `library_build` in
   `server.capabilities`, each "SHA DATE". The library has
   `nmzp_build_id()` (stamped at every build by `cmake/build_id.cmake`).
-- **A batch is accepted whole** (capability `queue-hold`, P74): a batch's
+- **A batch is accepted whole** (capability `queue-hold`): a batch's
   job past the queue's limits is `held` (a new job state, its `waiting`
   naming the limit) and joins the queue in order as places free, instead
   of `queue_full`.
-- **`gpu_driver`** (capability `gpu-driver`, P75): `native` or `cudnn` in
+- **`gpu_driver`** (capability `gpu-driver`): `native` or `cudnn` in
   operations and jobs that compute; the cuda backend's `gpu_driver`,
   `cudnn`, `cudnn_reason`, `cudnn_convs` in `server.capabilities`.
 
-### The remaining gaps of a study — 2026-11-29
+### Job deletion, preparing, resumable uploads, model queues — 2026-11-29
 
-- **`cpu_kernels` and `cpu_isa`** for the CPU in `server.capabilities`
-  (P72): which CPU code the server runs.
-- **Jobs on one model queue in order** (capability `model-queue`, P71)
+- **`cpu_kernels` and `cpu_isa`** for the CPU in `server.capabilities`:
+  which CPU code the server runs.
+- **Jobs on one model queue in order** (capability `model-queue`)
   instead of `conflict`; a failed or cancelled job cancels its model's later
   jobs, naming it.
-- **`jobs.delete`, `batches.delete`** (capability `jobs-delete`, P63):
+- **`jobs.delete`, `batches.delete`** (capability `jobs-delete`):
   finished jobs and batches are forgotten; running ones are `conflict`; a
   reader may not.
-- **The job state `preparing` and `setup_s`** (capability `job-preparing`,
-  P64): the setup (model and data) is visible, and a GPU budget starts
+- **The job state `preparing` and `setup_s`** (capability `job-preparing`): the setup (model and data) is visible, and a GPU budget starts
   after it; predict jobs count rows, importance jobs passes (`unit`).
-- **Resumable uploads** (capability `upload-resume`, P67):
+- **Resumable uploads** (capability `upload-resume`):
   `datasets.upload_offset`, and `resume`, `offset`, `sha256` in
   `datasets.upload`; the server keeps an interrupted upload's bytes for 24
   hours, checked whole against the SHA-256 at the end.
-- **The client notices a lost link while sending** (P66): no progress for
+- **The client notices a lost link while sending**: no progress for
   10 s (`send_stall_ms`) is a lost connection, instead of the system's
-  retransmission timeout (1,088 s in the field report).
+  retransmission timeout (1,088 s on one lost link).
 - **Importance groups may overlap; `seeds`, `repeats`, `targets` and
-  `target_base` in the result** (capability `importance-outputs`, P68).
-- **Window scalings** (capability `data-windows-2`, P69): `scale_range`,
+  `target_base` in the result** (capability `importance-outputs`).
+- **Window scalings** (capability `data-windows-2`): `scale_range`,
   `scale_only`, a `scale_targets` mode per target, `rows`.
-- **`shuffle_files_from`** (capability `train-curriculum`, P70);
+- **`shuffle_files_from`** (capability `train-curriculum`);
   `early_stopped` and `target_loss` in a training job's result.
 - **Corrected**: `models.predict` takes as many samples as fit `max_frame`
-  (and their answer `max_frame_out`), not "100 000" (P65); `jobs.list`'s
+  (and their answer `max_frame_out`), not "100 000"; `jobs.list`'s
   `total` counts the jobs its filters let through.
 - `nmzp_client.capabilities` holds 1024 bytes (more capabilities).
 
 ### The GPU's per-thread states; connecting on Windows — 2026-11-29
 
 - **`thread_states`, `thread_states_busy`, `thread_states_mb`** per GPU in
-  `server.capabilities` (§12.1, P62): optional; a number that grows with
-  the requests is a leak (the library's decision 203 fixed one).
+  `server.capabilities` (§12.1): optional; a number that grows with
+  the requests is a leak (the library has fixed one such leak).
 - **Fixed on Windows**: a refused connection said "The operation completed
   successfully (error 0)"; the reason now comes from `SO_ERROR` there too
-  ("nothing listens on that port", P61). `test_wire` waits 5 s for the
+  ("nothing listens on that port"). `test_wire` waits 5 s for the
   refusal, which takes about 2 s on Windows.
 - A failed wait for the connection keeps its own error: it was read after
   `getsockopt`, which may change `errno` even when it succeeds (POSIX).
 
 ### Datasets in binary, columns, windows, several files, predict and importance jobs, the GPU's release — 2026-11-29
 
-- **`.nmzd`** (§13.8, P56): a binary table (float32 rows, shape, column
+- **`.nmzd`** (§13.8): a binary table (float32 rows, shape, column
   names, CRC); `datasets.upload` takes `format` `"nmzd"`; servers parse a
   CSV once and keep it (capability `datasets-nmzd`).
-- **Columns and windows** (§12.3, P57, P58): `inputs` and `targets` (index,
+- **Columns and windows** (§12.3): `inputs` and `targets` (index,
   `A-B`, name, `NAME..NAME`) and `window` (`size`, `stride`, `horizon`,
   `series`, `scale` `minmax`/`zscore`/`last`, `scale_columns`, `scale_ref`,
   `scale_targets`) on `jobs.train`, `jobs.predict`, `jobs.importance` and
   `models.test` (capabilities `data-columns`, `data-windows`).
-- **`jobs.train`** takes `datasets` (one run over several, P59),
+- **`jobs.train`** takes `datasets` (one run over several),
   `shuffle_files`, `seed`, `normalize_from`, `normalize_groups`, and the
   option `lr_steps` (capability `train-datasets`).
-- **`jobs.predict`, `jobs.output`, `jobs.importance`** (P59); the job
+- **`jobs.predict`, `jobs.output`, `jobs.importance`**; the job
   object's `type` and `datasets`.
-- **`keep_alive`, `server.release`, `holding`** (§12.1, §12.5, P60;
+- **`keep_alive`, `server.release`, `holding`** (§12.1, §12.5;
   capability `gpu-release`).
-- **Connecting** (P61): the reason a connection could not be made and
+- **Connecting**: the reason a connection could not be made and
   what to check, `connect_timeout_ms` (10 s) apart from the reply
   timeout, `TCP_KEEPCNT` 3 on Windows where the system takes it.
 - Conformance: a part for each; vectors `payload-request-train-datasets`,
@@ -163,7 +196,7 @@ P44; the entries dated after that are the development of this release.
 ### Downloads without the optimizer state — 2026-11-29
 
 - **`models.download` and `jobs.model` take `optimizer`** (bool, default
-  true; §12.2, P55): false sends the model without its optimizer state,
+  true; §12.2): false sends the model without its optimizer state,
   and the RESPONSE's `optimizer` says what the file holds. Only a
   download with the state is a whole download for retention.
 - **`models.test`'s `confusion` is nil for regression** (§12.5): a
@@ -171,7 +204,7 @@ P44; the entries dated after that are the development of this release.
 
 ### Users, projects, settings, paging, a heartbeat, persistent jobs — 2026-11-29
 
-- **Password logins** (§5.5, §6.2, P48): HELLO with `"auth": "password"`
+- **Password logins** (§5.5, §6.2): HELLO with `"auth": "password"`
   and the user, then the new frames CHALLENGE (`0x05`: salt, iterations)
   and PROOF (`0x06`); SCRAM-SHA-256's construction (PBKDF2-HMAC-SHA256,
   ClientKey, StoredKey, ServerKey). The password never travels; the
@@ -180,26 +213,27 @@ P44; the entries dated after that are the development of this release.
   `nmzp_pw_check`; the client logs in with `nmzp_client_login`. PBKDF2 is
   checked against RFC 7914 §11 and RFC 6070's inputs with SHA-256; the
   whole login was checked against an independent implementation.
-- **Unknown names and locks** (§6.3, P49): an unknown user gets a fake,
+- **Unknown names and locks** (§6.3): an unknown user gets a fake,
   stable salt; error `too_many_failures` (109) with
   `details.retry_after_s`.
 - **Greeting `auth_methods`**; WELCOME's `auth`, `project`,
   `heartbeat_s`.
-- **Projects and roles** (§6.5, P50): `"project"` in every request on
+- **Projects and roles** (§6.5): `"project"` in every request on
   models, datasets, jobs and batches; reader, trainer, owner, capped by
   the session's scope; `projects.*`, `users.*`, `tokens.*` (API tokens,
   drawn by the client: only their SHA-256 travels).
-- **Settings** (§12.9, P51): quotas, limits, the GPU budget and retention
+- **Settings** (§12.9): quotas, limits, the GPU budget and retention
   policies, system → user → project, only ever tightened; `settings.show`,
   `settings.set`; error `budget_exceeded` (404).
-- **Paging** (§7.5, P52): `limit`, `cursor`, `next`, `total` on every
-  list — the field report's unreadable `jobs.list` is read in pages now.
-- **The heartbeat** (§10, P53): the server answers PING within
+- **Paging** (§7.5): `limit`, `cursor`, `next`, `total` on every
+  list — a `jobs.list` of a few thousand jobs, too many values for one
+  payload, is read in pages now.
+- **The heartbeat** (§10): the server answers PING within
   `heartbeat_s`; the client pings after 2 s of silence and reports a lost
   connection after 10 s (`ping_ms`, `lost_ms`); TCP keepalive in
   `sock.c` (`nmzp_keepalive`). Errors carry `details.job`;
   `nmzp_error.job` and `.retry_after_s` read them.
-- **Persistent jobs and batches** (§12.4, §12.10, §13, P54): the state
+- **Persistent jobs and batches** (§12.4, §12.10, §13): the state
   `interrupted`, `jobs.retry`, `attempt`, `done`/`total`; `batches.*`.
 - **Retention** (§14): `keep`, `ttl:HOURS`, `downloaded`,
   `delete_after_training`; client models survive restarts.
@@ -224,11 +258,11 @@ P44; the entries dated after that are the development of this release.
   boundary, into `nmzp_error.message` first and then into `c->err`
   (also GCC's `-Wformat-truncation` at the two copies).
 - **Warnings are errors only when this is the top-level project**
-  (`NMZP_WERROR` defaults to `PROJECT_IS_TOP_LEVEL`, P47): a newer
+  (`NMZP_WERROR` defaults to `PROJECT_IS_TOP_LEVEL`): a newer
   compiler's new warning no longer stops the program or the server from
   building from their pins. `linux-check.sh` still builds with
   `-DNMZP_WERROR=ON`.
-- **Docs: P46**, shared by every repository: before any push,
+- **Docs:** shared by every repository: before any push,
   `linux-check.sh` passes on Linux (GCC and Clang, plain and with ASan +
   UBSan, warnings as errors, every suite).
 - **Warning fixed in `src/json.c`** (GCC 12 at `-Os`,
@@ -238,20 +272,20 @@ P44; the entries dated after that are the development of this release.
 ### Protocol 1, version 1.0.0-dev, port 6769 — 2026-11-28
 
 - **The binary protocol is protocol 1**: the handshake says major 1,
-  minor 0, WELCOME and `health` say `"1.0"`, `min_major` is 1 (P44). The
+  minor 0, WELCOME and `health` say `"1.0"`, `min_major` is 1. The
   HTTP stage of early development never counted as a protocol version.
   The test vectors and PROTOCOL §18 carry the new bytes; nothing else on
   the wire changed.
 - **This repository versions the protocol**: `1.0.0-dev` (`NMZP_VERSION`;
   CMake's VERSION 1.0.0, checked against `nmzp.h` and against the
   protocol's number), its first release 1.0.0, its development branch
-  `1.0.0-dev` (P39, P40).
+  `1.0.0-dev`.
 - **Port 6769** (`NMZP_DEFAULT_PORT`; N-R-M-Z on a phone keypad), instead
-  of 8470. IANA lists 6769 for ADInstruments GxP Server (P45).
+  of 8470. IANA lists 6769 for ADInstruments GxP Server.
 - Randomness, sleeping and the clock moved from `util.c` to `sock.c`, the
-  library's only file with operating-system code (P43).
+  library's only file with operating-system code.
 - The msgpack-python cross-check of the vectors left the repository (no
-  NeuroMZ repository depends on Python); testing is local (P40).
+  NeuroMZ repository depends on Python); testing is local.
 
 ### Versions and branches — 2026-11-28
 
@@ -260,7 +294,7 @@ P44; the entries dated after that are the development of this release.
   next to it, checked against `nmzp.h` when configuring). The wire protocol
   is still **2**, its bytes unchanged.
 - **Additions within protocol 2 come with capabilities**; the handshake's
-  minor stays 0 (PROTOCOL §5.4 and §16, P42).
+  minor stays 0 (PROTOCOL §5.4 and §16).
 - The test vectors' greeting and hello carry the version `2.0.0-dev`
   instead of withdrawn version numbers: `frame-greeting` and `frame-hello`
   are 4 bytes longer, and PROTOCOL §18 shows the new bytes.
@@ -268,16 +302,16 @@ P44; the entries dated after that are the development of this release.
   instead of a withdrawn server version.
 - **Development on the branch `2.0.0-dev`**, the default branch; CI runs on
   pushes to it and to `master` and on pull requests; the conformance jobs
-  build neuromz-server at a pinned commit (P41).
-- **No releases and no version tags** until the owner says the project is
-  ready (P38–P41).
+  build neuromz-server at a pinned commit.
+- **No releases and no version tags** until the project is ready for its
+  first release.
 
 ### 2.0.0 — development snapshot, 2026-11-27 (withdrawn)
 
 Protocol 2: a binary protocol of its own over TCP. **HTTP is removed
 completely** — servers of protocol 2 do not speak HTTP, `openapi.yaml` is
 gone, and protocol 1 lives on only in this history (tag `v1.0.0`). Design:
-[`docs/DESIGN.md`](docs/DESIGN.md) P18–P37.
+[`docs/DESIGN.md`](docs/DESIGN.md).
 
 #### Added
 - **The protocol** ([`PROTOCOL.md`](PROTOCOL.md), byte by byte): one TCP
@@ -326,7 +360,7 @@ gone, and protocol 1 lives on only in this history (tag `v1.0.0`). Design:
 
 ### 1.0.0 — development snapshot, 2026-11-27 (withdrawn)
 
-The first version. Design: [`docs/DESIGN.md`](docs/DESIGN.md) P1–P17.
+The first version. Design: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 #### Added
 - **The protocol** ([`PROTOCOL.md`](PROTOCOL.md), `openapi.yaml`,

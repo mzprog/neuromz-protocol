@@ -22,11 +22,11 @@ extern "C" {
 #define NMZP_PROTOCOL "1.0" /* major.minor, as WELCOME and health say it */
 #define NMZP_PROTOCOL_MAJOR 1
 #define NMZP_PROTOCOL_MINOR 0
-/* This library, the repository's version: "1.0.0-dev" until its first
- * release, 1.0.0 (docs/DESIGN.md P39). */
-#define NMZP_VERSION "1.0.0"
+/* This library, the repository's version: a -dev suffix until the release;
+ * its MAJOR is the protocol's number (docs/DESIGN.md). */
+#define NMZP_VERSION "1.1.0-dev"
 #define NMZP_VERSION_MAJOR 1
-#define NMZP_VERSION_MINOR 0
+#define NMZP_VERSION_MINOR 1
 #define NMZP_VERSION_PATCH 0
 /* this library's build: "SHA DATE" (git short SHA, "-dirty" for a modified tree; UTC date) */
 const char *nmzp_build_id(void);
@@ -321,7 +321,7 @@ nmzp_socket nmzp_listen(const char *bind, int port, int backlog, int *bound, cha
  * (*timed_out = 1 when nothing came). peer: "address:port". */
 nmzp_socket nmzp_accept(nmzp_socket s, int timeout_ms, int *timed_out, char *peer, size_t peern);
 int nmzp_send_all(nmzp_socket s, const void *p, size_t n); /* 0 = ok, -2 = no progress for the send timeout */
-int nmzp_socket_send_timeout(nmzp_socket s, int ms); /* SO_SNDTIMEO: sending that makes no progress for ms fails (P63) */
+int nmzp_socket_send_timeout(nmzp_socket s, int ms); /* SO_SNDTIMEO: sending that makes no progress for ms fails */
 /* > 0 bytes, 0 = closed by the peer, -1 = error, -2 = nothing within timeout_ms */
 long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms);
 void nmzp_close(nmzp_socket s);
@@ -368,7 +368,7 @@ typedef struct nmzp_client {
     int ping_ms;       /* §10 heartbeat: PING after this much silence while waiting (default 2000; 0 = off) */
     int lost_ms;       /* ... and the connection is lost after this much (default 10000) */
     int send_stall_ms; /* sending that makes no progress for this long: the connection is lost (default
-                          10000, P63: a link lost during an upload is said in seconds; 0 = the system's) */
+                          10000: a link lost during an upload is said in seconds; 0 = the system's) */
     /* from the handshake */
     int connected, major, minor;
     char server[64], server_version[32], user[64], session[32];
@@ -432,12 +432,12 @@ int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmz
                        nmzp_error *e);
 int nmzp_write_to_buf(void *user, const void *p, size_t n); /* user = an nmzp_buf */
 
-/* Compressed uploads (§8.1, P77, capability "upload-zstd"): one zstd frame per
+/* Compressed uploads (§8.1, capability "upload-zstd"): one zstd frame per
  * upload stream (zstd 1.5.7, vendored: third_party/zstd). A window of
  * 2^NMZP_ZSTD_WINDOW_LOG bytes (128 MiB, as `zstd --long=27`) with
  * long-distance matching; the frame records its content size. */
 #define NMZP_ZSTD_WINDOW_LOG 27
-#define NMZP_ZSTD_LEVEL 9 /* the program's default level (P77: 86-89% smaller on the measured CSVs, 30+ MB/s) */
+#define NMZP_ZSTD_LEVEL 9 /* the program's default level (86-89% smaller on the measured CSVs, 30+ MB/s) */
 const char *nmzp_zstd_version(void); /* "1.5.7" */
 typedef struct nmzp_zenc nmzp_zenc;
 /* a compressor for one frame of `total` bytes (level 1..19; err: why, on NULL) */

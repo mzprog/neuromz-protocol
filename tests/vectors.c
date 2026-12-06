@@ -499,7 +499,7 @@ static void payloads(void) {
     nmzp_mw_kint(&w, "limit", 1000);
     nmzp_mw_end_map(&w);
     value_vector("payload-request-train", "payload", &b, "jobs.train with options of every type");
-    /* several datasets, columns, windows, normalisation, keep_alive (P56-P60) */
+    /* several datasets, columns, windows, normalisation, keep_alive */
     nmzp_buf_clear(&b);
     nmzp_mw_init(&w, &b);
     nmzp_mw_map(&w);

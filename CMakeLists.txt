@@ -10,15 +10,15 @@
 # checkout): they link nmzp::nmzp; the tests and the conformance program are
 # built only when this is the top project or NMZP_BUILD_CONFORMANCE is on.
 cmake_minimum_required(VERSION 3.21)
-project(neuromz_protocol VERSION 1.0.0 DESCRIPTION "The NeuroMZ protocol: spec, C wire library, test vectors, conformance suite"
+project(neuromz_protocol VERSION 1.1.0 DESCRIPTION "The NeuroMZ protocol: spec, C wire library, test vectors, conformance suite"
         LANGUAGES C)
 
 # The version string: CMake's VERSION holds numbers only, so the whole string
-# (1.0.0-dev until the first release, docs/DESIGN.md P39) is here and in
+# (with a -dev suffix until the release; see docs/DESIGN.md) is here and in
 # include/nmzp.h (NMZP_VERSION, NMZP_VERSION_MAJOR/MINOR/PATCH); they must
 # agree with each other and with the VERSION above, and the MAJOR is the
 # protocol's number (NMZP_PROTOCOL_MAJOR, 1).
-set(NMZP_VERSION_STRING "1.0.0")
+set(NMZP_VERSION_STRING "1.1.0-dev")
 file(STRINGS "${PROJECT_SOURCE_DIR}/include/nmzp.h" _nmzp_h REGEX "^#define NMZP_VERSION(_MAJOR|_MINOR|_PATCH)? ")
 if(NOT _nmzp_h STREQUAL "#define NMZP_VERSION \"${NMZP_VERSION_STRING}\";#define NMZP_VERSION_MAJOR ${PROJECT_VERSION_MAJOR};#define NMZP_VERSION_MINOR ${PROJECT_VERSION_MINOR};#define NMZP_VERSION_PATCH ${PROJECT_VERSION_PATCH}"
    OR NOT NMZP_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")
@@ -30,7 +30,7 @@ if(NOT _nmzp_major STREQUAL "#define NMZP_PROTOCOL_MAJOR ${PROJECT_VERSION_MAJOR
 endif()
 
 # warnings are errors here, not in a project that fetches nmzp: a newer
-# compiler's new warning must not break someone's build (docs/DESIGN.md P47)
+# compiler's new warning must not break someone's build from the pinned commits
 option(NMZP_WERROR "Treat compiler warnings as errors (default: only when this is the top-level project)"
        ${PROJECT_IS_TOP_LEVEL})
 option(NMZP_SANITIZE "AddressSanitizer + UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
@@ -58,7 +58,7 @@ if(NMZP_SANITIZE)
   target_link_options(nmzp_warnings INTERFACE -fsanitize=address,undefined)
 endif()
 
-# zstd 1.5.7, vendored (third_party/zstd/VENDORED.md): the compression of uploads (P77). Its own target with
+# zstd 1.5.7, vendored (third_party/zstd/VENDORED.md): the compression of uploads. Its own target with
 # no warnings of ours (our -Werror and /W4 /WX are for NeuroMZ's code), the same C code on every platform
 # (ZSTD_DISABLE_ASM: MSVC cannot build its x86-64 assembly), one thread, no legacy formats.
 file(GLOB NMZP_ZSTD_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/common/*.c

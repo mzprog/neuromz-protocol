@@ -27,7 +27,7 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     snprintf(c->name, sizeof c->name, "nmzp");
     snprintf(c->version, sizeof c->version, "%s", NMZP_VERSION);
     c->timeout_ms = 30000;
-    c->connect_timeout_ms = 10000; /* a host that does not answer is said in 10 s, not after the reply timeout (P61) */
+    c->connect_timeout_ms = 10000; /* a host that does not answer is said in 10 s, not after the reply timeout */
     c->ping_ms = 2000;
     c->lost_ms = 10000;
     c->send_stall_ms = 10000;
@@ -680,7 +680,7 @@ done:
     return r;
 }
 
-/* a compressed upload (§8.1, P77): the file's bytes read, compressed as one zstd frame and sent as it grows */
+/* a compressed upload (§8.1): the file's bytes read, compressed as one zstd frame and sent as it grows */
 int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, int level, nmzp_read_fn rd, void *user,
                           nmzp_val **out, nmzp_error *e, uint64_t *wire) {
     nmzp_frame f;
@@ -912,7 +912,10 @@ int nmzp_call_events(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_
                      nmzp_error *e) {
     nmzp_frame f;
     uint32_t id;
-    int r, wait = c->timeout_ms > 120000 ? c->timeout_ms : 120000; /* the server pings every 30 s */
+    /* with the heartbeat, a subscription waits until the job's end, however long it waits in the queue or
+     * between epochs (a lost connection is still noticed: lost_ms of silence, not even a PONG); without it, the
+     * longest wait for one event as before */
+    int r, wait = c->ping_ms > 0 ? -1 : c->timeout_ms > 120000 ? c->timeout_ms : 120000;
     nmzp_error tmp;
     if (!e) e = &tmp;
     memset(e, 0, sizeof *e);

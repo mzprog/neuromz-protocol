@@ -512,7 +512,7 @@ static void test_names_time_hosts(void) {
 }
 
 
-/* a connection that cannot be made says why and what to check (P61): a
+/* a connection that cannot be made says why and what to check: a
  * refused port at once; the client's own connect timeout, not the reply's */
 static void test_connect_errors(void) {
     char err[600];
@@ -537,7 +537,7 @@ static void test_connect_errors(void) {
 }
 
 
-/* P63: a peer that takes nothing more (a lost link): sending fails within
+/* a peer that takes nothing more (a lost link): sending fails within
  * the send timeout instead of waiting for the system's retransmissions */
 static void test_send_stall(void) {
     char err[600], peer[64];
@@ -565,7 +565,7 @@ static void test_send_stall(void) {
     nmzp_close(ls);
 }
 
-/* zstd for uploads (P77): round trips in any chunking, and the decoder's bounds */
+/* zstd for uploads: round trips in any chunking, and the decoder's bounds */
 static int zsink(void *user, const void *p, size_t n) { return nmzp_buf_add((nmzp_buf *)user, p, n); }
 
 static void test_zstd(void) {

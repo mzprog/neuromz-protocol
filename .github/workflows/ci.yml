@@ -1,14 +1,14 @@
-# CI for the protocol (the badge; testing is local, DESIGN P40): nmzp and its
+# CI for the protocol (the badge; testing is local, docs/DESIGN.md): nmzp and its
 # tests (the shared vectors among them) on Linux (GCC, Clang; Release, and
 # ASan + UBSan with a longer fuzz run) and Windows (MSVC), and the
 # conformance suite against a live neuromz-server
 # built from its repository with this checkout of the protocol, on Linux
-# and Windows, at the server's pinned commit (DESIGN P41). A manual run may
+# and Windows, at the server's pinned commit (a full SHA). A manual run may
 # name another ref of the server (to try a branch).
 name: CI
 # Local checks are the rule (scripts/linux-check.sh and the Windows check): CI only shows visitors that a
-# release works. It runs on pushes to pre-release (fast-forwarded from 1.0.0-dev) and to the release branch
-# (main; master until it is renamed), on tags, and by hand; never on 1.0.0-dev.
+# release works. It runs on pushes to pre-release (fast-forwarded from the dev branch) and to the release branch
+# (main; master until it is renamed), on tags, and by hand; never on the dev branch.
 on:
   push:
     branches: [pre-release, main, master]
@@ -24,11 +24,11 @@ permissions:
   contents: read
 
 env:
-  # neuromz-server's pinned commit: a full SHA on its 2.0.0-dev (DESIGN P41).
-  # Testing is local (DESIGN P40); this workflow is kept for the badge.
+  # neuromz-server's pinned commit: a full SHA on its 2.1.0-dev, so a build is reproducible.
+  # Testing is local; this workflow is kept for the badge.
   # The server pins this repository too; a commit that changes only CI or
   # documentation here needs no new pin there.
-  NMZ_SERVER_REF: ${{ inputs.server_ref != '' && inputs.server_ref || '80f18bffd29870a2890b67d832e366d839ca7e22' }}
+  NMZ_SERVER_REF: ${{ inputs.server_ref != '' && inputs.server_ref || '7cda109c5aea80109f99abf51d64626d5f0495f3' }}
 
 jobs:
   linux:
