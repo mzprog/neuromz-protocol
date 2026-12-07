@@ -7,8 +7,13 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 ## 1.1.0 — unreleased (with NeuroMZ 2.1.0)
 
-Additive within protocol 1: an older client or server works as before.
+Additive within protocol 1, with one exception: presets (below).
 
+- **Presets are the program's, not the server's:** `models.create` refuses
+  `preset` (a field, or `--preset` in `args`) with `bad_request`, saying to
+  send the preset's arguments; `server.capabilities` no longer lists
+  `presets`. A program of NeuroMZ 2.0 that sends `--preset NAME` to a 2.1
+  server gets that message.
 - **`models.reinit` without `seed`** draws a random seed and returns it
   (it was 42); a client that wants the same weights again sends the seed.
 - **`model-dedupe`:** a model's object has `upload_sha256` when its current

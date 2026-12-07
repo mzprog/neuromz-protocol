@@ -746,7 +746,6 @@ static void t_capabilities(void) {
     }
     EXPECT(cpu, "the cpu backend is not available");
     EXPECT(nmzp_get_str(rp.v, "default_device"), "default_device missing");
-    EXPECT(nmzp_get(rp.v, "presets") && nmzp_get(rp.v, "presets")->n > 0, "no presets");
     sv = nmzp_get(rp.v, "save");
     al = nmzp_get(sv, "allowed");
     EXPECT(sv && nmzp_get_str(sv, "default") && al && al->n > 0, "save.default/allowed missing");
@@ -950,15 +949,22 @@ static void t_models(void) {
     EXPECT(is_error(&rp, "invalid_argument"), "options.lr = -1: %s", g_why);
     EXPECT(strstr(rp.e.message, "--lr"), "the option's message: %s", rp.e.message);
     reply_free(&rp);
-    req_begin(&r, "models.create");
+    req_begin(&r, "models.create"); /* a text model on a dataset: its 44 characters are the vocabulary */
     nmzp_mw_kstr(&r.w, "name", nm("names"));
-    nmzp_mw_kstr(&r.w, "preset", "names");
+    nmzp_mw_kstr(&r.w, "input", "text");
+    nmzp_mw_key(&r.w, "layers");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "16");
+    nmzp_mw_str(&r.w, "embed:16");
+    nmzp_mw_str(&r.w, "128:rnn");
+    nmzp_mw_str(&r.w, "44:out");
+    nmzp_mw_end_arr(&r.w);
     nmzp_mw_kstr(&r.w, "dataset", nm("names"));
     nmzp_mw_key(&r.w, "options");
     nmzp_mw_map(&r.w);
     nmzp_mw_kint(&r.w, "epochs", 1);
     nmzp_mw_end_map(&r.w);
-    EXPECT(call(&r, &rp) == 0, "a preset with a dataset: %s", rp.e.message);
+    EXPECT(call(&r, &rp) == 0, "a text model with a dataset: %s", rp.e.message);
     {
         int seq = 0;
         long long v = 0;

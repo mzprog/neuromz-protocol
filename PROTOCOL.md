@@ -276,7 +276,7 @@ The map:
 | `"status"` | str | `"ok"`, or `"stopping"` when it is shutting down |
 
 The greeting is all an unauthenticated peer learns: a health probe
-connects, reads it, checks `status` and closes. Devices, presets and
+connects, reads it, checks `status` and closes. Devices and
 limits are told only after authentication (`server.capabilities`).
 
 ### 5.2 HELLO (client → server)
@@ -888,7 +888,6 @@ policy before sending work:
  "default_device": "cuda",
  "model_cache": {"limit_mb": 2048, "idle_minutes": 30, "models": 1, "in_use": 0, "mb": 482.6, "hits": 14,
                  "misses": 1, "evicted": 0},
- "presets": [{"name": "mnist-cnn", "summary": "small convolutional network for MNIST digits", "input": "1x28x28"}],
  "save": {"default": "server", "allowed": ["server", "client"]},
  "limits": {"max_frame_mb": 4, "max_upload_mb": 64, "max_model_mb": 512, "max_layer_size": 16384,
             "max_epochs": 1000, "max_concurrent_jobs": 2, "queue_size": 16, "quota_per_user_mb": 2048,
@@ -1004,12 +1003,14 @@ capability, `models.delete` deletes the name alone and answers `{}`.
 (capability `model-ops`).
 
 **`models.create`** builds a model the way `neuromz new` does — the same
-grammar, presets, defaults and explanation (the library's `nmz_model_new`).
-Either the program's arguments verbatim:
+grammar, defaults and explanation (the library's `nmz_model_new`).
+Presets are files of the program, not the server's: a program sends a
+preset's arguments, and `preset` (a field, or `--preset` in `args`) is a
+`bad_request`. Either the program's arguments verbatim:
 
 ```
 {"op": "models.create", "name": "xor", "args": ["2", "4", "1"]}
-{"op": "models.create", "name": "names", "args": ["--preset", "names", "--vocab", "names-en"]}
+{"op": "models.create", "name": "names", "args": ["text", "16", "embed:16", "64:lstm", "53:out", "--vocab", "names-en"]}
 {"op": "models.create", "name": "agent", "args": ["text", "320", "embed:64", "64", "64", "96:out", "--length", "120", "--end", "_agent_done_"]}
 ```
 
@@ -1022,7 +1023,7 @@ or the same in fields:
 ```
 
 Arguments: `name` (str, required); `args` (array of str) **or** any of
-`preset` (str), `input` (str), `layers` (array of str), `dataset` (str: a
+`input` (str), `layers` (array of str), `dataset` (str: a
 dataset whose text builds a text model's vocabulary; `--vocab NAME` in
 `args` names one too), `loss` (str), `normalize` (str), `seed` (int ≥ 0),
 `items` (bool), `strip_diacritics` (bool), `unify_alef` (bool), `options`
