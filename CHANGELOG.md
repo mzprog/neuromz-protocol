@@ -9,6 +9,8 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1: an older client or server works as before.
 
+- **`models.reinit` without `seed`** draws a random seed and returns it
+  (it was 42); a client that wants the same weights again sends the seed.
 - **`model-dedupe`:** a model's object has `upload_sha256` when its current
   version is an uploaded file, so a client does not upload the same file
   again as a new version.
