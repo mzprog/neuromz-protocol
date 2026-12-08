@@ -9,6 +9,10 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`training-settings`:** `models.set` takes `settings`, the training
+  settings by name with str values as the program's `set` takes them; a bad
+  name or value is `invalid_argument` naming it and changes nothing; the
+  reply's `training` lists every setting. Conformance checks it.
 - **Presets are the program's, not the server's:** `models.create` refuses
   `preset` (a field, or `--preset` in `args`) with `bad_request`, saying to
   send the preset's arguments; `server.capabilities` no longer lists

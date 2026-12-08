@@ -1533,6 +1533,53 @@ static void t_model_ops(void) {
     nmzp_get_int(nmzp_get(rp.v, "model"), "version", &v);
     reply_free(&rp);
     EXPECT(v == v0, "models.set changed the version (%lld)", v);
+    if (nmzp_client_has(&g_c, "training-settings")) { /* the settings by name, as `set` writes them */
+        const nmzp_val *tv;
+        req_begin(&r, "models.set");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "lr", "0.125");
+        nmzp_mw_kstr(&r.w, "batch", "2");
+        nmzp_mw_kstr(&r.w, "shuffle", "off");
+        nmzp_mw_end_map(&r.w);
+        EXPECT(call(&r, &rp) == 0, "models.set settings: %s", rp.e.message);
+        tv = nmzp_get(rp.v, "training");
+        EXPECT(nmzp_get_str(tv, "lr") && !strcmp(nmzp_get_str(tv, "lr"), "0.125") && nmzp_get_str(tv, "batch") &&
+                   !strcmp(nmzp_get_str(tv, "batch"), "2") && nmzp_get_str(tv, "shuffle") &&
+                   !strcmp(nmzp_get_str(tv, "shuffle"), "off") && nmzp_get_str(tv, "optimizer") && nmzp_get_str(tv, "loss"),
+               "models.set settings: the reply's training is not every setting with the new values");
+        reply_free(&rp);
+        req_begin(&r, "models.set"); /* all or nothing: a bad value changes none */
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "batch", "4");
+        nmzp_mw_kstr(&r.w, "lr", "-1");
+        nmzp_mw_end_map(&r.w);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "lr"), "models.set lr -1: %s", g_why);
+        reply_free(&rp);
+        req_begin(&r, "models.set");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "speed", "1");
+        nmzp_mw_end_map(&r.w);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "speed"), "models.set speed: %s", g_why);
+        reply_free(&rp);
+        req_begin(&r, "models.set");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "epochs", "3");
+        nmzp_mw_end_map(&r.w);
+        EXPECT(call(&r, &rp) == 0 && nmzp_get_str(nmzp_get(rp.v, "training"), "batch") &&
+                   !strcmp(nmzp_get_str(nmzp_get(rp.v, "training"), "batch"), "2"),
+               "models.set: a refused request changed a setting");
+        reply_free(&rp);
+    }
     req_begin(&r, "models.gradcheck");
     nmzp_mw_kstr(&r.w, "name", nm("ops"));
     nmzp_mw_key(&r.w, "inputs");
