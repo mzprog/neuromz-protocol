@@ -9,6 +9,22 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`model-inspect`:** `models.gates` and `models.attention`, what a
+  character text model does over a text or its training data on the
+  server (the dataset its job trained on), computed where the model is:
+  the answer is the numbers (gate sums and bins, each head's attention by
+  kind of position, one head's weights over the first window), never the
+  model. Conformance checks both over a text and over the training data.
+- **The storage quota is the only limit on what is stored:** an upload
+  that does not fit the user's or the project's quota, or the server's
+  disk, is `quota_exceeded` before its first byte (the message gives the
+  size, the use and what is free); `server.info`'s `limits` no longer have
+  `max_upload_mb` and `max_model_mb`, nor the settings `max_upload_mb`.
+  `storage.usage` counts every kind and says so: `client_models`,
+  `uploads` (not finished), `imports` (kept for an import), `disk_free`,
+  and the item kinds `client_model`, `upload`, `import`. A model too big
+  for the server's memory (or the GPU's, to train) is `payload_too_large`
+  when it is loaded or trained.
 - **`model-import`:** `models.import_offset`, `models.import_upload`
   (resumable, by content) and `models.import` (the files at their relative
   paths, imported as the program imports them). Conformance checks a

@@ -636,9 +636,11 @@ S: RESPONSE        {"dataset": {...}, "created": true}
 ```
 
 The REQUEST has `MORE` set and gives the stream's `size` in advance, so
-the server can refuse a file it will not take before it arrives. The
-server may answer with ERROR before END (`payload_too_large`,
-`forbidden`, `conflict`, …); the client then stops sending DATA for that
+the server can refuse a file it will not take before it arrives: one that
+does not fit the user's or the project's storage quota, or the server's
+disk, is `quota_exceeded` before its first byte, with the size, the use
+and what is free in the message (§15). The server may answer with ERROR
+before END (`quota_exceeded`, `forbidden`, `conflict`, …); the client then stops sending DATA for that
 request (frames already sent are ignored, §7.4). A size or hash that does
 not match END is `integrity_error`. An operation that takes a stream sent
 without `MORE`, or one that takes none sent with it, is `bad_request`.
@@ -889,7 +891,7 @@ policy before sending work:
  "model_cache": {"limit_mb": 2048, "idle_minutes": 30, "models": 1, "in_use": 0, "mb": 482.6, "hits": 14,
                  "misses": 1, "evicted": 0},
  "save": {"default": "server", "allowed": ["server", "client"]},
- "limits": {"max_frame_mb": 4, "max_upload_mb": 64, "max_model_mb": 512, "max_layer_size": 16384,
+ "limits": {"max_frame_mb": 4, "max_layer_size": 16384,
             "max_epochs": 1000, "max_concurrent_jobs": 2, "queue_size": 16, "quota_per_user_mb": 2048,
             "keep_finished_hours": 0, "max_inflight": 8,
             "idle_timeout_s": 300, "max_connections": 64, "heartbeat_s": 5, "gpu_minutes_per_day": 0},
@@ -1020,8 +1022,8 @@ an ONNX file's external data, `config.json`, `vocab.json`, `merges.txt`,
   server writes them as they arrive and keeps them for 24 hours by
   project, user, model name, SHA-256 and size; END is the stream's. The
   file is checked whole when the last byte arrives (`integrity_error`:
-  send it again from 0). The largest file is the server's `max_import_mb`
-  (`payload_too_large`), not `max_upload_mb`.
+  send it again from 0). Its bytes count against the quotas (§15) until
+  the import succeeds.
 - `models.import` (`train`; `name`, `files`: 1 to 16 `{"path", "sha256",
   "size"}` with paths of letters, digits, `.`, `_` and `-` separated by
   `/`, at most 4 deep; `import`: what to import below their folder, `.`
@@ -1595,6 +1597,42 @@ mode, nothing changed: `{"checked", "failures", "kinks", "max_abs_error",
 "max_rel_error", "worst": {"layer", "param", "index", "analytic",
 "numeric"}, "passed": bool, "device"}`.
 
+**`models.gates`** and **`models.attention`** (`read`; capability
+`model-inspect`): what a character text model does over a text, computed
+by the server on the request's device (`device`, `gpu_driver` as in
+§12.5) with the library's statistics, so a server's model is examined
+where it is and gives the numbers a program computes for a model of its
+own; the answer holds the numbers, never the model. The text is `text`
+(str), or without it `from`? (int, characters, default 0) and `chars`?
+(int ≥ 2; default 2000) of the model's training data: the dataset the job
+that trained its current version trained on (`invalid_argument` when the
+model has none on the server). It is read as a text file is (a leading BOM
+dropped, CRLF and CR as LF) and normalised as the model's vocabulary says;
+a character outside the vocabulary is `invalid_argument` naming it. Both
+answer `{"characters": int, "dataset": str|nil (the training data's name
+when no text was sent), "device": str, ...}`:
+
+- `models.gates`: every LSTM and GRU layer's gate activity over the text
+  as one stream (evaluation mode, the state carried through passes of 256
+  positions): `"layers": [{"layer": int (the layer's index), "lstm": bool,
+  "units": int, "steps": int, "sums": [float × 4·units] (per gate block,
+  lstm i f g o or gru z r h̃, each unit's values summed; the candidate
+  block 0), "hist": [[int × 4] × 4] (per block: values below 0.1, 0.1–0.5,
+  0.5–0.9, above 0.9)}]`.
+- `models.attention` (`layer`? the attention layer from 1, `head`? from 1;
+  default 1 and 1): over windows of the context length (256 without one),
+  each from position 0: `"window": int, "heads": int (the chosen layer's),
+  "ids": [int] (the first window's token ids), "weights": bin (f32, T × T:
+  the chosen head over the first window, query × key) or nil when the
+  layer has fewer heads, "layers": [{"layer", "heads", "queries": int,
+  "mass", "base": [float × heads·9], "entropy", "top": [float ×
+  heads]}]`: per head, the weight on nine kinds of key position against
+  what uniform attention gives (itself, the previous character, the one
+  two back, earlier copies of the same character, the character after an
+  earlier copy, the start of the word, the last space or punctuation, the
+  window's first position, more than 16 back), the entropy of its weights
+  and its largest weight, summed over the queries from position 2 on.
+
 ### 12.7 Users and API tokens
 
 On a server with accounts (capability `users`); otherwise `forbidden`.
@@ -1645,11 +1683,10 @@ allows. What applies to a request is the stricter of its project's value
 
 | key | type | |
 |---|---|---|
-| `quota_mb` | int | MiB of models and datasets: a project's own, and everything a user created (0 = unlimited) |
+| `quota_mb` | int | MiB of everything stored: a project's own, and everything a user stores (0 = unlimited: the disk). The only limit on what is stored (§15) |
 | `max_concurrent_jobs` | int ≥ 1 | jobs training at once (the system: the server's workers) |
 | `max_queued_jobs` | int ≥ 1 | jobs waiting (the system: the server's queue) |
 | `max_epochs` | int ≥ 1 | epochs of one job |
-| `max_upload_mb` | int ≥ 1 | the largest upload, MiB |
 | `gpu_minutes_per_day` | int | GPU time per user and per project per day (UTC), minutes (0 = unlimited). Over it, `auto` runs on the CPU; `cuda` waits for the next day (a request asking for `cuda` then is `budget_exceeded`) |
 | `max_keep_alive_minutes` | int | the longest `keep_alive` a request may ask (§12.5), minutes (0 = unlimited) |
 | `dataset_retention` | str | when datasets are deleted (§14) |
@@ -1669,11 +1706,17 @@ Without `project` and `user`, both operations act on the default project.
 
 **`storage.usage`** (capability `storage`): `user`? (str; another
 user's for an admin, `forbidden` otherwise), `detail`? (bool) → `{"user":
-str, "quota_mb": int (0 = none), "used": int, "models": int, "datasets":
-int, "jobs": int, "items"?: [{"kind": "model"|"dataset"|"job", "project":
-str, "name": str, "size": int}]}`: bytes the user's models, uploaded
-datasets (not registered paths) and jobs' files take; `items` with
-`detail`. With this capability nothing is deleted unless a policy says so:
+str, "quota_mb": int (0 = none), "used": int, "models": int,
+"client_models": int, "datasets": int, "jobs": int, "uploads": int,
+"imports": int, "disk_free"?: int, "items"?: [{"kind":
+"model"|"client_model"|"dataset"|"job"|"upload"|"import", "project": str,
+"name": str, "size": int}]}`: bytes of what the user stores, which is what
+counts against the quotas: models with every version (`models`, of which
+`client_models` are `save: "client"` models), uploaded datasets (not
+registered paths), jobs' files, uploads not finished yet (`uploads`:
+deleted 24 hours after their last bytes) and the files kept for an import
+that has not succeeded (`imports`); `used` is their sum. `disk_free`: the
+bytes free on the server's disk. `items` with `detail`. With this capability nothing is deleted unless a policy says so:
 the defaults keep datasets, models, `save: "client"` models and finished
 jobs until they are deleted. `datasets.list` takes `sha256` (64 hex
 digits): only the datasets holding that file, so a client reuses one
@@ -1898,12 +1941,19 @@ until `jobs.delete` (`keep_finished_hours` 0).
 * A REQUEST's payload is a frame: at most `max_frame` bytes, so a request
   of more numbers than that goes as `bin (f32)` in several requests, or as
   a dataset; `models.predict` takes as many samples as fit (§12.5).
-* Uploads (`size`) over `max_upload_mb` MiB, a model over `max_model_mb`
-  MiB: `payload_too_large`. An answer that would not fit in one frame for
-  the client (`max_frame_out`): `payload_too_large` — ask for less.
-* Quotas and limits per user and per project are settings (§12.9): an
-  upload over `max_upload_mb`, a store over `quota_mb`
-  (`quota_exceeded`), more epochs than `max_epochs`.
+* The storage quota is the only limit on what is stored (§12.9
+  `quota_mb`, a user's and a project's): an upload (its `size`, or what a
+  resumed one still sends) that does not fit is `quota_exceeded` before
+  its first byte, and so is a model or dataset that does not fit when it
+  is stored; with no quota, the server's disk is the limit. The message
+  gives the size, the use and what is free. A model that does not fit in
+  the server's memory (or, to be trained on a GPU, in the GPU's) is
+  `payload_too_large` when it is loaded or trained, saying what it needs
+  and what is free: the machine's limit, not a setting. An answer that
+  would not fit in one frame for the client (`max_frame_out`):
+  `payload_too_large` — ask for less.
+* Other limits per user and per project are settings (§12.9): more epochs
+  than `max_epochs`.
 * `epochs` above `max_epochs`: `invalid_argument`. A model description
   with a number (units, filters, a dimension) above `max_layer_size`:
   `invalid_argument`, before anything is built.
@@ -1974,7 +2024,8 @@ name optional parts; in protocol 1 so far:
 | `datasets-derive` | `datasets.derive`: a new CSV dataset from an existing one with columns added or replaced (§12.3) |
 | `generate-settings` | a text model's `length`, `temperature` and `end` stored with it (`models.create`, `models.set`) and used by `models.generate`, with no default length; the library's `new text` syntax; `models.create` `line` (§12.2, §12.5) |
 | `job-warnings` | `warnings` in `epoch` events and job objects: a training job's collapse checks (§9) |
-| `model-import` | `models.import_offset`, `models.import_upload`, `models.import`: a model made elsewhere, imported by the server as the program imports it (§12.2); the largest file is `max_import_mb` |
+| `model-import` | `models.import_offset`, `models.import_upload`, `models.import`: a model made elsewhere, imported by the server as the program imports it (§12.2) |
+| `model-inspect` | `models.gates`, `models.attention`: a text model's gate activity and attention patterns over a text or its training data, computed by the server (§12.6) |
 | `chat` | `chat.open`, `chat.turn`, `chat.close`: a chat session keeps the model and its attention cache between turns; `models.set` `chat_user`, `chat_agent` (§12.5) |
 | `training-settings` | `models.set` `settings`: the training settings by name; its reply's `training` (§12.2) |
 | `hold-limits` | `batches.create` `jobs` (refused whole when they do not fit); a batch's `expected`; a user's held jobs limited and counted against `max_queued_jobs` outside a batch (§12.10) |

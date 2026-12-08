@@ -2014,6 +2014,129 @@ static void t_import(void) {
     EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == (long long)(sizeof cfg - 1),
            "a failed import did not keep its file (%lld bytes held)", off);
     reply_free(&rp);
+    if (nmzp_client_has(&g_c, "storage")) { /* the kept file counts against the quotas, as an import's */
+        long long imports = -1;
+        req_begin(&r, "storage.usage");
+        EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "imports", &imports) && imports >= (long long)(sizeof cfg - 1),
+               "storage.usage: a failed import's file is not counted in \"imports\" (%lld)", imports);
+        reply_free(&rp);
+    }
+}
+
+/* models.gates, models.attention: a text model's statistics over a text, and over its training data (the
+ * dataset its job trained on), computed by the server: the numbers, never the model */
+static void make_text_model(const char *name, const char *block) {
+    req r;
+    reply rp;
+    req_begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "text");
+    nmzp_mw_str(&r.w, "32");
+    nmzp_mw_str(&r.w, "8:embed");
+    nmzp_mw_str(&r.w, block);
+    nmzp_mw_str(&r.w, "96:out");
+    nmzp_mw_str(&r.w, "--seed");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", name, rp.e.message);
+    reply_free(&rp);
+}
+
+static void t_inspect(void) {
+    req r;
+    reply rp;
+    const nmzp_val *ls, *l0, *h;
+    long long n = -1, steps = -1, units = -1, k, total;
+    char jid[32], state[32];
+    if (!nmzp_client_has(&g_c, "model-inspect")) return;
+    make_text_model(nm("gates"), "8:lstm");
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    nmzp_mw_kstr(&r.w, "text", "Hello world\r\nagain");
+    EXPECT(call(&r, &rp) == 0, "models.gates over a text: %s", rp.e.message);
+    ls = rp.v ? nmzp_get(rp.v, "layers") : NULL;
+    l0 = ls && ls->n == 1 ? ls->items[0] : NULL;
+    h = l0 ? nmzp_get(l0, "hist") : NULL;
+    EXPECT(rp.v && nmzp_get_int(rp.v, "characters", &n) && n == 17 && nmzp_is_nil(nmzp_get(rp.v, "dataset")) && l0 &&
+               nmzp_get_int(l0, "steps", &steps) && steps == 17 && nmzp_get_int(l0, "units", &units) && units == 8 &&
+               nmzp_get(l0, "sums") && nmzp_get(l0, "sums")->n == 32 && h && h->n == 4,
+           "models.gates: 17 characters (CRLF read as LF), one lstm layer of 8 units, its sums and bins");
+    for (k = 0, total = 0; h && k < 4; k++) { /* the i f o gates' values, each in one bin */
+        size_t b;
+        for (b = 0; k != 2 && b < h->items[k]->n; b++) {
+            long long v = 0;
+            nmzp_int(h->items[k]->items[b], &v);
+            total += v;
+        }
+    }
+    EXPECT(total == 3 * steps * units, "models.gates: the bins hold every gate value once (%lld)", total);
+    reply_free(&rp);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "training data"),
+           "models.gates of an untrained model without a text: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    nmzp_mw_kstr(&r.w, "text", "Hello \x7f");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "U+007F"), "a character outside the vocabulary: %s",
+           g_why);
+    reply_free(&rp);
+    /* trained one epoch on the names: their first characters without a text */
+    EXPECT(submit(nm("gates"), nm("names"), g_allow_server ? "server" : "client", 1, 0, jid, sizeof jid, &rp) == 0,
+           "jobs.train (a text model): %s", rp.e.message);
+    reply_free(&rp);
+    wait_state(jid, "succeeded", 120, state, sizeof state);
+    EXPECT(!strcmp(state, "succeeded"), "the text model's job: %s", state);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    nmzp_mw_kint(&r.w, "chars", 40);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "dataset") && !strcmp(nmzp_get_str(rp.v, "dataset"), nm("names")) &&
+               nmzp_get_int(rp.v, "characters", &n) && n == 40,
+           "models.gates over the training data: %s", rp.status ? rp.e.message : "not the names' 40 characters");
+    reply_free(&rp);
+    make_text_model(nm("attn"), "8:heads=2");
+    req_begin(&r, "models.attention");
+    nmzp_mw_kstr(&r.w, "name", nm("attn"));
+    nmzp_mw_kstr(&r.w, "text", "the cat sat on the mat");
+    nmzp_mw_kint(&r.w, "head", 2);
+    EXPECT(call(&r, &rp) == 0, "models.attention over a text: %s", rp.e.message);
+    ls = rp.v ? nmzp_get(rp.v, "layers") : NULL;
+    l0 = ls && ls->n == 1 ? ls->items[0] : NULL;
+    {
+        size_t wn = 0;
+        long long heads = -1, window = -1, q = -1;
+        const void *wb = nmzp_bin(nmzp_get(rp.v, "weights"), &wn);
+        EXPECT(rp.v && nmzp_get_int(rp.v, "heads", &heads) && heads == 2 && nmzp_get_int(rp.v, "window", &window) &&
+                   window == 32 && nmzp_get(rp.v, "ids") && nmzp_get(rp.v, "ids")->n == 22 && wb && wn == 22 * 22 * 4 && l0 &&
+                   nmzp_get_int(l0, "queries", &q) && q == 20 && nmzp_get(l0, "mass")->n == 18 &&
+                   nmzp_get(l0, "entropy")->n == 2,
+               "models.attention: 2 heads, the first window's ids and one head's weights (22 x 22), 20 queries");
+    }
+    reply_free(&rp);
+    req_begin(&r, "models.attention");
+    nmzp_mw_kstr(&r.w, "name", nm("attn"));
+    nmzp_mw_kstr(&r.w, "text", "the cat");
+    nmzp_mw_kint(&r.w, "layer", 2);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "fewer attention layers"),
+           "models.attention layer 2 of a one-block model: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("attn"));
+    nmzp_mw_kstr(&r.w, "text", "the cat");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "no gated layer"), "models.gates without lstm: %s",
+           g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", nm("gates"), &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", nm("attn"), &rp);
+    reply_free(&rp);
 }
 
 static void t_chat(void) {
@@ -2364,15 +2487,17 @@ static void t_storage(void) {
     req r;
     reply rp;
     const nmzp_val *it;
-    long long used = -1, m = -1, d = -1, j = -1;
+    long long used = -1, m = -1, d = -1, j = -1, up = -1, im = -1, cm = -1;
     char hex[65];
     if (!nmzp_client_has(&g_c, "storage")) return;
     req_begin(&r, "storage.usage");
     nmzp_mw_kbool(&r.w, "detail", 1);
     EXPECT(call(&r, &rp) == 0, "storage.usage: %s", rp.e.message);
     EXPECT(rp.v && nmzp_get_int(rp.v, "used", &used) && nmzp_get_int(rp.v, "models", &m) && nmzp_get_int(rp.v, "datasets", &d) &&
-               nmzp_get_int(rp.v, "jobs", &j) && used == m + d + j && nmzp_get(rp.v, "quota_mb"),
-           "storage.usage: used = models + datasets + jobs, and quota_mb");
+               nmzp_get_int(rp.v, "jobs", &j) && nmzp_get_int(rp.v, "uploads", &up) && nmzp_get_int(rp.v, "imports", &im) &&
+               nmzp_get_int(rp.v, "client_models", &cm) && cm <= m && used == m + d + j + up + im &&
+               nmzp_get(rp.v, "quota_mb"),
+           "storage.usage: used = models (client models among them) + datasets + jobs + uploads + imports, and quota_mb");
     it = rp.v ? nmzp_get(rp.v, "items") : NULL;
     EXPECT(it && it->n > 0 && nmzp_get_str(it->items[0], "kind"), "storage.usage detail: the items");
     reply_free(&rp);
@@ -3116,6 +3241,7 @@ int main(int argc, char **argv) {
     run("collapse warnings of training jobs", t_job_warnings);
     run("datasets derived with columns added or replaced", t_derive);
     run("chat sessions", t_chat);
+    run("a text model's gates and attention, computed by the server", t_inspect);
     run("imports", t_import);
     run("queue: pause, resume, move", t_job_queue);
     run("metrics: checkpoints, history", t_job_metrics);
