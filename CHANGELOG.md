@@ -9,6 +9,10 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`model-import`:** `models.import_offset`, `models.import_upload`
+  (resumable, by content) and `models.import` (the files at their relative
+  paths, imported as the program imports them). Conformance checks a
+  resumed file, the refusals and that a failed import keeps its files.
 - **`server.info`:** `limits` no longer has `client_model_hours` (the
   reference server keeps every kind by default; a policy says otherwise).
 - **`chat`:** `chat.open`, `chat.turn` and `chat.close`. A chat session

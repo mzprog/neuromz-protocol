@@ -1003,6 +1003,52 @@ capability, `models.delete` deletes the name alone and answers `{}`.
 (the message names the job), and while another such request changes it
 (capability `model-ops`).
 
+**Importing** (capability `model-import`): a model made elsewhere
+(safetensors, GGUF, a PyTorch .bin, ONNX), imported by the server the way
+the program imports it locally (the library's `nmz_import`), so the
+stored model is the one a local import makes. The program sends the
+files the import reads (the library's `nmz_import_files`: the weights,
+an ONNX file's external data, `config.json`, `vocab.json`, `merges.txt`,
+`tokenizer.json`), each named by its relative path below one folder:
+
+- `models.import_offset` (`train`; `name`: the model's, `sha256`, `size`:
+  the file's) answers `{"offset", "size"}`: how many of its bytes the
+  server holds (`size`: all of it, nothing to send).
+- `models.import_upload` (`train`; an upload, §8.1; `name`, `sha256`,
+  `size`: the whole file's, `offset`) carries the file's bytes from
+  `offset` on, as a resumed `datasets.upload` does (§8.1, resuming); the
+  server writes them as they arrive and keeps them for 24 hours by
+  project, user, model name, SHA-256 and size; END is the stream's. The
+  file is checked whole when the last byte arrives (`integrity_error`:
+  send it again from 0). The largest file is the server's `max_import_mb`
+  (`payload_too_large`), not `max_upload_mb`.
+- `models.import` (`train`; `name`, `files`: 1 to 16 `{"path", "sha256",
+  "size"}` with paths of letters, digits, `.`, `_` and `-` separated by
+  `/`, at most 4 deep; `import`: what to import below their folder, `.`
+  for the folder itself, or a path such as `model.gguf` or `onnx`;
+  `overwrite`?, `save`?) places the files at their paths and imports them,
+  storing the result as model `name`: `{"model": model, "format",
+  "architecture", "dequantised"? (the quantised GGUF types), "params",
+  "context", "created"}`. A file the server does not hold whole is
+  `invalid_argument` naming it; an import that fails is
+  `invalid_argument` with the library's message, and the files stay for
+  another try; a name in use without `overwrite` is `conflict`. Imported,
+  the files are gone.
+
+```
+C: REQUEST         {"op": "models.import_offset", "name": "gpt2", "sha256": "248d…", "size": 548105171}
+S: RESPONSE        {"offset": 0, "size": 548105171}
+C: REQUEST  MORE   {"op": "models.import_upload", "name": "gpt2", "sha256": "248d…", "size": 548105171, "offset": 0}
+C: DATA     MORE   …                        (the weights' bytes; then config.json, vocab.json, … the same way)
+C: END             {"size": 548105171, "sha256": <32 bytes>}
+S: RESPONSE        {"sha256": "248d…", "size": 548105171}
+C: REQUEST         {"op": "models.import", "name": "gpt2", "import": ".",
+                    "files": [{"path": "model.safetensors", "sha256": "248d…", "size": 548105171},
+                              {"path": "config.json", "sha256": "…", "size": 665}, …]}
+S: RESPONSE        {"model": {…}, "format": "safetensors", "architecture": "…", "params": 124439808,
+                    "context": 1024, "created": true}
+```
+
 **`models.create`** builds a model the way `neuromz new` does — the same
 grammar, defaults and explanation (the library's `nmz_model_new`).
 Presets are files of the program, not the server's: a program sends a
@@ -1928,6 +1974,7 @@ name optional parts; in protocol 1 so far:
 | `datasets-derive` | `datasets.derive`: a new CSV dataset from an existing one with columns added or replaced (§12.3) |
 | `generate-settings` | a text model's `length`, `temperature` and `end` stored with it (`models.create`, `models.set`) and used by `models.generate`, with no default length; the library's `new text` syntax; `models.create` `line` (§12.2, §12.5) |
 | `job-warnings` | `warnings` in `epoch` events and job objects: a training job's collapse checks (§9) |
+| `model-import` | `models.import_offset`, `models.import_upload`, `models.import`: a model made elsewhere, imported by the server as the program imports it (§12.2); the largest file is `max_import_mb` |
 | `chat` | `chat.open`, `chat.turn`, `chat.close`: a chat session keeps the model and its attention cache between turns; `models.set` `chat_user`, `chat_agent` (§12.5) |
 | `training-settings` | `models.set` `settings`: the training settings by name; its reply's `training` (§12.2) |
 | `hold-limits` | `batches.create` `jobs` (refused whole when they do not fit); a batch's `expected`; a user's held jobs limited and counted against `max_queued_jobs` outside a batch (§12.10) |

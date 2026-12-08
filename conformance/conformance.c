@@ -1917,6 +1917,105 @@ static int chat_turn(const char *sid, const char *prime, nmzp_buf *text, long lo
     return st;
 }
 
+/* capability model-import: a file held by content and resumable, what models.import refuses, and that a failed
+ * import keeps the files (a whole import is the program's smoke test, with a checkpoint's files) */
+static void t_import(void) {
+    static const char cfg[] = "{\"model_type\": \"gpt2\"}\n";
+    char sha[65];
+    req r;
+    reply rp;
+    long long off = -1;
+    if (!nmzp_client_has(&g_c, "model-import")) return;
+    nmzp_sha256_hex(cfg, sizeof cfg - 1, sha);
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == 0, "models.import_offset of a new file: %s",
+           rp.status ? rp.e.message : "not 0");
+    reply_free(&rp);
+    req_begin(&r, "models.import_upload"); /* the first 5 bytes, then the rest from there */
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "offset", 0);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    {
+        nmzp_error e;
+        nmzp_val *out = NULL;
+        int st;
+        /* a whole stream of 5 bytes for a file of more: refused, the 5 bytes kept */
+        st = nmzp_call_upload_mem(&g_c, req_end(&r), cfg, 5, &out, &e);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(out);
+        EXPECT(st != 0, "models.import_upload: a stream shorter than size - offset was taken");
+    }
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    off = -1;
+    call(&r, &rp);
+    nmzp_get_int(rp.v, "offset", &off);
+    reply_free(&rp);
+    req_begin(&r, "models.import_upload");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "offset", off >= 0 && off <= 5 ? off : 0);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    {
+        nmzp_error e;
+        nmzp_val *out = NULL;
+        long long from = off >= 0 && off <= 5 ? off : 0;
+        EXPECT(nmzp_call_upload_mem(&g_c, req_end(&r), cfg + from, sizeof cfg - 1 - (size_t)from, &out, &e) == 0 &&
+                   nmzp_get_str(out, "sha256") && !strcmp(nmzp_get_str(out, "sha256"), sha),
+               "models.import_upload from offset %lld: %s", from, e.message);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(out);
+    }
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    off = -1;
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == (long long)(sizeof cfg - 1),
+           "models.import_offset of a whole file: %lld", off);
+    reply_free(&rp);
+#define IMPORT_REQ(PATH, IMPORT, SHA)                                                                                  \
+    do {                                                                                                               \
+        req_begin(&r, "models.import");                                                                                \
+        nmzp_mw_kstr(&r.w, "name", nm("imp"));                                                                         \
+        nmzp_mw_kstr(&r.w, "import", IMPORT);                                                                          \
+        nmzp_mw_key(&r.w, "files");                                                                                    \
+        nmzp_mw_arr(&r.w);                                                                                             \
+        nmzp_mw_map(&r.w);                                                                                             \
+        nmzp_mw_kstr(&r.w, "path", PATH);                                                                              \
+        nmzp_mw_kstr(&r.w, "sha256", SHA);                                                                             \
+        nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));                                                       \
+        nmzp_mw_end_map(&r.w);                                                                                         \
+        nmzp_mw_end_arr(&r.w);                                                                                         \
+        call(&r, &rp);                                                                                                 \
+    } while (0)
+    IMPORT_REQ("../config.json", ".", sha);
+    EXPECT(is_error(&rp, "bad_request"), "models.import of a path outside the folder: %s", g_why);
+    reply_free(&rp);
+    IMPORT_REQ("config.json", ".", "0000000000000000000000000000000000000000000000000000000000000000");
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "config.json"), "models.import of a file the server "
+           "does not hold: %s", g_why);
+    reply_free(&rp);
+    IMPORT_REQ("config.json", ".", sha); /* no weights there: the library's message, and the file kept */
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "weights"), "models.import without weights: %s", g_why);
+    reply_free(&rp);
+#undef IMPORT_REQ
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    off = -1;
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == (long long)(sizeof cfg - 1),
+           "a failed import did not keep its file (%lld bytes held)", off);
+    reply_free(&rp);
+}
+
 static void t_chat(void) {
     req r;
     reply rp;
@@ -3017,6 +3116,7 @@ int main(int argc, char **argv) {
     run("collapse warnings of training jobs", t_job_warnings);
     run("datasets derived with columns added or replaced", t_derive);
     run("chat sessions", t_chat);
+    run("imports", t_import);
     run("queue: pause, resume, move", t_job_queue);
     run("metrics: checkpoints, history", t_job_metrics);
     run("storage", t_storage);
