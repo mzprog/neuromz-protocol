@@ -900,7 +900,7 @@ static void t_models(void) {
         nmzp_mw_key(&r.w, "args");
         nmzp_mw_arr(&r.w);
         nmzp_mw_str(&r.w, "2");
-        for (k = 0; k < 13; k++) nmzp_mw_str(&r.w, "46000:relu"); /* about 190 GiB with its gradients */
+        for (k = 0; k < 13; k++) nmzp_mw_str(&r.w, "46000:relu"); /* about 380 GiB with its gradients and moments */
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
         call(&r, &rp);
