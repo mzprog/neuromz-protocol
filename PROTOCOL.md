@@ -868,7 +868,7 @@ server ignores it.
 | `health` | — | any | `{"status": "ok", "protocol": "1.0"}` |
 | `server.info` | `project`? | any | `{"name", "version", "build", "protocol", "library", "library_build", "protocol_build", "started": int, "uptime_s": int, "session", "mode": str, "user": {"name", "permissions": [str], "auth": str, "token": str\|nil, "project": str, "admin": bool, "role": str, "role_project": str, "usage": int}}` (`mode`: `tokens`, `users`, `both` or `none`; `project`? names the project `role` is for, else the user's default) |
 | `server.capabilities` | — | any | below |
-| `server.release` | — | `admin` | `{"freed_mb": float, "held_mb": float, "context_released": bool}`: the GPU's memory given back now; `conflict` while a job or request computes on it, `unavailable` without a usable GPU |
+| `server.release` | — | `admin` | `{"freed_mb": float, "held_mb": float, "context_released": bool}`: the GPU's memory given back now; `conflict` while a job or request computes on it or a chat session holds it, `unavailable` without a usable GPU |
 
 `server.capabilities`, enough to choose a device, a batch size and a save
 policy before sending work:
@@ -883,7 +883,7 @@ policy before sending work:
     "compute_capability": "7.5", "memory_total_mb": 6144, "memory_free_mb": 5120,
     "memory_limit_mb": 4096, "memory_used_mb": 0.0, "memory_peak_mb": 0.0, "jobs_running": 0,
     "thread_states": 2, "thread_states_busy": 0, "thread_states_mb": 8.0,
-    "holding": {"released": false, "idle_release_minutes": 5, "in_use": 0, "idle_s": 42.0,
+    "holding": {"released": false, "idle_release_minutes": 5, "in_use": 0, "sessions": 0, "idle_s": 42.0,
                 "release_in_s": 258.0, "keep_alive_s": nil, "released_mb_total": 0.0}}],
  "default_device": "cuda",
  "model_cache": {"limit_mb": 2048, "idle_minutes": 30, "models": 1, "in_use": 0, "mb": 482.6, "hits": 14,
@@ -926,9 +926,10 @@ usable GPU has `holding`: whether the server has given its memory
 back (`released`: then the memory figures are the last ones seen before
 the release, `memory_free_mb` is nil, and nothing on the GPU was started
 to answer; with `release_reason`, `"idle"` or `"request"` for
-`server.release`, and `released_s`, how long ago), how many jobs or requests use it, how long it has been idle
-and when it will be released (nil with `idle_release_minutes` 0), and
-for how long a `keep_alive` keeps it.
+`server.release`, and `released_s`, how long ago), how many jobs or requests use it, how many chat
+sessions hold it (`sessions`, capability `chat`; while one is open it is
+not idle), how long it has been idle and when it will be released (nil
+with `idle_release_minutes` 0), and for how long a `keep_alive` keeps it.
 `memory_*` are MiB (`memory_used_mb` and `memory_peak_mb` are `float`).
 A GPU may also have `thread_states`: the per-thread states the
 server's GPU library keeps (a stream, a math-library handle and buffers
@@ -1448,8 +1449,11 @@ character); a stop text never appears. ABORT ends the generation.
 
 **Chat sessions** (capability `chat`): a conversation with a text
 model whose turns reuse what the model already read. `chat.open`
-(`read`; `name`) loads the model for this connection with its attention
-cache and answers `{"session": str, "device": "cpu", "idle_minutes": int}`;
+(`read`; `name`, `device`?, `gpu_driver`?) loads the model for this
+connection with its attention cache and answers `{"session": str,
+"device": str, "idle_minutes": int}`, `device` being where every turn of
+the session computes (without `device`, the server's default: the GPU
+where it has one);
 the model must be a text model with a chat format (`chat_user` and
 `chat_agent`, stored with `models.create`'s `--chat-user`/`--chat-agent`
 or `models.set`), else `invalid_argument`. `chat.turn` (`read`; `session`,
@@ -1481,8 +1485,12 @@ or `chat.close` of it is `not_found`, and it ends when the connection
 closes, after the server's `[chat] idle_minutes` unused, or with
 `chat.close` (then `not_found`). One turn at a time: a turn while
 another runs is `conflict`. A user holds at most `[chat]
-sessions_per_user` sessions (`quota_exceeded`, saying so). Sessions
-compute on the CPU. A server without the capability answers
+sessions_per_user` sessions (`quota_exceeded`, saying so). A session's
+model and cache stay on its device between turns: one on the GPU holds
+the GPU's memory until it ends, so the server does not give the GPU back
+while one is open (`holding.sessions` counts them, §12.1;
+`server.release` is `conflict`), and its idle time starts when the last
+one ends. A server without the capability answers
 `unknown_operation`. With it, `models.set` also takes the chat format,
 `chat_user` and `chat_agent` (str, `""`: none), and its reply then has
 `chat: {"user", "agent"}`.

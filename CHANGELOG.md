@@ -15,9 +15,12 @@ Additive within protocol 1, with one exception: presets (below).
   answer streams as `models.generate_stream`'s does, its END adds `reused`
   and `cached`; `prime` may be a bin (a byte-level model's answer need not
   be UTF-8). Sessions end with `chat.close`, the connection, or the server's
-  idle time, and a user holds a limited number. `models.set` takes the
-  chat format (`chat_user`, `chat_agent`). Conformance checks a session's
-  reuse and its end.
+  idle time, and a user holds a limited number. `chat.open` takes
+  `device` (and `gpu_driver`): a session's model and cache stay on its
+  device between turns, and one on the GPU holds the GPU until it ends
+  (`holding.sessions`; `server.release` is `conflict` meanwhile).
+  `models.set` takes the chat format (`chat_user`, `chat_agent`).
+  Conformance checks a session's reuse and its end.
 - **`nmzp_call_download_end`:** a download that also returns its END map.
 - **`training-settings`:** `models.set` takes `settings`, the training
   settings by name with str values as the program's `set` takes them; a bad
