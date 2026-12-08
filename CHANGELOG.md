@@ -9,6 +9,16 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`chat`:** `chat.open`, `chat.turn` and `chat.close`. A chat session
+  keeps a text model and its attention cache for one connection, so a turn
+  encodes only the text after what it shares with the last one; a turn's
+  answer streams as `models.generate_stream`'s does, its END adds `reused`
+  and `cached`; `prime` may be a bin (a byte-level model's answer need not
+  be UTF-8). Sessions end with `chat.close`, the connection, or the server's
+  idle time, and a user holds a limited number. `models.set` takes the
+  chat format (`chat_user`, `chat_agent`). Conformance checks a session's
+  reuse and its end.
+- **`nmzp_call_download_end`:** a download that also returns its END map.
 - **`training-settings`:** `models.set` takes `settings`, the training
   settings by name with str values as the program's `set` takes them; a bad
   name or value is `invalid_argument` naming it and changes nothing; the

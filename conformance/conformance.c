@@ -1892,6 +1892,97 @@ static int derive(const char *name, const char *from, const char *cols, reply *r
     return rp->status;
 }
 
+/* capability chat: a session keeps the model and its cache between turns (the second turn reuses the first's
+ * positions), a turn streams its answer as a download, a closed session is gone, and the chat format is a model
+ * setting (models.set chat_user, chat_agent) */
+static int chat_turn(const char *sid, const char *prime, nmzp_buf *text, long long *reused, nmzp_error *e) {
+    req r;
+    nmzp_val *head = NULL, *end = NULL;
+    int st;
+    req_begin(&r, "chat.turn");
+    nmzp_mw_kstr(&r.w, "session", sid);
+    nmzp_mw_kstr(&r.w, "prime", prime);
+    nmzp_mw_kint(&r.w, "length", 6);
+    nmzp_mw_kint(&r.w, "seed", 1);
+    nmzp_mw_key(&r.w, "stop");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "U:");
+    nmzp_mw_end_arr(&r.w);
+    st = nmzp_call_download_end(&g_c, req_end(&r), &head, nmzp_write_to_buf, text, &end, e);
+    nmzp_buf_free(&r.b);
+    *reused = -1;
+    nmzp_get_int(end, "reused", reused);
+    nmzp_val_free(head);
+    nmzp_val_free(end);
+    return st;
+}
+
+static void t_chat(void) {
+    req r;
+    reply rp;
+    nmzp_error e;
+    nmzp_buf a1, a2;
+    char sid[64] = "", prime[256];
+    long long reused1 = -1, reused2 = -1;
+    if (!nmzp_client_has(&g_c, "chat")) return;
+    req_begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "text");
+    nmzp_mw_str(&r.w, "64");
+    nmzp_mw_str(&r.w, "8:embed");
+    nmzp_mw_str(&r.w, "8");
+    nmzp_mw_str(&r.w, "96:out");
+    nmzp_mw_str(&r.w, "--seed");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "models.create (a text model): %s", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "chat.open");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "chat format"), "chat.open without a format: %s",
+           g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.set");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    nmzp_mw_kstr(&r.w, "chat_user", "U: ");
+    nmzp_mw_kstr(&r.w, "chat_agent", "A: ");
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(nmzp_get(rp.v, "chat"), "user") &&
+               !strcmp(nmzp_get_str(nmzp_get(rp.v, "chat"), "user"), "U: "),
+           "models.set chat_user, chat_agent: %s", rp.status ? rp.e.message : "no chat in the reply");
+    reply_free(&rp);
+    req_begin(&r, "chat.open");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "session"), "chat.open: %s", rp.e.message);
+    snprintf(sid, sizeof sid, "%s", nmzp_get_str(rp.v, "session") ? nmzp_get_str(rp.v, "session") : "");
+    reply_free(&rp);
+    nmzp_buf_init(&a1);
+    nmzp_buf_init(&a2);
+    EXPECT(chat_turn(sid, "U: hello\nA: ", &a1, &reused1, &e) == 0, "chat.turn: %s", e.message);
+    EXPECT(reused1 == 0, "the first turn reused %lld positions (a new session has none)", reused1);
+    snprintf(prime, sizeof prime, "U: hello\nA: %.*s\nU: and now?\nA: ", (int)a1.len, a1.data ? a1.data : "");
+    EXPECT(chat_turn(sid, prime, &a2, &reused2, &e) == 0, "the second chat.turn: %s", e.message);
+    EXPECT(reused2 >= 10, "the second turn reused %lld positions: the session's cache was not kept", reused2);
+    nmzp_buf_free(&a1);
+    nmzp_buf_free(&a2);
+    nmzp_buf_init(&a1);
+    EXPECT(chat_turn("0123456789abcdef", "U: x\nA: ", &a1, &reused1, &e) != 0 && !strcmp(e.name, "not_found"),
+           "chat.turn of a session that does not exist: %s", e.message);
+    nmzp_buf_free(&a1);
+    req_begin(&r, "chat.close");
+    nmzp_mw_kstr(&r.w, "session", sid);
+    EXPECT(call(&r, &rp) == 0, "chat.close: %s", rp.e.message);
+    reply_free(&rp);
+    nmzp_buf_init(&a1);
+    EXPECT(chat_turn(sid, "U: x\nA: ", &a1, &reused1, &e) != 0 && !strcmp(e.name, "not_found"),
+           "chat.turn after chat.close: %s", e.message);
+    nmzp_buf_free(&a1);
+    simple("models.delete", "name", nm("chat"), &rp);
+    reply_free(&rp);
+}
+
 static void t_derive(void) {
     static const char k_base[] = "x,y\n1,2\n3,4\n", k_cols[] = "y,z\n5,6\n7,8\n", k_short[] = "z\n1\n";
     reply rp;
@@ -2925,6 +3016,7 @@ int main(int argc, char **argv) {
     run("hold limits, batches refused whole", t_hold_limits);
     run("collapse warnings of training jobs", t_job_warnings);
     run("datasets derived with columns added or replaced", t_derive);
+    run("chat sessions", t_chat);
     run("queue: pause, resume, move", t_job_queue);
     run("metrics: checkpoints, history", t_job_metrics);
     run("storage", t_storage);

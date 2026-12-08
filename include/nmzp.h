@@ -430,6 +430,10 @@ int nmzp_call_upload_mem(nmzp_client *c, const nmzp_buf *req, const void *data, 
 typedef int (*nmzp_write_fn)(void *user, const void *p, size_t n);
 int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn write, void *user,
                        nmzp_error *e);
+/* the same, with the END map (*end, free with nmzp_val_free; NULL on an error): what a stream reports at its end,
+ * e.g. chat.turn's "reused" */
+int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn write, void *user,
+                           nmzp_val **end, nmzp_error *e);
 int nmzp_write_to_buf(void *user, const void *p, size_t n); /* user = an nmzp_buf */
 
 /* Compressed uploads (§8.1, capability "upload-zstd"): one zstd frame per

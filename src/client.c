@@ -819,6 +819,11 @@ static int drain(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_error *e) {
 
 int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn wr, void *user,
                        nmzp_error *e) {
+    return nmzp_call_download_end(c, req, head, wr, user, NULL, e);
+}
+
+int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn wr, void *user,
+                           nmzp_val **end, nmzp_error *e) {
     nmzp_frame f;
     nmzp_sha256 sh;
     uint64_t got = 0;
@@ -828,6 +833,7 @@ int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmz
     if (!e) e = &tmp;
     memset(e, 0, sizeof *e);
     if (head) *head = NULL;
+    if (end) *end = NULL;
     if ((r = send_request(c, req, 0, &id, e)) != 0) return r;
     nmzp_frame_init(&f);
     nmzp_sha256_init(&sh);
@@ -892,7 +898,8 @@ int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmz
             } else {
                 r = 0;
             }
-            nmzp_val_free(v);
+            if (r == 0 && end) *end = v; /* the caller's */
+            else nmzp_val_free(v);
             break;
         }
         r = broken(c, e, "an unexpected frame in a download");

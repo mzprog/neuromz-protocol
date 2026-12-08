@@ -1446,6 +1446,47 @@ The DATA frames carry the generated text only (not the prime), in UTF-8
 pieces whose concatenation is the text (a piece may end inside a
 character); a stop text never appears. ABORT ends the generation.
 
+**Chat sessions** (capability `chat`): a conversation with a text
+model whose turns reuse what the model already read. `chat.open`
+(`read`; `name`) loads the model for this connection with its attention
+cache and answers `{"session": str, "device": "cpu", "idle_minutes": int}`;
+the model must be a text model with a chat format (`chat_user` and
+`chat_agent`, stored with `models.create`'s `--chat-user`/`--chat-agent`
+or `models.set`), else `invalid_argument`. `chat.turn` (`read`; `session`,
+`prime`, and `models.generate`'s `length`, `temperature`, `top_k`,
+`seed`, `context`, `stop`, `end`) answers as `models.generate_stream`
+does, the answer as DATA frames while it is generated; `prime` is the
+whole conversation so far ending with the agent prefix (the client keeps
+the history and drops the oldest turns that no longer fit), a str, or a
+bin when it holds bytes that are not UTF-8 (a byte-level model's answer).
+The session keeps the cache of the last prime and answer, so only the
+text after the common prefix is encoded; END adds `reused` (positions of
+the prime taken from the cache) and `cached` (positions it holds now). A
+turn also ends at the model's end of text. `chat.close` (`session`)
+answers `{}`.
+
+```
+C: REQUEST         {"op": "chat.open", "name": "agent"}
+S: RESPONSE        {"session": "9f2c…", "device": "cpu", "idle_minutes": 15}
+C: REQUEST         {"op": "chat.turn", "session": "9f2c…", "prime": "User: Hi\nAgent: ", "length": 40, "stop": ["User: "]}
+S: RESPONSE MORE   {"kind": "text", "device": "cpu"}
+S: DATA     MORE   "Hello"
+S: END             {"size": 5, "sha256": <32 bytes>, "reused": 0, "cached": 21}
+C: REQUEST         {"op": "chat.close", "session": "9f2c…"}
+S: RESPONSE        {}
+```
+
+A session belongs to its connection: another connection's `chat.turn`
+or `chat.close` of it is `not_found`, and it ends when the connection
+closes, after the server's `[chat] idle_minutes` unused, or with
+`chat.close` (then `not_found`). One turn at a time: a turn while
+another runs is `conflict`. A user holds at most `[chat]
+sessions_per_user` sessions (`quota_exceeded`, saying so). Sessions
+compute on the CPU. A server without the capability answers
+`unknown_operation`. With it, `models.set` also takes the chat format,
+`chat_user` and `chat_agent` (str, `""`: none), and its reply then has
+`chat: {"user", "agent"}`.
+
 ### 12.6 Trace
 
 **`models.trace`** (`read`): one sample forward and backward, nothing
@@ -1878,6 +1919,7 @@ name optional parts; in protocol 1 so far:
 | `datasets-derive` | `datasets.derive`: a new CSV dataset from an existing one with columns added or replaced (§12.3) |
 | `generate-settings` | a text model's `length`, `temperature` and `end` stored with it (`models.create`, `models.set`) and used by `models.generate`, with no default length; the library's `new text` syntax; `models.create` `line` (§12.2, §12.5) |
 | `job-warnings` | `warnings` in `epoch` events and job objects: a training job's collapse checks (§9) |
+| `chat` | `chat.open`, `chat.turn`, `chat.close`: a chat session keeps the model and its attention cache between turns; `models.set` `chat_user`, `chat_agent` (§12.5) |
 | `training-settings` | `models.set` `settings`: the training settings by name; its reply's `training` (§12.2) |
 | `hold-limits` | `batches.create` `jobs` (refused whole when they do not fit); a batch's `expected`; a user's held jobs limited and counted against `max_queued_jobs` outside a batch (§12.10) |
 | `model-delete` | `models.delete` of a model deletes its saved versions too; `latest`; the reply's `deleted`, `restored_from` (§12.2) |
