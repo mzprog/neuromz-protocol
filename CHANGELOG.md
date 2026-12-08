@@ -9,6 +9,12 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`models.upload` keeps the file as it was sent:** the server checks it as
+  it reads it (layout, sizes, checksum) without loading its values, and
+  stores those bytes; a file it cannot read is `invalid_argument`, saying
+  why. Conformance checks that a file cut short and a file with a changed
+  byte are refused and that an uploaded model predicts.
+
 - **`trace-views`:** `models.trace` and `models.step` with `view` answer
   the lines the program's trace and step print, made by the server from
   the program's own sample (`x`, `t`) with the library's views, instead of

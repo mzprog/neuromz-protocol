@@ -1041,6 +1041,32 @@ static void t_model_files(void) {
     upload_on(&g_c, "models.upload", nm("copy"), NULL, file.data, file.len, "save", 0, &rp);
     EXPECT(is_error(&rp, "conflict"), "a second upload without overwrite: %s", g_why);
     reply_free(&rp);
+    { /* a model file cut short, or with a byte changed, is refused as it is checked, saying why */
+        char *bad = malloc(file.len);
+        if (bad) {
+            memcpy(bad, file.data, file.len);
+            upload_on(&g_c, "models.upload", nm("cut"), NULL, bad, file.len - 7, "save", 0, &rp);
+            EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "end of file"),
+                   "a model file cut short: %s", g_why);
+            reply_free(&rp);
+            bad[file.len / 2] ^= 0x10;
+            upload_on(&g_c, "models.upload", nm("cut"), NULL, bad, file.len, "save", 0, &rp);
+            EXPECT(is_error(&rp, "invalid_argument"), "a model file with a byte changed: %s", g_why);
+            reply_free(&rp);
+            free(bad);
+        }
+    }
+    { /* the stored upload is a model: it predicts */
+        req_begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", nm("copy"));
+        nmzp_mw_key(&r.w, "inputs");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_int(&r.w, 0);
+        nmzp_mw_end_arr(&r.w);
+        EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "outputs"), "models.predict of the upload: %s", rp.e.message);
+        reply_free(&rp);
+    }
     nmzp_buf_free(&file);
     upload_on(&g_c, "models.upload", nm("garbage"), NULL, "not a model", 11, "save", 0, &rp);
     EXPECT(is_error(&rp, "invalid_argument"), "a file that is not a model: %s", g_why);

@@ -1101,7 +1101,10 @@ program's, one key per option: `lr`, `momentum`, `batch`, `epochs`,
 value gets the program's message (`invalid_argument`).
 
 **`models.upload`** takes a model file (`.nmz`, any format the library
-reads); the server loads it to check it (`invalid_argument` if it cannot).
+reads). The server checks it as it reads it — its layout, every size and
+its checksum — without holding its values, and keeps the file as it was
+sent; it is loaded when it is used. A file it cannot read is
+`invalid_argument`, saying why.
 `overwrite` replaces a model of the same name (owner or admin).
 `created` is false when it replaced one. Model files are the same on every
 device.
