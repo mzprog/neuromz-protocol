@@ -1010,15 +1010,15 @@ preset's arguments, and `preset` (a field, or `--preset` in `args`) is a
 
 ```
 {"op": "models.create", "name": "xor", "args": ["2", "4", "1"]}
-{"op": "models.create", "name": "names", "args": ["text", "16", "embed:16", "64:lstm", "53:out", "--vocab", "names-en"]}
-{"op": "models.create", "name": "agent", "args": ["text", "320", "embed:64", "64", "64", "96:out", "--length", "120", "--end", "_agent_done_"]}
+{"op": "models.create", "name": "names", "args": ["text", "16", "16:embed", "64:lstm", "53:out", "--vocab", "names-en"]}
+{"op": "models.create", "name": "agent", "args": ["text", "320", "64:embed", "64", "64", "96:out", "--length", "120", "--end", "_agent_done_"]}
 ```
 
 or the same in fields:
 
 ```
 {"op": "models.create", "name": "cnn", "input": "1x28x28",
- "layers": ["conv:8:3:relu", "pool:2", "conv:16:3:relu", "pool:2", "64:relu", "10:softmax"],
+ "layers": ["8:conv:k=3:relu", "8:pool:k=2", "16:conv:k=3:relu", "16:pool:k=2", "64:relu", "10:softmax"],
  "loss": "ce", "normalize": "zscore", "seed": 7, "options": {"lr": 0.001, "batch": 32}}
 ```
 

@@ -892,7 +892,7 @@ static void t_models(void) {
     nmzp_mw_end_arr(&r.w);
     call(&r, &rp);
     EXPECT(is_error(&rp, "invalid_argument"), "a bad layer spec: %s", g_why);
-    EXPECT(strstr(rp.e.message, "layer spec"), "the library's message is not passed on: %s", rp.e.message);
+    EXPECT(strstr(rp.e.message, "'x'"), "the library's message (naming the layer) is not passed on: %s", rp.e.message);
     reply_free(&rp);
     if (g_max_layer > 0) { /* a layer above the server's limit is refused before it is built (§15) */
         char spec[40];
@@ -955,7 +955,7 @@ static void t_models(void) {
     nmzp_mw_key(&r.w, "layers");
     nmzp_mw_arr(&r.w);
     nmzp_mw_str(&r.w, "16");
-    nmzp_mw_str(&r.w, "embed:16");
+    nmzp_mw_str(&r.w, "16:embed");
     nmzp_mw_str(&r.w, "128:rnn");
     nmzp_mw_str(&r.w, "44:out");
     nmzp_mw_end_arr(&r.w);
