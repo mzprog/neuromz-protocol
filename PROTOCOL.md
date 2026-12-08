@@ -891,7 +891,7 @@ policy before sending work:
  "save": {"default": "server", "allowed": ["server", "client"]},
  "limits": {"max_frame_mb": 4, "max_upload_mb": 64, "max_model_mb": 512, "max_layer_size": 16384,
             "max_epochs": 1000, "max_concurrent_jobs": 2, "queue_size": 16, "quota_per_user_mb": 2048,
-            "client_model_hours": 24, "keep_finished_hours": 24, "max_inflight": 8,
+            "keep_finished_hours": 0, "max_inflight": 8,
             "idle_timeout_s": 300, "max_connections": 64, "heartbeat_s": 5, "gpu_minutes_per_day": 0},
  "settings": {"project": "alice", "values": {...the settings in force for the caller, as settings.show (§12.9)...}},
  "trace": {"enabled": true, "max_events": 2000},
@@ -1839,8 +1839,9 @@ deletes — separated by commas:
 | `delete_after_training` | datasets | once a job trained on it and no queued or running job reads it |
 
 Nothing in use goes: a model a job holds, a dataset a job will read. The
-reference server applies retention once a minute; its default for client
-models is `ttl:24` (`client_model_hours`).
+reference server applies retention once a minute; its default is `keep`
+for every kind (datasets, stored and client models), and jobs are kept
+until `jobs.delete` (`keep_finished_hours` 0).
 
 ## 15. Limits
 

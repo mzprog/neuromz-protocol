@@ -9,6 +9,8 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`server.info`:** `limits` no longer has `client_model_hours` (the
+  reference server keeps every kind by default; a policy says otherwise).
 - **`chat`:** `chat.open`, `chat.turn` and `chat.close`. A chat session
   keeps a text model and its attention cache for one connection, so a turn
   encodes only the text after what it shares with the last one; a turn's
