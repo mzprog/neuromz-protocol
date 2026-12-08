@@ -27,7 +27,7 @@ static int g_n, g_pass, g_fail, g_skip;
 static char g_prefix[48];
 static char g_why[600];
 static int g_allow_client = 1, g_allow_server = 1, g_trace_enabled = 1;
-static long long g_max_epochs = 1000, g_max_layer = 0, g_max_frame = 65536, g_max_inflight = 1, g_idle = 0;
+static long long g_max_epochs = 1000, g_max_frame = 65536, g_max_inflight = 1, g_idle = 0;
 static nmzp_client g_c; /* the main connection (train token) */
 
 /* ---------------------------------------------------------- reporting */
@@ -757,7 +757,6 @@ static void t_capabilities(void) {
     lim = nmzp_get(rp.v, "limits");
     EXPECT(lim, "limits missing");
     if (nmzp_get_int(lim, "max_epochs", &g_max_epochs) && g_max_epochs < 1) g_max_epochs = 1000;
-    if (!nmzp_get_int(lim, "max_layer_size", &g_max_layer) || g_max_layer < 1 || g_max_layer > 1000000000) g_max_layer = 0;
     tr = nmzp_get(rp.v, "trace");
     EXPECT(tr && nmzp_get_bool(tr, "enabled", &g_trace_enabled), "trace.enabled missing");
     EXPECT(nmzp_get(rp.v, "capabilities") && nmzp_get(rp.v, "capabilities")->type == NMZP_ARRAY, "capabilities missing");
@@ -894,19 +893,19 @@ static void t_models(void) {
     EXPECT(is_error(&rp, "invalid_argument"), "a bad layer spec: %s", g_why);
     EXPECT(strstr(rp.e.message, "'x'"), "the library's message (naming the layer) is not passed on: %s", rp.e.message);
     reply_free(&rp);
-    if (g_max_layer > 0) { /* a layer above the server's limit is refused before it is built (§15) */
-        char spec[40];
-        snprintf(spec, sizeof spec, "%lld:relu", g_max_layer + 1);
+    { /* a model beyond any memory is refused before it is built, saying what it needs (§15) */
+        int k;
         req_begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", nm("huge"));
         nmzp_mw_key(&r.w, "args");
         nmzp_mw_arr(&r.w);
         nmzp_mw_str(&r.w, "2");
-        nmzp_mw_str(&r.w, spec);
+        for (k = 0; k < 13; k++) nmzp_mw_str(&r.w, "46000:relu"); /* about 190 GiB with its gradients */
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
         call(&r, &rp);
-        EXPECT(is_error(&rp, "invalid_argument"), "a layer above max_layer_size: %s", g_why);
+        EXPECT(is_error(&rp, "out_of_memory") && strstr(rp.e.message, "available"),
+               "a model beyond the memory available: %s", g_why);
         reply_free(&rp);
         simple("models.describe", "name", nm("huge"), &rp);
         EXPECT(is_error(&rp, "not_found"), "a refused model was stored: %s", g_why);
@@ -2139,6 +2138,100 @@ static void t_inspect(void) {
     reply_free(&rp);
 }
 
+/* trace-views: the program's views of a trace and a step made by the server from the program's sample (only the
+ * lines come back), and a comparison's numbers for one model */
+static void tensor_arg(nmzp_mw *w, const char *k, const int *shape, int rank, const float *v, size_t n) {
+    int i;
+    nmzp_mw_key(w, k);
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "shape");
+    nmzp_mw_arr(w);
+    for (i = 0; i < rank; i++) nmzp_mw_int(w, shape[i]);
+    nmzp_mw_end_arr(w);
+    nmzp_mw_key(w, "data");
+    nmzp_mw_f32(w, v, n);
+    nmzp_mw_end_map(w);
+}
+
+/* the bytes of needle somewhere in p[0..n) (memmem is not everywhere) */
+static int has_bytes(const char *p, size_t n, const char *needle) {
+    size_t k = strlen(needle), i;
+    for (i = 0; p && i + k <= n; i++)
+        if (!memcmp(p + i, needle, k)) return 1;
+    return 0;
+}
+
+static void t_trace_views(void) {
+    static const float x[2] = {1, 0}, t[1] = {1};
+    static const int xs[2] = {1, 2}, ts[2] = {1, 1};
+    req r;
+    reply rp;
+    nmzp_val *head = NULL;
+    nmzp_error e;
+    nmzp_buf text;
+    long long size = -1;
+    int st;
+    if (!nmzp_client_has(&g_c, "trace-views")) return;
+    req_begin(&r, "models.trace");
+    nmzp_mw_kstr(&r.w, "name", nm("xor"));
+    nmzp_mw_key(&r.w, "view");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kbool(&r.w, "ascii", 1);
+    nmzp_mw_end_map(&r.w);
+    tensor_arg(&r.w, "x", xs, 2, x, 2);
+    tensor_arg(&r.w, "t", ts, 2, t, 1);
+    nmzp_buf_init(&text);
+    st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text, &e);
+    nmzp_buf_free(&r.b);
+    EXPECT(st == 0, "models.trace view: %s", e.message);
+    EXPECT(head && nmzp_get_str(head, "format") && !strcmp(nmzp_get_str(head, "format"), "text") &&
+               nmzp_get_int(head, "size", &size) && size == (long long)text.len && nmzp_get(head, "loss"),
+           "models.trace view: the head says the text, its size and the loss");
+    EXPECT(text.len > 0 && has_bytes(text.data, text.len, "FORWARD PASS") && text.data[text.len - 1] == '\n' &&
+               !has_bytes(text.data, text.len, "\xe2"),
+           "models.trace view: the lines of the program's view (ASCII asked: no Unicode)");
+    nmzp_val_free(head);
+    head = NULL;
+    nmzp_buf_free(&text);
+    req_begin(&r, "models.trace"); /* a sample of the wrong size */
+    nmzp_mw_kstr(&r.w, "name", nm("xor"));
+    nmzp_mw_key(&r.w, "view");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_end_map(&r.w);
+    tensor_arg(&r.w, "x", xs, 2, x, 1);
+    tensor_arg(&r.w, "t", ts, 2, t, 1);
+    nmzp_buf_init(&text);
+    st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text, &e);
+    nmzp_buf_free(&r.b);
+    EXPECT(st == 1 && !strcmp(e.name, "bad_request"), "a view's x of the wrong size: %s", e.name);
+    nmzp_val_free(head);
+    head = NULL;
+    nmzp_buf_free(&text);
+    make_text_model(nm("surv"), "8:lstm");
+    req_begin(&r, "models.survival");
+    nmzp_mw_kstr(&r.w, "name", nm("surv"));
+    nmzp_mw_key(&r.w, "ids");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 40);
+    nmzp_mw_int(&r.w, 41);
+    nmzp_mw_int(&r.w, 42);
+    nmzp_mw_int(&r.w, 43);
+    nmzp_mw_end_arr(&r.w);
+    {
+        long long steps = -1;
+        const nmzp_val *h;
+        EXPECT(call(&r, &rp) == 0, "models.survival: %s", rp.e.message);
+        h = rp.v ? nmzp_get(rp.v, "h") : NULL;
+        EXPECT(rp.v && nmzp_get_str(rp.v, "kind") && !strcmp(nmzp_get_str(rp.v, "kind"), "lstm") &&
+                   nmzp_get_int(rp.v, "steps", &steps) && steps == 3 && h && h->n == 3 && nmzp_get(rp.v, "loss") &&
+                   nmzp_get(rp.v, "c") && nmzp_get(rp.v, "c")->n == 3,
+               "models.survival: an lstm's numbers over 3 steps");
+        reply_free(&rp);
+    }
+    simple("models.delete", "name", nm("surv"), &rp);
+    reply_free(&rp);
+}
+
 static void t_chat(void) {
     req r;
     reply rp;
@@ -3242,6 +3335,7 @@ int main(int argc, char **argv) {
     run("datasets derived with columns added or replaced", t_derive);
     run("chat sessions", t_chat);
     run("a text model's gates and attention, computed by the server", t_inspect);
+    run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
     run("imports", t_import);
     run("queue: pause, resume, move", t_job_queue);
     run("metrics: checkpoints, history", t_job_metrics);

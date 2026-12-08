@@ -891,7 +891,7 @@ policy before sending work:
  "model_cache": {"limit_mb": 2048, "idle_minutes": 30, "models": 1, "in_use": 0, "mb": 482.6, "hits": 14,
                  "misses": 1, "evicted": 0},
  "save": {"default": "server", "allowed": ["server", "client"]},
- "limits": {"max_frame_mb": 4, "max_layer_size": 16384,
+ "limits": {"max_frame_mb": 4, "memory_available_mb": 7010.6,
             "max_epochs": 1000, "max_concurrent_jobs": 2, "queue_size": 16, "quota_per_user_mb": 2048,
             "keep_finished_hours": 0, "max_inflight": 8,
             "idle_timeout_s": 300, "max_connections": 64, "heartbeat_s": 5, "gpu_minutes_per_day": 0},
@@ -1217,8 +1217,8 @@ changes; it is why a call on a known dataset starts at once.
   without the offset, for targets that are differences). A sample is the
   window's input columns, `[size, inputs]` row after row. A server cuts
   the windows from the series when each batch needs them: a window
-  dataset whose series and targets are larger than the server's
-  `max_dataset_memory_mb` is `invalid_argument`. `val_rows` (str, a
+  dataset whose series and targets do not fit in the memory available is
+  `out_of_memory`, saying what it needs (§15). `val_rows` (str, a
   column; capability `val-window-rows`): the validation dataset's
   column of window ends, in place of `rows`. With capability `data-windows-2`:
   `scale_range` ([LO, HI], numbers, LO < HI; minmax only): the window's
@@ -1597,6 +1597,29 @@ mode, nothing changed: `{"checked", "failures", "kinks", "max_abs_error",
 "max_rel_error", "worst": {"layer", "param", "index", "analytic",
 "numeric"}, "passed": bool, "device"}`.
 
+**Views computed where the model is** (capability `trace-views`): with
+`view` (a map), `models.trace` and `models.step` make the pass the program
+makes for a model of its own and answer what its views print, not the
+events: `x` and `t` (each `{"shape": [int], "data": bin f32}`) are the
+program's sample and target (a text model: the ids `[1, T]` and the next
+ones one-hot `[1, T, V]`), `args` the training options as for
+`models.step`; `view`: `ascii`, `legend`, `full` (bools), `max_rows`,
+`max_terms`, `at` ([c, y, x], a convolution's position), `unit`, `layer`
+(an index), `pos`, `head` (from 0; -1 or absent: the view picks),
+`attn_n` (the attention layer from 1). The answer is a download (§8.2)
+whose head has `loss`, `step`, `format: "text"`, `size` and `device`
+(`models.step` also `version`), and whose bytes are the view's lines,
+UTF-8, each ending in a newline: the library's (`nmz_explain_trace`), so
+the lines are the program's for the same pass. A text model's view adds a
+pass of the last step's loss alone (how far its gradient reaches) before
+the pass itself. **`models.survival`** (`read`): `ids` (a text model's
+ids, at least 3) and `layer`? (the recurrent layer from 1, default 1) →
+`{"kind": "rnn"|"lstm"|"gru"|"gpt", "layer", "steps", "units", "loss",
+"h", "c", "gate_prod", "x": [float] or nil, "n_keep": [int] or nil,
+"device"}`: how much of the last prediction's loss gradient reaches each
+step (`nmz_net_survival`), the numbers the program's `compare` prints.
+Both need `[trace] enabled`.
+
 **`models.gates`** and **`models.attention`** (`read`; capability
 `model-inspect`): what a character text model does over a text, computed
 by the server on the request's device (`device`, `gpu_driver` as in
@@ -1946,17 +1969,21 @@ until `jobs.delete` (`keep_finished_hours` 0).
   resumed one still sends) that does not fit is `quota_exceeded` before
   its first byte, and so is a model or dataset that does not fit when it
   is stored; with no quota, the server's disk is the limit. The message
-  gives the size, the use and what is free. A model that does not fit in
-  the server's memory (or, to be trained on a GPU, in the GPU's) is
-  `payload_too_large` when it is loaded or trained, saying what it needs
-  and what is free: the machine's limit, not a setting. An answer that
+  gives the size, the use and what is free.
+* Memory has no fixed limits either: a model is measured from its
+  description (or its file) before anything is allocated, training
+  (gradients, the optimizer's state, a batch's activations) before its first
+  step, a dataset before it is read into memory, each against the memory
+  available where it runs (MemAvailable on Linux, the available physical
+  memory on Windows, the GPU's free memory): one that does not fit is
+  `out_of_memory`, saying what it needs and what is available, and an
+  absurd description is refused as too large, never wrapped.
+  `server.info`'s `limits` give `memory_available_mb`. An answer that
   would not fit in one frame for the client (`max_frame_out`):
   `payload_too_large` — ask for less.
 * Other limits per user and per project are settings (§12.9): more epochs
   than `max_epochs`.
-* `epochs` above `max_epochs`: `invalid_argument`. A model description
-  with a number (units, filters, a dimension) above `max_layer_size`:
-  `invalid_argument`, before anything is built.
+* `epochs` above `max_epochs`: `invalid_argument`.
 * `max_inflight` requests at once per connection (§7.3),
   `max_connections` connections per server (§2), `idle_timeout_s` (§10).
 
@@ -2025,6 +2052,7 @@ name optional parts; in protocol 1 so far:
 | `generate-settings` | a text model's `length`, `temperature` and `end` stored with it (`models.create`, `models.set`) and used by `models.generate`, with no default length; the library's `new text` syntax; `models.create` `line` (§12.2, §12.5) |
 | `job-warnings` | `warnings` in `epoch` events and job objects: a training job's collapse checks (§9) |
 | `model-import` | `models.import_offset`, `models.import_upload`, `models.import`: a model made elsewhere, imported by the server as the program imports it (§12.2) |
+| `trace-views` | `models.trace` and `models.step` `view`: the program's views of the pass, made by the server; `models.survival` (§12.6) |
 | `model-inspect` | `models.gates`, `models.attention`: a text model's gate activity and attention patterns over a text or its training data, computed by the server (§12.6) |
 | `chat` | `chat.open`, `chat.turn`, `chat.close`: a chat session keeps the model and its attention cache between turns; `models.set` `chat_user`, `chat_agent` (§12.5) |
 | `training-settings` | `models.set` `settings`: the training settings by name; its reply's `training` (§12.2) |

@@ -9,6 +9,18 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`trace-views`:** `models.trace` and `models.step` with `view` answer
+  the lines the program's trace and step print, made by the server from
+  the program's own sample (`x`, `t`) with the library's views, instead of
+  every recorded value as JSON lines (a 256-unit LSTM over 4 characters:
+  from 50 MB to the printed lines); `models.survival` answers a
+  comparison's numbers for one model. Conformance checks both.
+- **No fixed memory limits:** `server.info`'s limits no longer have
+  `max_layer_size` and `max_dataset_memory_mb` and give
+  `memory_available_mb`; `server.capabilities`' `datasets` gives
+  `available_mb` instead of `limit_mb`. A model, training or a dataset that
+  does not fit in the memory available is `out_of_memory`, saying what it
+  needs and what is available. Conformance checks a model beyond any memory.
 - **`model-inspect`:** `models.gates` and `models.attention`, what a
   character text model does over a text or its training data on the
   server (the dataset its job trained on), computed where the model is:
