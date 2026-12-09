@@ -642,7 +642,12 @@ disk, is `quota_exceeded` before its first byte, with the size, the use
 and what is free in the message (§15). The server may answer with ERROR
 before END (`quota_exceeded`, `forbidden`, `conflict`, …); the client then stops sending DATA for that
 request (frames already sent are ignored, §7.4). A size or hash that does
-not match END is `integrity_error`. An operation that takes a stream sent
+not match END is `integrity_error`. A `datasets.upload` may name its file's
+`"sha256"` (str, 64 lowercase hex digits) without a resume too: the server
+checks the stored file against it at END (`integrity_error` otherwise,
+nothing stored), so a file that changed between the client's hashing and
+its sending is refused (1.1; a 1.0 server checks it only for a compressed
+or resumed upload). An operation that takes a stream sent
 without `MORE`, or one that takes none sent with it, is `bad_request`.
 
 **Resuming** (capability `upload-resume`). A `datasets.upload` with
@@ -1416,11 +1421,17 @@ postpones that, up to the setting `max_keep_alive_minutes` (§12.9; more is
   values, row after row);
 * `dataset` (str) and `sample` (int): one sample of a dataset, with its
   target;
-* `text` (str), for a text model: the distribution of the next character.
+* `text` (str), for a text model: the distribution of the next character,
+  or, for a model that reads BPE tokens (1.1), of the next token: the ten
+  most likely, each `{"char": str, "p": float}`, or `{"token": str, "id":
+  int, "p": float}` with the token shown as the views show it (a space
+  as `␣`, a line break as `⏎`, a tab as `\t`, another control character
+  or a byte that is no whole character as `\xNN`).
 
 ```
 {"outputs": bin (f32), "shape": [2, 1], "predicted": [0, 0], "classes": nil, "targets": nil, "device": "cuda"}
 {"text": "Alice was", "next": [{"char": " ", "p": 0.41}, {"char": "s", "p": 0.12}], "device": "cpu"}
+{"text": "Alice was", "next": [{"token": "␣a", "id": 257, "p": 0.18}, ...], "device": "cpu"}
 ```
 
 `outputs` is `shape[0]` samples × `shape[1]` outputs as `float32`
@@ -1624,7 +1635,7 @@ step (`nmz_net_survival`), the numbers the program's `compare` prints.
 Both need `[trace] enabled`.
 
 **`models.gates`** and **`models.attention`** (`read`; capability
-`model-inspect`): what a character text model does over a text, computed
+`model-inspect`): what a text model does over a text, computed
 by the server on the request's device (`device`, `gpu_driver` as in
 §12.5) with the library's statistics, so a server's model is examined
 where it is and gives the numbers a program computes for a model of its
@@ -1633,10 +1644,13 @@ own; the answer holds the numbers, never the model. The text is `text`
 (int ≥ 2; default 2000) of the model's training data: the dataset the job
 that trained its current version trained on (`invalid_argument` when the
 model has none on the server). It is read as a text file is (a leading BOM
-dropped, CRLF and CR as LF) and normalised as the model's vocabulary says;
-a character outside the vocabulary is `invalid_argument` naming it. Both
-answer `{"characters": int, "dataset": str|nil (the training data's name
-when no text was sent), "device": str, ...}`:
+dropped, CRLF and CR as LF) and taken in the model's units: its
+characters, normalised as its vocabulary says (a character outside the
+vocabulary is `invalid_argument` naming it), or, for a model that reads
+BPE tokens (1.1), its tokenizer's tokens (a special token's text read as
+plain text). Both answer `{"characters": int (a model that reads tokens:
+"tokens": int; the text's length in those units), "dataset": str|nil (the
+training data's name when no text was sent), "device": str, ...}`:
 
 - `models.gates`: every LSTM and GRU layer's gate activity over the text
   as one stream (evaluation mode, the state carried through passes of 256
@@ -1656,8 +1670,10 @@ when no text was sent), "device": str, ...}`:
   what uniform attention gives (itself, the previous character, the one
   two back, earlier copies of the same character, the character after an
   earlier copy, the start of the word, the last space or punctuation, the
-  window's first position, more than 16 back), the entropy of its weights
-  and its largest weight, summed over the queries from position 2 on.
+  window's first position, more than 16 back; for a model that reads
+  tokens, the same of its tokens, a word also starting at a token that
+  begins with white space), the entropy of its weights and its largest
+  weight, summed over the queries from position 2 on.
 
 ### 12.7 Users and API tokens
 

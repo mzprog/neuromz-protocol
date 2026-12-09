@@ -9,6 +9,17 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **The text views for models that read tokens:** `models.attention` and
+  `models.gates` take a BPE model's text through its tokenizer and answer
+  its length as `tokens` (a character model's stays `characters`); the
+  attention patterns are counted over tokens (§12.6). `models.step`,
+  `models.gradcheck` and `models.trace` take such a model's `text` too, and
+  `models.predict` answers its next token as `{"token", "id", "p"}`.
+- **A `datasets.upload`'s `sha256` is checked without a resume too:** the
+  server checks the stored file against it at END (`integrity_error`
+  otherwise), so a file that changed between hashing and sending is refused
+  (§8.1).
+
 - **`models.upload` keeps the file as it was sent:** the server checks it as
   it reads it (layout, sizes, checksum) without loading its values, and
   stores those bytes; a file it cannot read is `invalid_argument`, saying
