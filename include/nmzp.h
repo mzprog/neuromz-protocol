@@ -321,6 +321,10 @@ nmzp_socket nmzp_listen(const char *bind, int port, int backlog, int *bound, cha
  * (*timed_out = 1 when nothing came). peer: "address:port". */
 nmzp_socket nmzp_accept(nmzp_socket s, int timeout_ms, int *timed_out, char *peer, size_t peern);
 int nmzp_send_all(nmzp_socket s, const void *p, size_t n); /* 0 = ok, -2 = no progress for the send timeout */
+/* Of p[0..n), what s takes now, waiting no more than timeout_ms for room: the bytes sent (> 0), 0 when none went, -1
+ * an error. With heard, it waits for the peer's bytes too: *heard = 1 when some are waiting to be read (the peer
+ * lives, though it takes nothing now). */
+long nmzp_send_some(nmzp_socket s, const void *p, size_t n, int timeout_ms, int *heard);
 int nmzp_socket_send_timeout(nmzp_socket s, int ms); /* SO_SNDTIMEO: sending that makes no progress for ms fails */
 /* > 0 bytes, 0 = closed by the peer, -1 = error, -2 = nothing within timeout_ms */
 long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms);
@@ -367,8 +371,10 @@ typedef struct nmzp_client {
     int max_frame_in;  /* announced in HELLO (0: the server's) */
     int ping_ms;       /* §10 heartbeat: PING after this much silence while waiting (default 2000; 0 = off) */
     int lost_ms;       /* ... and the connection is lost after this much (default 10000) */
-    int send_stall_ms; /* sending that makes no progress for this long: the connection is lost (default
-                          10000: a link lost during an upload is said in seconds; 0 = the system's) */
+    int send_stall_ms; /* sending that makes no progress for this long, while nothing comes from the server
+                          either, is a lost connection (default 10000: a link lost during an upload is said in
+                          seconds; 0 = never). A server that takes nothing for a while (its disk) sends PING
+                          meanwhile (§10), read as it arrives. */
     /* from the handshake */
     int connected, major, minor;
     char server[64], server_version[32], user[64], session[32];

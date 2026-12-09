@@ -565,6 +565,43 @@ static void test_send_stall(void) {
     nmzp_close(ls);
 }
 
+/* a peer that takes nothing (its buffers full) but sends (a server whose disk holds its reader, §10): sending says
+ * it heard it; one that neither takes nor sends: nothing within the wait; once it reads, sending goes on */
+static void test_send_some(void) {
+    char err[600], peer[64], tmp[65536];
+    int port = 0, to = 0, heard = -1;
+    long r = 1, k;
+    nmzp_socket ls = nmzp_listen("127.0.0.1", 0, 4, &port, err, sizeof err), cs, as;
+    static char block[1 << 20];
+    size_t sent = 0;
+    double t0;
+    CHECK(ls != NMZP_NO_SOCKET);
+    if (ls == NMZP_NO_SOCKET) return;
+    cs = nmzp_connect("127.0.0.1", port, 5000, err, sizeof err);
+    as = nmzp_accept(ls, 5000, &to, peer, sizeof peer);
+    CHECK(cs != NMZP_NO_SOCKET && as != NMZP_NO_SOCKET);
+    if (cs == NMZP_NO_SOCKET || as == NMZP_NO_SOCKET) return;
+    while (r > 0 && sent < ((size_t)1 << 30)) { /* the buffers fill: then nothing goes within the wait */
+        r = nmzp_send_some(cs, block, sizeof block, 200, &heard);
+        if (r > 0) sent += (size_t)r;
+    }
+    CHECK(r == 0 && heard == 0 && sent > 0);
+    t0 = nmzp_clock();
+    CHECK(nmzp_send_some(cs, block, sizeof block, 300, NULL) == 0);
+    CHECK(nmzp_clock() - t0 >= 0.2);
+    CHECK(nmzp_send_all(as, "PING", 4) == 0); /* the peer sends: heard at once, though it takes nothing */
+    t0 = nmzp_clock();
+    CHECK(nmzp_send_some(cs, block, sizeof block, 5000, &heard) == 0 && heard == 1);
+    CHECK(nmzp_clock() - t0 < 2.0);
+    CHECK(nmzp_recv(cs, tmp, sizeof tmp, 1000) == 4 && !memcmp(tmp, "PING", 4));
+    while ((k = nmzp_recv(as, tmp, sizeof tmp, 200)) > 0) sent -= (size_t)k; /* the peer reads it all */
+    CHECK(sent == 0);
+    CHECK(nmzp_send_some(cs, block, 100, 1000, &heard) == 100 && heard == 0);
+    nmzp_close(cs);
+    nmzp_close(as);
+    nmzp_close(ls);
+}
+
 /* zstd for uploads: round trips in any chunking, and the decoder's bounds */
 static int zsink(void *user, const void *p, size_t n) { return nmzp_buf_add((nmzp_buf *)user, p, n); }
 
@@ -654,6 +691,7 @@ static void test_zstd(void) {
 int main(void) {
     test_connect_errors();
     test_send_stall();
+    test_send_some();
     test_mpack_write();
     test_mpack_read();
     test_utf8();

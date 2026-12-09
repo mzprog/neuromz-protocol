@@ -21,6 +21,14 @@ Additive within protocol 1, with one exception: presets (below).
   training and no longer fails by chance (an unseeded start could end in
   XOR's local minimum). Seed 6 converges after 146 of the default 1000
   epochs with the reference CPU kernels, the fast ones and the GPU.
+- **A busy server is not a lost link (§10):** while a frame holds a
+  connection's reader (an upload's bytes written to a disk that holds back
+  writes, a file checked at END), the server sends PING every second; the
+  reference client counts a connection lost only when nothing goes out and
+  nothing comes in for 10 s (`send_stall_ms`; 0 now means never), reading
+  what arrives while it waits to send (`nmzp_send_some`). Uploads of 1.6 GB
+  to a server whose disk held a write for 20 s were given up after 10 s;
+  they now finish at the disk's pace. A 1.0 server sends no such PING.
 - **A `datasets.upload`'s `sha256` is checked without a resume too:** the
   server checks the stored file against it at END (`integrity_error`
   otherwise), so a file that changed between hashing and sending is refused

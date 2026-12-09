@@ -786,6 +786,18 @@ counts from 1. A client ignores a code it does not know.
   dead peer when neither side has anything to send. A job is the
   server's, not the connection's: after a lost connection, `jobs.status`
   tells what became of it.
+* **A held reader** (1.1). A server reads a connection's frames in order
+  and writes an upload's bytes as they arrive (§8.1): on a disk that holds
+  back writes a DATA frame can keep its reader for seconds, and an END that
+  checks the stored file for longer. Meanwhile it reads nothing, not even
+  PING, and the client's sends wait. So while a frame holds its reader for
+  more than a second, the server sends PING every second. A client counts
+  a connection lost only when nothing goes out and nothing comes in for its
+  limit (the reference client: 10 s): while it waits to send, it reads what
+  arrives, and answers those PINGs later (a frame is never cut by another).
+  A client that only waits to send cannot tell a busy server from a lost
+  link, and a 1.0 server sends no such PING: an upload that its disk holds
+  up for that long is lost.
 * **Idle.** A connection with nothing in flight that receives no frame for
   `idle_timeout` seconds (WELCOME; 300 on the reference server) is closed
   by the server, after an ERROR `timeout` with request id 0. A client that

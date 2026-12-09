@@ -75,13 +75,55 @@ static int broken(nmzp_client *c, nmzp_error *e, const char *msg) {
     return -1;
 }
 
+/* bytes out: a send the server does not take waits while the server shows it lives, what it sends read into rx
+ * meanwhile (a server whose reader waits on its disk sends PING, §10). Nothing out and nothing in for send_stall_ms is
+ * a lost connection (-2). While rx holds a frame's worth unread, what comes waits in the system. */
+static int send_out(nmzp_client *c, const void *p, size_t n) {
+    const char *b = (const char *)p;
+    double quiet = nmzp_clock();
+    size_t hold = (size_t)(c->max_frame_out > NMZP_MIN_FRAME ? c->max_frame_out : NMZP_MIN_FRAME) + NMZP_FRAME_HEADER;
+    while (n > 0) {
+        int heard = 0;
+        long k = nmzp_send_some(c->sock, b, n, 250, c->rx.len < hold ? &heard : NULL);
+        double now = nmzp_clock();
+        if (k < 0) return -1;
+        if (k > 0) {
+            b += k;
+            n -= (size_t)k;
+            quiet = now;
+            continue;
+        }
+        if (heard) {
+            char tmp[65536];
+            long got = nmzp_recv(c->sock, tmp, sizeof tmp, 0);
+            if (got == 0 || got == -1) return -1; /* closed */
+            if (got > 0) {
+                if (nmzp_buf_add(&c->rx, tmp, (size_t)got)) return -1;
+                c->last_rx = quiet = now;
+            }
+            continue;
+        }
+        if (c->send_stall_ms > 0 && (now - quiet) * 1000.0 >= c->send_stall_ms) return -2;
+    }
+    return 0;
+}
+
 int nmzp_client_send(nmzp_client *c, int type, int flags, uint32_t id, const void *p, size_t n) {
-    if (c->sock == NMZP_NO_SOCKET) return -1;
-    int r = nmzp_frame_send(c->sock, type, flags, id, p, n);
+    unsigned char small[NMZP_FRAME_HEADER + 4096];
+    int r;
+    if (c->sock == NMZP_NO_SOCKET || n > 0xffffffffu) return -1;
+    nmzp_head_encode(small, type, flags, id, (uint32_t)n);
+    if (n <= sizeof small - NMZP_FRAME_HEADER) { /* one write: header and payload in one segment */
+        if (n) memcpy(small + NMZP_FRAME_HEADER, p, n);
+        r = send_out(c, small, NMZP_FRAME_HEADER + n);
+    } else {
+        r = send_out(c, small, NMZP_FRAME_HEADER);
+        if (r == 0) r = send_out(c, p, n);
+    }
     if (r == -2) {
         snprintf(c->err, sizeof c->err,
-                 "sending to %s:%d stalled: nothing could be sent for %d s, so the connection is lost (the network, or "
-                 "the server)",
+                 "sending to %s:%d stalled: nothing went out and nothing came in for %d s, so the connection is lost "
+                 "(the network, or the server)",
                  c->host, c->port, (c->send_stall_ms + 999) / 1000);
         return -1;
     }
@@ -252,7 +294,6 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         set_err(c, e, msg);
         return -1;
     }
-    if (c->send_stall_ms > 0) nmzp_socket_send_timeout(c->sock, c->send_stall_ms);
     nmzp_frame_init(&f);
     nmzp_buf_init(&hello);
     /* the greeting */

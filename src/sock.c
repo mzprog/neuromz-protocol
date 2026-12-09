@@ -413,6 +413,57 @@ int nmzp_send_all(nmzp_socket s, const void *p, size_t n) {
     return 0;
 }
 
+long nmzp_send_some(nmzp_socket ns, const void *p, size_t n, int timeout_ms, int *heard) {
+    sys_socket s = sys(ns);
+    int chunk = n > 1048576 ? 1048576 : (int)n, k;
+#if defined(_WIN32)
+    fd_set wr, rd, err;
+    struct timeval tv;
+    int r, e;
+    FD_ZERO(&wr);
+    FD_ZERO(&rd);
+    FD_ZERO(&err);
+    FD_SET(s, &wr);
+    FD_SET(s, &rd);
+    FD_SET(s, &err);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    if (heard) *heard = 0;
+    r = select(0, heard ? &rd : NULL, &wr, &err, timeout_ms < 0 ? NULL : &tv);
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+    if (FD_ISSET(s, &err)) return -1;
+    if (heard) *heard = FD_ISSET(s, &rd) != 0;
+    if (!FD_ISSET(s, &wr)) return 0;
+    /* what the system takes now, without waiting for more room (a blocking send of more waits for it) */
+    if (set_blocking(s, 0)) return -1;
+    k = (int)send(s, (const char *)p, chunk, SEND_FLAGS);
+    e = WSAGetLastError();
+    if (set_blocking(s, 1)) return -1;
+    if (k < 0) return e == WSAEWOULDBLOCK ? 0 : -1;
+    return k;
+#else
+    struct pollfd q;
+    int r;
+    q.fd = s;
+    q.events = (short)(POLLOUT | (heard ? POLLIN : 0));
+    q.revents = 0;
+    if (heard) *heard = 0;
+    do {
+        r = poll(&q, 1, timeout_ms < 0 ? -1 : timeout_ms);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+    if (heard) *heard = (q.revents & POLLIN) != 0;
+    if (!(q.revents & (POLLOUT | POLLERR | POLLHUP))) return 0;
+    do {
+        k = (int)send(s, p, (size_t)chunk, SEND_FLAGS | MSG_DONTWAIT);
+    } while (k < 0 && errno == EINTR);
+    if (k < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    return k;
+#endif
+}
+
 long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms) {
     int w = wait_for(sys(s), 0, timeout_ms), k;
     if (w == 0) return -2;
