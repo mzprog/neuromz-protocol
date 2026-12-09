@@ -27,7 +27,7 @@ static int g_n, g_pass, g_fail, g_skip;
 static char g_prefix[48];
 static char g_why[600];
 static int g_allow_client = 1, g_allow_server = 1, g_trace_enabled = 1;
-static long long g_max_epochs = 1000, g_max_frame = 65536, g_max_inflight = 1, g_idle = 0;
+static long long g_max_epochs = 1000, g_max_frame = 65536, g_idle = 0;
 static nmzp_client g_c; /* the main connection (train token) */
 
 /* ---------------------------------------------------------- reporting */
@@ -371,7 +371,6 @@ static void t_handshake(void) {
     EXPECT(nmzp_client_connect(&c, &e) == 0, "the handshake: %s", c.err);
     EXPECT(c.major == NMZP_PROTOCOL_MAJOR && c.user[0] && c.permissions[0] && c.max_inflight >= 1,
            "WELCOME lacks user, permissions or max_inflight, or the major is not %d", NMZP_PROTOCOL_MAJOR);
-    g_max_inflight = c.max_inflight;
     g_idle = c.idle_timeout;
     EXPECT(c.max_frame >= 65536 && c.max_frame_out >= 65536, "max_frame below 65536");
     /* the server's proof was checked by nmzp_client_connect */
