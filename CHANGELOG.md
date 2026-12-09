@@ -15,6 +15,12 @@ Additive within protocol 1, with one exception: presets (below).
   attention patterns are counted over tokens (§12.6). `models.step`,
   `models.gradcheck` and `models.trace` take such a model's `text` too, and
   `models.predict` answers its next token as `{"token", "id", "p"}`.
+- **nmz-conformance's XOR model has a fixed seed** (`--seed 6` in its
+  `args`): its weights and the order of its samples are the same on every
+  server, so the training job's check that XOR converges tests the server's
+  training and no longer fails by chance (an unseeded start could end in
+  XOR's local minimum). Seed 6 converges after 146 of the default 1000
+  epochs with the reference CPU kernels, the fast ones and the GPU.
 - **A `datasets.upload`'s `sha256` is checked without a resume too:** the
   server checks the stored file against it at END (`integrity_error`
   otherwise), so a file that changed between hashing and sending is refused

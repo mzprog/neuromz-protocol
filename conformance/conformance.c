@@ -843,14 +843,18 @@ static void t_datasets(void) {
     reply_free(&rp);
 }
 
+/* XOR's 2 4 1 with a fixed seed: the same first weights and (the generator is the model's) the same order of the
+ * samples on every server, so the training job checks the server trains and does not fail by chance (an unseeded
+ * start can end in XOR's local minimum, predicting 0.5 for two of the four rows). Seed 6 converges after 146 of
+ * the default 1000 epochs with the reference CPU kernels, the fast ones and the GPU alike. */
 static void create_xor(req *r, const char *name, const char *save) {
+    static const char *const args[] = {"2", "4", "1", "--seed", "6"};
+    size_t i;
     req_begin(r, "models.create");
     nmzp_mw_kstr(&r->w, "name", name);
     nmzp_mw_key(&r->w, "args");
     nmzp_mw_arr(&r->w);
-    nmzp_mw_str(&r->w, "2");
-    nmzp_mw_str(&r->w, "4");
-    nmzp_mw_str(&r->w, "1");
+    for (i = 0; i < sizeof args / sizeof *args; i++) nmzp_mw_str(&r->w, args[i]);
     nmzp_mw_end_arr(&r->w);
     if (save) nmzp_mw_kstr(&r->w, "save", save);
 }
