@@ -584,21 +584,78 @@ void nmzp_f32_read(const void *bin, size_t n, float *out) {
     }
 }
 
-void nmzp_mw_f32(nmzp_mw *w, const float *v, size_t n) {
+void nmzp_i32_write(const int32_t *v, size_t n, void *out) {
+    unsigned char *o = (unsigned char *)out;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        uint32_t bits = (uint32_t)v[i];
+        o[4 * i] = (unsigned char)bits;
+        o[4 * i + 1] = (unsigned char)(bits >> 8);
+        o[4 * i + 2] = (unsigned char)(bits >> 16);
+        o[4 * i + 3] = (unsigned char)(bits >> 24);
+    }
+}
+
+void nmzp_i32_read(const void *bin, size_t n, int32_t *out) {
+    const unsigned char *p = (const unsigned char *)bin;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        uint32_t bits = (uint32_t)p[4 * i] | (uint32_t)p[4 * i + 1] << 8 | (uint32_t)p[4 * i + 2] << 16 |
+                        (uint32_t)p[4 * i + 3] << 24;
+        memcpy(&out[i], &bits, 4); /* int32_t is two's complement */
+    }
+}
+
+void nmzp_f64_write(const double *v, size_t n, void *out) {
+    unsigned char *o = (unsigned char *)out;
+    size_t i;
+    int k;
+    for (i = 0; i < n; i++) {
+        uint64_t bits;
+        memcpy(&bits, &v[i], 8);
+        for (k = 0; k < 8; k++) o[8 * i + (size_t)k] = (unsigned char)(bits >> (8 * k));
+    }
+}
+
+void nmzp_f64_read(const void *bin, size_t n, double *out) {
+    const unsigned char *p = (const unsigned char *)bin;
+    size_t i;
+    int k;
+    for (i = 0; i < n; i++) {
+        uint64_t bits = 0;
+        for (k = 0; k < 8; k++) bits |= (uint64_t)p[8 * i + (size_t)k] << (8 * k);
+        memcpy(&out[i], &bits, 8);
+    }
+}
+
+/* a bin of n bytes, zeroed: where its bytes start in the buffer (unless out of memory) */
+static size_t bin_room(nmzp_mw *w, size_t n) {
+    static const unsigned char zero[256] = {0};
     size_t at;
     before(w, 0);
-    bin_head(w->b, n * 4);
+    bin_head(w->b, n);
     at = w->b->len;
-    {
-        static const unsigned char zero[256] = {0};
-        size_t left = n * 4;
-        while (left) {
-            size_t k = left < sizeof zero ? left : sizeof zero;
-            nmzp_buf_add(w->b, zero, k);
-            left -= k;
-        }
+    while (n) {
+        size_t k = n < sizeof zero ? n : sizeof zero;
+        nmzp_buf_add(w->b, zero, k);
+        n -= k;
     }
+    return at;
+}
+
+void nmzp_mw_f32(nmzp_mw *w, const float *v, size_t n) {
+    size_t at = bin_room(w, n * 4);
     if (!w->b->oom) nmzp_f32_write(v, n, w->b->data + at);
+}
+
+void nmzp_mw_f64(nmzp_mw *w, const double *v, size_t n) {
+    size_t at = bin_room(w, n * 8);
+    if (!w->b->oom) nmzp_f64_write(v, n, w->b->data + at);
+}
+
+void nmzp_mw_i32(nmzp_mw *w, const int32_t *v, size_t n) {
+    size_t at = bin_room(w, n * 4);
+    if (!w->b->oom) nmzp_i32_write(v, n, w->b->data + at);
 }
 
 void nmzp_mw_raw(nmzp_mw *w, const void *encoded, size_t n) {

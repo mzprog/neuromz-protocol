@@ -2237,28 +2237,201 @@ static void t_trace_views(void) {
     head = NULL;
     nmzp_buf_free(&text);
     make_text_model(nm("surv"), "8:lstm");
+    { /* a text model's target as classes: the view of the same pass as with the one-hot target */
+        static const int32_t next_ids[3] = {41, 42, 43};
+        static const float ids[3] = {40, 41, 42};
+        static const int xs3[2] = {1, 3}, ts3[3] = {1, 3, 96}; /* make_text_model's vocabulary: 96 */
+        float *onehot = calloc(3 * 96, sizeof *onehot);
+        nmzp_buf text2;
+        int k, ok;
+        EXPECT(onehot != NULL, "out of memory");
+        for (k = 0; k < 3; k++) onehot[k * 96 + next_ids[k]] = 1.0f;
+        req_begin(&r, "models.trace");
+        nmzp_mw_kstr(&r.w, "name", nm("surv"));
+        nmzp_mw_key(&r.w, "view");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kbool(&r.w, "ascii", 1);
+        nmzp_mw_end_map(&r.w);
+        tensor_arg(&r.w, "x", xs3, 2, ids, 3);
+        tensor_arg(&r.w, "t", ts3, 3, onehot, 3 * 96);
+        free(onehot);
+        nmzp_buf_init(&text);
+        st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text, &e);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        head = NULL;
+        req_begin(&r, "models.trace");
+        nmzp_mw_kstr(&r.w, "name", nm("surv"));
+        nmzp_mw_key(&r.w, "view");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kbool(&r.w, "ascii", 1);
+        nmzp_mw_end_map(&r.w);
+        tensor_arg(&r.w, "x", xs3, 2, ids, 3);
+        nmzp_mw_key(&r.w, "t");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_key(&r.w, "shape");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_int(&r.w, 3);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, next_ids, 3);
+        nmzp_mw_end_map(&r.w);
+        nmzp_buf_init(&text2);
+        ok = st == 0 && nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text2, &e) == 0;
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        head = NULL;
+        k = ok && text.len > 0 && text.len == text2.len && !memcmp(text.data, text2.data, text.len);
+        nmzp_buf_free(&text);
+        nmzp_buf_free(&text2);
+        EXPECT(ok, "models.trace view of a text model: %s", e.message);
+        EXPECT(k, "models.trace view: a target as classes gives another view than the same target one-hot");
+    }
     req_begin(&r, "models.survival");
     nmzp_mw_kstr(&r.w, "name", nm("surv"));
-    nmzp_mw_key(&r.w, "ids");
-    nmzp_mw_arr(&r.w);
-    nmzp_mw_int(&r.w, 40);
-    nmzp_mw_int(&r.w, 41);
-    nmzp_mw_int(&r.w, 42);
-    nmzp_mw_int(&r.w, 43);
-    nmzp_mw_end_arr(&r.w);
+    {
+        static const int32_t ids[4] = {40, 41, 42, 43};
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, 4);
+    }
     {
         long long steps = -1;
-        const nmzp_val *h;
+        size_t hn = 0, cn = 0;
         EXPECT(call(&r, &rp) == 0, "models.survival: %s", rp.e.message);
-        h = rp.v ? nmzp_get(rp.v, "h") : NULL;
         EXPECT(rp.v && nmzp_get_str(rp.v, "kind") && !strcmp(nmzp_get_str(rp.v, "kind"), "lstm") &&
-                   nmzp_get_int(rp.v, "steps", &steps) && steps == 3 && h && h->n == 3 && nmzp_get(rp.v, "loss") &&
-                   nmzp_get(rp.v, "c") && nmzp_get(rp.v, "c")->n == 3,
-               "models.survival: an lstm's numbers over 3 steps");
+                   nmzp_get_int(rp.v, "steps", &steps) && steps == 3 && nmzp_bin(nmzp_get(rp.v, "h"), &hn) &&
+                   hn == 3 * 8 && nmzp_get(rp.v, "loss") && nmzp_bin(nmzp_get(rp.v, "c"), &cn) && cn == 3 * 8,
+               "models.survival: an lstm's numbers over 3 steps (h and c: bin (f64) of 3)");
         reply_free(&rp);
     }
     simple("models.delete", "name", nm("surv"), &rp);
     reply_free(&rp);
+}
+
+/* xor's predictions of k samples (the four inputs in turn), checked: 1 = right */
+static int xor_right(const reply *rp, int k) {
+    size_t n = 0;
+    const unsigned char *out = nmzp_bin(nmzp_get(rp->v, "outputs"), &n);
+    float *y;
+    int i, ok;
+    if (!out || n != (size_t)k * 4 || !(y = malloc(n))) return 0;
+    nmzp_f32_read(out, (size_t)k, y);
+    for (i = 0, ok = 1; i < k; i++) ok &= (y[i] > 0.5f) == (i % 4 == 1 || i % 4 == 2);
+    free(y);
+    return ok;
+}
+
+static void xor_request(req *r, int k, size_t padding) {
+    float *in = malloc((size_t)k * 2 * sizeof *in);
+    unsigned char *pad = calloc(padding ? padding : 1, 1);
+    int i;
+    req_begin(r, "models.predict");
+    nmzp_mw_kstr(&r->w, "name", nm("xor"));
+    for (i = 0; in && i < k; i++) {
+        in[2 * i] = (float)((i % 4) / 2);
+        in[2 * i + 1] = (float)(i % 2);
+    }
+    nmzp_mw_key(&r->w, "inputs");
+    if (in) nmzp_mw_f32(&r->w, in, (size_t)k * 2);
+    else nmzp_mw_nil(&r->w);
+    if (padding) { /* an argument the operation ignores (§7.1): the request's size */
+        nmzp_mw_key(&r->w, "padding");
+        if (pad) nmzp_mw_bin(&r->w, pad, padding);
+        else nmzp_mw_nil(&r->w);
+    }
+    free(in);
+    free(pad);
+}
+
+/* messages larger than a frame (§8.3, capability large-messages): a request past the server's max_frame travels as a
+ * stream of its map and is answered as one in a frame is; an answer past the client's frame comes as a stream to a
+ * client that takes one, and is payload_too_large to one that does not; a stream whose map names another operation
+ * than its head is bad_request, one over max_message payload_too_large before its bytes */
+static void t_large_messages(void) {
+    nmzp_client c;
+    req r;
+    reply rp;
+    if (!nmzp_client_has(&g_c, "large-messages")) return;
+    EXPECT(g_c.max_message > g_c.max_frame && g_c.max_message_out > g_c.max_frame_out,
+           "WELCOME gives no max_message above max_frame, or no max_message_out to a client that gave max_message");
+    xor_request(&r, 4, (size_t)g_max_frame + 1000);
+    EXPECT(r.b.len > (size_t)g_max_frame, "the request is not larger than the greeting's max_frame");
+    EXPECT(call(&r, &rp) == 0, "models.predict sent as a stream: %s", rp.e.message);
+    EXPECT(xor_right(&rp, 4), "models.predict sent as a stream: not XOR's answers");
+    reply_free(&rp);
+    /* an answer larger than the client's frames: 20000 samples' outputs and predictions to a 64 KiB frame */
+    nmzp_client_init(&c, g_host, g_port, g_token);
+    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    c.allow_no_auth = 1;
+    c.max_frame_in = 65536;
+    EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
+    EXPECT(c.max_frame_out == 65536 && c.max_message_out > 65536,
+           "a client's max_frame 65536: max_frame_out %lu, max_message_out %llu", (unsigned long)c.max_frame_out,
+           (unsigned long long)c.max_message_out);
+    xor_request(&r, 20000, 0);
+    call_on(&c, &r, &rp);
+    nmzp_client_close(&c);
+    EXPECT(rp.status == 0, "models.predict answered as a stream: %s", rp.e.message);
+    EXPECT(xor_right(&rp, 20000), "models.predict answered as a stream: not XOR's answers");
+    reply_free(&rp);
+    nmzp_client_init(&c, g_host, g_port, g_token); /* the same to a client that takes no answer as a stream */
+    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    c.allow_no_auth = 1;
+    c.max_frame_in = 65536;
+    c.max_message_in = 0;
+    EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
+    xor_request(&r, 20000, 0);
+    call_on(&c, &r, &rp);
+    nmzp_client_close(&c);
+    EXPECT(rp.status == 1 && is_error(&rp, "payload_too_large"),
+           "an answer larger than a frame to a client without max_message: %s", rp.e.name);
+    reply_free(&rp);
+    { /* raw: a map that names another operation than the head; a size over max_message */
+        nmzp_buf head, end;
+        nmzp_mw w;
+        unsigned char digest[32];
+        size_t at;
+        int ok;
+        if (!session(&c)) return;
+        xor_request(&r, 4, (size_t)g_max_frame + 1000);
+        req_end(&r);
+        nmzp_buf_init(&head);
+        nmzp_mw_init(&w, &head);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "op", "models.describe");
+        nmzp_mw_kint(&w, "request_size", (long long)r.b.len);
+        nmzp_mw_end_map(&w);
+        nmzp_client_send(&c, NMZP_REQUEST, NMZP_MORE, 1, head.data, head.len);
+        for (at = 0; at < r.b.len; at += 65536)
+            nmzp_client_send(&c, NMZP_DATA, NMZP_MORE, 1, r.b.data + at, r.b.len - at < 65536 ? r.b.len - at : 65536);
+        nmzp_sha256_of(r.b.data, r.b.len, digest);
+        nmzp_buf_init(&end);
+        nmzp_mw_init(&w, &end);
+        nmzp_mw_map(&w);
+        nmzp_mw_kint(&w, "size", (long long)r.b.len);
+        nmzp_mw_kbin(&w, "sha256", digest, 32);
+        nmzp_mw_end_map(&w);
+        nmzp_client_send(&c, NMZP_END, 0, 1, end.data, end.len);
+        nmzp_buf_free(&end);
+        nmzp_buf_free(&r.b);
+        nmzp_buf_free(&head);
+        if (!expect_error_on(&c, 1, "bad_request", 0)) {
+            nmzp_client_close(&c);
+            EXPECT(0, "a stream whose map names another operation: %s", g_why);
+        }
+        nmzp_buf_init(&head);
+        nmzp_mw_init(&w, &head);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "op", "models.predict");
+        nmzp_mw_kint(&w, "request_size", (long long)c.max_message + 1);
+        nmzp_mw_end_map(&w);
+        nmzp_client_send(&c, NMZP_REQUEST, NMZP_MORE, 2, head.data, head.len);
+        nmzp_buf_free(&head);
+        ok = expect_error_on(&c, 2, "payload_too_large", 0);
+        nmzp_client_close(&c);
+        EXPECT(ok, "a request over max_message: %s", g_why);
+    }
 }
 
 static void t_chat(void) {
@@ -3365,6 +3538,7 @@ int main(int argc, char **argv) {
     run("chat sessions", t_chat);
     run("a text model's gates and attention, computed by the server", t_inspect);
     run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
+    run("requests and answers larger than a frame, as streams", t_large_messages);
     run("imports", t_import);
     run("queue: pause, resume, move", t_job_queue);
     run("metrics: checkpoints, history", t_job_metrics);

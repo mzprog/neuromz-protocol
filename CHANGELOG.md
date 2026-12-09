@@ -9,6 +9,31 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **Requests and answers of any size (capability `large-messages`, §8.3):**
+  a request larger than the server's `max_frame` goes as a stream of its
+  map: `REQUEST` (MORE) `{"op", "request_size"}`, `DATA` frames, `END`
+  `{size, sha256}`; the server checks the operation, the permission, the
+  size against its `max_message` and the memory available before the first
+  byte. An answer larger than the client's frame comes the same way,
+  `RESPONSE` (MORE) `{"response_size"}`, to a client whose HELLO gave its
+  own `max_message`. WELCOME gives `max_message` (the largest request) and
+  `max_message_out` (the largest answer). Before, a request over the frame
+  (4 MiB by default) was refused: a `trace` of a text of more than about
+  21 SmolLM tokens, a prediction row of more than a million inputs, a
+  generation prime or a `show gates` text of more than 4 MiB. The reference
+  client sends and reads them as needed (`max_message_in`, 1 GiB by
+  default); a 1.0 server, or one with `max_message_mb = 0`, keeps the
+  frame's limit.
+- **Compact arrays (§4.4):** `bin (i32)` and `bin (f64)`, little-endian like
+  `bin (f32)`. A view's target `t` may give classes instead of one-hot rows,
+  `{"shape", "ids": bin (i32)}` (−1: no target at that position; §12.6): a
+  SmolLM trace of 132 tokens sent 26.0 MB of one-hot targets, now 528
+  bytes. `models.survival` takes its `ids` as `bin (i32)` and answers `h`,
+  `c`, `gate_prod` and `x` as `bin (f64)` and `n_keep` as `bin (i32)`, and
+  takes texts longer than 100,000 ids (the cap is gone). `models.survival`
+  came after 1.0 (capability `trace-views`), so no released client sends
+  its old form; a target as `data` (one-hot) is still accepted.
+
 - **The text views for models that read tokens:** `models.attention` and
   `models.gates` take a BPE model's text through its tokenizer and answer
   its length as `tokens` (a character model's stays `characters`); the

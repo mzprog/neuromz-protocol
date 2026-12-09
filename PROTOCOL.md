@@ -208,7 +208,8 @@ for the others) when:
 * containers nest deeper than 32 (the top map is depth 1);
 * it holds more than 262 144 values (every key, value and container counts
   one; a `str` or `bin` is one value however long): larger arrays of
-  numbers travel as `bin (f32)` (§4.4);
+  numbers travel as a `bin` of them (§4.4), and a payload larger than a
+  frame as a stream (§8.3) under the same rules;
 * a `uint 64` is above 2⁶³ − 1 (every `int` fits a signed 64-bit integer,
   as in PHP, Java or JavaScript's BigInt);
 * it uses a byte of §4.1's "not in the subset".
@@ -234,14 +235,18 @@ A field documented as `float` accepts an `int` (2 is 2.0). A field
 documented as `int` accepts a `float` whose value is a whole number. Booleans
 are `bool`, not 0 and 1.
 
-### 4.4 Raw arrays of `float32`
+### 4.4 Raw arrays of numbers
 
 Large arrays of numbers (model outputs, inputs) may travel as a `bin`
 holding IEEE 754 binary32 values, **little-endian**, packed one after
 another (4 bytes each, no header, no padding) — the bytes a C `float[]`
 has on every common machine. Such fields say `bin (f32)` below and come
 with their shape. A PHP client reads them with `unpack('g*', $bytes)`.
-Never re-encoded: the bytes are the numbers.
+Never re-encoded: the bytes are the numbers. Two more are packed the same
+way (1.1): `bin (f64)`, IEEE 754 binary64 values (8 bytes each; PHP
+`unpack('e*', $bytes)`), for numbers that keep a double's precision, and
+`bin (i32)`, two's-complement 32-bit integers (4 bytes each), for the ids
+of tokens and classes.
 
 ## 5. The handshake
 
@@ -294,6 +299,7 @@ client will speak), then a map:
 | `"proof"` | bin (32) | with `hmac-sha256`: the client's proof (§6.1) |
 | `"user"` | str | with `password`: the user name (the rules of names, §1) |
 | `"max_frame"` | int | optional: the largest frame payload the client accepts (≥ 65 536); the server's frames stay within it and its own `max_frame` |
+| `"max_message"` | int | optional (1.1): the largest answer the client takes as a stream when it does not fit a frame (§8.3); sent to a server that announces `large-messages` |
 
 ### 5.3 WELCOME (server → client)
 
@@ -310,6 +316,8 @@ A map:
 | `"project"` | str | the user's default project: requests without `"project"` act in it (§7.1) |
 | `"max_frame"` | int | the limit for frames the client sends (as in the greeting) |
 | `"max_frame_out"` | int | the limit the server keeps to in what it sends (the smaller of both) |
+| `"max_message"` | int | with `large-messages` (1.1): the largest request the client may send as a stream (§8.3) |
+| `"max_message_out"` | int | with `large-messages`, to a client that gave `max_message`: the largest answer the server sends as a stream (the smaller of both) |
 | `"max_inflight"` | int | requests the client may have in flight at once (§7.3) |
 | `"idle_timeout"` | int | seconds without frames, and nothing in flight, before the server closes (§10) |
 | `"heartbeat_s"` | int | the server answers a PING within this many seconds while the connection lives (§10) |
@@ -563,6 +571,7 @@ id; the last one has `MORE` clear and **ends the request**:
 | most operations | RESPONSE |
 | a download (§8.2) | RESPONSE (`MORE`), DATA (`MORE`) …, END |
 | a subscription (§9) | RESPONSE (`MORE`), EVENT (`MORE`) …, EVENT without `MORE` |
+| an answer larger than a frame (§8.3) | RESPONSE (`MORE`), DATA (`MORE`) …, END |
 | any of them, on failure | ERROR — at any point, always the last frame |
 
 An ERROR never has `MORE`. After the last frame the id is free.
@@ -648,7 +657,8 @@ checks the stored file against it at END (`integrity_error` otherwise,
 nothing stored), so a file that changed between the client's hashing and
 its sending is refused (1.1; a 1.0 server checks it only for a compressed
 or resumed upload). An operation that takes a stream sent
-without `MORE`, or one that takes none sent with it, is `bad_request`.
+without `MORE`, or one that takes none sent with it (but as a request
+larger than a frame, §8.3), is `bad_request`.
 
 **Resuming** (capability `upload-resume`). A `datasets.upload` with
 `"resume": true` names the whole file — `"sha256"` (str, 64 lowercase hex
@@ -712,6 +722,45 @@ S: END             {"size": 1404, "sha256": <32 bytes>}
 The RESPONSE says what follows and how large it is; the client checks
 END's size and hash against what it received, and refuses the file if they
 differ.
+
+### 8.3 Messages larger than a frame (1.1)
+
+A request or an answer whose map does not fit one frame travels as a
+stream of its encoded bytes (capability `large-messages`): a text, a
+sample or a prompt as long as the model takes, an answer as large as it
+gives.
+
+```
+C: REQUEST  MORE   {"op": "models.predict", "request_size": 9437283}
+C: DATA     MORE   <the request's map, encoded: 9437283 bytes in frames of at most max_frame>
+C: END             {"size": 9437283, "sha256": <32 bytes>}
+S: RESPONSE MORE   {"response_size": 5243021}
+S: DATA     MORE   <the answer's map, encoded>
+S: END             {"size": 5243021, "sha256": <32 bytes>}
+```
+
+* **A request** larger than `max_frame` goes this way to a server whose
+  WELCOME gives `max_message`, the largest it takes. The head is
+  `{"op", "request_size"}`: the operation and the size of the encoded
+  map. The server checks the operation, the permission, the size and the
+  memory it needs before the first byte (`payload_too_large` over
+  `max_message`, `out_of_memory` beyond the memory available, as an ERROR
+  that ends the stream, §8.1), checks END as for an upload
+  (`integrity_error`), and then takes the map as a REQUEST of its own:
+  the same rules (§4.2: many numbers still travel as a `bin`), its `"op"`
+  the head's (`bad_request` otherwise). An operation that takes a file
+  (§8.1) has a stream of its own and cannot be sent this way
+  (`bad_request`).
+* **An answer** larger than `max_frame_out` comes this way to a client
+  that gave `max_message` in HELLO, up to WELCOME's `max_message_out`:
+  RESPONSE `MORE` with `{"response_size"}`, the encoded map in DATA
+  frames, END; the client checks END and reads the map as the RESPONSE.
+  A larger answer, or one to a client that gave no `max_message`, is
+  `payload_too_large`. The head of a download or a subscription, an
+  EVENT and an ERROR always fit a frame.
+
+With a server that does not announce the capability, a client keeps its
+requests within a frame, as in 1.0.
 
 ## 9. Events
 
@@ -1449,14 +1498,13 @@ postpones that, up to the setting `max_keep_alive_minutes` (§12.9; more is
 `outputs` is `shape[0]` samples × `shape[1]` outputs as `float32`
 (§4.4); `predicted` the index of each sample's largest output; `classes`
 the class names when the data has them (else nil); `targets` (`bin (f32)`
-of the same shape, or nil) the dataset sample's target. How many samples a
-request takes is set by the frames: the request must fit the
-server's `max_frame` (N × inputs × 4 bytes as `bin (f32)`, plus the map)
-and the answer the client's `max_frame_out` (N × outputs × 4 bytes, plus
-`predicted`); the reference server also stops at 100 000. A 4 MiB frame
-takes about 260 rows of 4,000 inputs. A client splits more rows into
-several requests (the reference program does), or uploads them as a
-dataset for `jobs.predict`.
+of the same shape, or nil) the dataset sample's target. A request of N
+samples takes N × inputs × 4 bytes as `bin (f32)`, plus the map, and its
+answer N × outputs × 4 bytes, plus `predicted`; the reference server
+stops at 100 000 samples. A 4 MiB frame takes about 260 rows of 4,000
+inputs. A client splits more rows into requests that fit a frame (the
+reference program does), or uploads them as a dataset for `jobs.predict`;
+a sample, or its answer, larger than a frame travels as a stream (§8.3).
 
 **`models.test`** (`read`): `name`, `dataset` (required), `limit` (int),
 `header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?.
@@ -1626,10 +1674,14 @@ mode, nothing changed: `{"checked", "failures", "kinks", "max_abs_error",
 **Views computed where the model is** (capability `trace-views`): with
 `view` (a map), `models.trace` and `models.step` make the pass the program
 makes for a model of its own and answer what its views print, not the
-events: `x` and `t` (each `{"shape": [int], "data": bin f32}`) are the
-program's sample and target (a text model: the ids `[1, T]` and the next
-ones one-hot `[1, T, V]`), `args` the training options as for
-`models.step`; `view`: `ascii`, `legend`, `full` (bools), `max_rows`,
+events: `x` and `t` (each `{"shape": [int], "data": bin (f32)}`) are the
+program's sample and target, `args` the training options as for
+`models.step`. `t` may give classes instead, `{"shape": [int], "ids": bin
+(i32)}`: one class per element of `shape`, the target one-hot over the
+model's outputs (`shape` + `[outputs]`), all zero where the id is −1. A
+text model's sample is its ids `[1, T]` and its target the next ones as
+classes `[1, T]` (one-hot, a vocabulary of 49 152 would take 192 KiB a
+position). `view`: `ascii`, `legend`, `full` (bools), `max_rows`,
 `max_terms`, `at` ([c, y, x], a convolution's position), `unit`, `layer`
 (an index), `pos`, `head` (from 0; -1 or absent: the view picks),
 `attn_n` (the attention layer from 1). The answer is a download (§8.2)
@@ -1638,12 +1690,13 @@ whose head has `loss`, `step`, `format: "text"`, `size` and `device`
 UTF-8, each ending in a newline: the library's (`nmz_explain_trace`), so
 the lines are the program's for the same pass. A text model's view adds a
 pass of the last step's loss alone (how far its gradient reaches) before
-the pass itself. **`models.survival`** (`read`): `ids` (a text model's
-ids, at least 3) and `layer`? (the recurrent layer from 1, default 1) →
-`{"kind": "rnn"|"lstm"|"gru"|"gpt", "layer", "steps", "units", "loss",
-"h", "c", "gate_prod", "x": [float] or nil, "n_keep": [int] or nil,
-"device"}`: how much of the last prediction's loss gradient reaches each
-step (`nmz_net_survival`), the numbers the program's `compare` prints.
+the pass itself. **`models.survival`** (`read`): `ids` (`bin (i32)`, a
+text model's ids, at least 3) and `layer`? (the recurrent layer from 1,
+default 1) → `{"kind": "rnn"|"lstm"|"gru"|"gpt", "layer", "steps",
+"units", "loss", "h", "c", "gate_prod", "x": bin (f64) or nil, "n_keep":
+bin (i32) or nil, "device"}`, one number per step in each: how much of the
+last prediction's loss gradient reaches each step (`nmz_net_survival`),
+the numbers the program's `compare` prints.
 Both need `[trace] enabled`.
 
 **`models.gates`** and **`models.attention`** (`read`; capability
@@ -1992,9 +2045,12 @@ until `jobs.delete` (`keep_finished_hours` 0).
 
 * Frames over `max_frame` (GREETING, WELCOME): `frame_too_large`, and the
   connection closes.
-* A REQUEST's payload is a frame: at most `max_frame` bytes, so a request
-  of more numbers than that goes as `bin (f32)` in several requests, or as
-  a dataset; `models.predict` takes as many samples as fit (§12.5).
+* A REQUEST's payload is a frame: at most `max_frame` bytes. A larger
+  request travels as a stream of at most `max_message` bytes, and an
+  answer larger than `max_frame_out` as one of at most `max_message_out`
+  (capability `large-messages`, §8.3); a larger one, or one to a peer
+  without the capability, is `payload_too_large` — ask for less. Many
+  rows go in several requests or as a dataset (§12.5).
 * The storage quota is the only limit on what is stored (§12.9
   `quota_mb`, a user's and a project's): an upload (its `size`, or what a
   resumed one still sends) that does not fit is `quota_exceeded` before
@@ -2009,9 +2065,7 @@ until `jobs.delete` (`keep_finished_hours` 0).
   memory on Windows, the GPU's free memory): one that does not fit is
   `out_of_memory`, saying what it needs and what is available, and an
   absurd description is refused as too large, never wrapped.
-  `server.info`'s `limits` give `memory_available_mb`. An answer that
-  would not fit in one frame for the client (`max_frame_out`):
-  `payload_too_large` — ask for less.
+  `server.info`'s `limits` give `memory_available_mb`.
 * Other limits per user and per project are settings (§12.9): more epochs
   than `max_epochs`.
 * `epochs` above `max_epochs`: `invalid_argument`.
@@ -2096,6 +2150,7 @@ name optional parts; in protocol 1 so far:
 | `job-tags` | `tags` (at most 4 names) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |
 | `text-rows` | a text model trains on, and builds its vocabulary from, a `csv` dataset of input,output rows (§12.3) |
+| `large-messages` | a request larger than `max_frame` and an answer larger than `max_frame_out` as a stream of the encoded map; HELLO's `max_message`, WELCOME's `max_message` and `max_message_out` (§5.2, §5.3, §8.3) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
 | `api-tokens` | `tokens.*` (§12.7) |
@@ -2104,7 +2159,8 @@ A server with a tokens file has every one but the last three and the one
 project `"default"`; a server with accounts has all of them. Some follow
 the server's configuration: `trace` (traces enabled), `server-paths`
 (directories to register from), `queue-hold` (`max_held` above 0) and
-`upload-zstd` (a zstd window above 0) on the reference server. A client
+`upload-zstd` (a zstd window above 0) and `large-messages`
+(`max_message_mb` above 0) on the reference server. A client
 checks the capability before it sends an argument a server may not know:
 an older server would ignore it, or refuse the operation.
 

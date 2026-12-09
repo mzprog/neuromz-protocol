@@ -163,6 +163,15 @@ Contents:
   are added (`paging`).
 - **A predict request is limited by the frames** (`max_frame` in, `max_frame_out` out), and clients
   split rows by them: a fixed count fails wide models (with 4 000 inputs, 262 rows fill 4 MiB).
+- **A request or answer larger than a frame is a stream of its map (1.1, §8.3)**, not a new
+  encoding: the server checks the head (op, permission, size, memory) before the first byte and then
+  decodes the map with the payload's usual limits, so every operation takes any size at once and a
+  server that does not announce `large-messages` sees nothing new. The two alternatives were worse:
+  per-operation pieces (a text in chunks, rows in parts) would have had to be designed and tested for
+  each operation, and a larger `max_frame` would hold every connection's reader for the whole message
+  and make every frame's limit that large. Values that grow with the input also travel compactly:
+  ids as `bin (i32)` (a view's target as classes instead of one-hot rows: 4 bytes a position instead
+  of 4 × the vocabulary), numbers as `bin (f32)` or `bin (f64)`.
 
 ## Connections that fail
 

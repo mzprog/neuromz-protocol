@@ -31,6 +31,7 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     c->ping_ms = 2000;
     c->lost_ms = 10000;
     c->send_stall_ms = 10000;
+    c->max_message_in = NMZP_MAX_MESSAGE;
     c->sock = NMZP_NO_SOCKET;
     nmzp_buf_init(&c->rx);
 }
@@ -398,6 +399,8 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         nmzp_mw_kstr(&w, "user", c->login);
     }
     if (c->max_frame_in >= (int)NMZP_MIN_FRAME) nmzp_mw_kint(&w, "max_frame", c->max_frame_in);
+    if (c->max_message_in > 0 && c->max_message_in <= INT64_MAX && nmzp_client_has(c, "large-messages"))
+        nmzp_mw_kint(&w, "max_message", (long long)c->max_message_in);
     nmzp_mw_end_map(&w);
     if (nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_HELLO, 0, 0, hello.data, hello.len)) {
         snprintf(msg, sizeof msg, "%s", c->err[0] ? c->err : "cannot send the hello");
@@ -497,7 +500,9 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     c->max_frame_out = c->max_frame;
     if (nmzp_get_int(wv, "max_frame_out", &v) && v >= (long long)NMZP_MIN_FRAME && v <= 0xffffffffLL)
         c->max_frame_out = (uint32_t)v;
-    c->max_inflight = nmzp_get_int(wv, "max_inflight", &v) && v > 0 ? (uint32_t)v : 1;
+    c->max_message = nmzp_get_int(wv, "max_message", &v) && v > (long long)c->max_frame ? (uint64_t)v : 0;
+    c->max_message_out = nmzp_get_int(wv, "max_message_out", &v) && v > (long long)c->max_frame_out ? (uint64_t)v : 0;
+    c->max_inflight =nmzp_get_int(wv, "max_inflight", &v) && v > 0 ? (uint32_t)v : 1;
     c->idle_timeout = nmzp_get_int(wv, "idle_timeout", &v) && v > 0 ? (uint32_t)v : 0;
     c->connected = 1;
     c->err[0] = '\0';
@@ -548,61 +553,14 @@ static int next_of(nmzp_client *c, uint32_t id, nmzp_frame *f, int timeout_ms, n
     }
 }
 
-static int send_request(nmzp_client *c, const nmzp_buf *req, int flags, uint32_t *id, nmzp_error *e) {
-    if (ready(c, e)) return -1;
-    if (req->len > c->max_frame) {
-        set_err(c, e, "the request is larger than the server's max_frame");
-        e->code = NMZP_E_PAYLOAD_TOO_LARGE;
-        snprintf(e->name, sizeof e->name, "payload_too_large");
-        return 1;
+/* after ABORT: read until the request's last frame */
+static int drain(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_error *e) {
+    for (;;) {
+        int r = next_of(c, id, f, c->timeout_ms, e);
+        if (r != 1) return r;
+        if (!(f->h.flags & NMZP_MORE)) return 1;
     }
-    *id = nmzp_client_id(c);
-    if (nmzp_client_send(c, NMZP_REQUEST, flags, *id, req->data, req->len)) return broken(c, e, c->err);
-    return 0;
 }
-
-/* a RESPONSE payload decoded into *out */
-static int response(nmzp_client *c, const nmzp_frame *f, nmzp_val **out, nmzp_error *e) {
-    char err[200];
-    nmzp_val *v = nmzp_decode(f->payload.data, f->payload.len, err, sizeof err);
-    if (!v) {
-        char msg[300];
-        snprintf(msg, sizeof msg, "the server's answer cannot be read: %s", err);
-        return broken(c, e, msg);
-    }
-    if (out) *out = v;
-    else nmzp_val_free(v);
-    return 0;
-}
-
-int nmzp_call(nmzp_client *c, const nmzp_buf *req, nmzp_val **out, nmzp_error *e) {
-    nmzp_frame f;
-    uint32_t id;
-    int r;
-    nmzp_error tmp;
-    if (!e) e = &tmp;
-    memset(e, 0, sizeof *e);
-    if (out) *out = NULL;
-    if ((r = send_request(c, req, 0, &id, e)) != 0) return r;
-    nmzp_frame_init(&f);
-    r = next_of(c, id, &f, c->timeout_ms, e);
-    if (r == 1) {
-        if (f.h.type == NMZP_ERROR) {
-            read_error(&f.payload, e);
-            r = 1;
-        } else if (f.h.type == NMZP_RESPONSE && !(f.h.flags & NMZP_MORE)) {
-            r = response(c, &f, out, e);
-        } else {
-            r = broken(c, e, "the server answered a plain request with a stream");
-        }
-    } else if (r == 0) {
-        r = 1; /* the server's ERROR about the connection, in e */
-    }
-    nmzp_frame_free(&f);
-    return r;
-}
-
-/* ------------------------------------------------------------ uploads */
 
 typedef struct mem_src {
     const unsigned char *p;
@@ -618,6 +576,268 @@ static long mem_read(void *user, void *buf, size_t max) {
     return (long)k;
 }
 
+/* a stream out (§8): `size` bytes from rd(user) in DATA frames of at most max_frame, then END with their size and
+ * SHA-256. The server may refuse it before its end (too large, forbidden): sending stops. 0 = sent, 1 = refused or
+ * the source gave up (*e), -1 = broken */
+static int send_stream(nmzp_client *c, uint32_t id, uint64_t size, nmzp_read_fn rd, void *user, nmzp_frame *f,
+                       nmzp_error *e) {
+    size_t csize = c->max_frame < CHUNK ? c->max_frame : CHUNK;
+    char *chunk = malloc(csize);
+    nmzp_sha256 sh;
+    unsigned char digest[32];
+    nmzp_buf end;
+    nmzp_mw w;
+    uint64_t sent = 0;
+    int r;
+    if (!chunk) return broken(c, e, "out of memory");
+    nmzp_sha256_init(&sh);
+    while (sent < size) {
+        size_t want = size - sent < csize ? (size_t)(size - sent) : csize;
+        long k = rd(user, chunk, want);
+        if (k <= 0) { /* the source gave up: abort the upload */
+            free(chunk);
+            nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
+            r = next_of(c, id, f, c->timeout_ms, e);
+            set_err(c, NULL, "reading the file to upload failed");
+            if (r < 0) return -1;
+            e->code = NMZP_E_CANCELLED;
+            snprintf(e->name, sizeof e->name, "cancelled");
+            snprintf(e->message, sizeof e->message, "reading the file to upload failed");
+            return 1;
+        }
+        nmzp_sha256_update(&sh, chunk, (size_t)k);
+        if (nmzp_client_send(c, NMZP_DATA, NMZP_MORE, id, chunk, (size_t)k)) {
+            free(chunk);
+            return broken(c, e, c->err);
+        }
+        sent += (uint64_t)k;
+        { /* an early refusal (too large, forbidden): stop sending */
+            int q = nmzp_client_recv(c, f, 0);
+            if (q < 0) {
+                free(chunk);
+                return broken(c, e, c->err);
+            }
+            if (q == 1 && f->h.type == NMZP_ERROR && (f->h.id == id || f->h.id == 0)) {
+                read_error(&f->payload, e);
+                if (f->h.id == 0) nmzp_client_close(c);
+                free(chunk);
+                return 1;
+            }
+        }
+    }
+    free(chunk);
+    nmzp_sha256_final(&sh, digest);
+    nmzp_buf_init(&end);
+    nmzp_mw_init(&w, &end);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "size", (long long)size);
+    nmzp_mw_kbin(&w, "sha256", digest, 32);
+    nmzp_mw_end_map(&w);
+    r = nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_END, 0, id, end.data, end.len);
+    nmzp_buf_free(&end);
+    return r ? broken(c, e, c->err[0] ? c->err : "out of memory") : 0;
+}
+
+/* a stream in (§8): its DATA frames to wr(user) (non-zero: stop, ABORT) and its END, whose size and SHA-256 are
+ * checked. what: "the download", for the messages. 0 = whole (*end: END's map, if end), 1 = an ERROR, a stop or a
+ * mismatch (*e), -1 = broken */
+static int read_stream(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_write_fn wr, void *user, nmzp_val **end,
+                       const char *what, nmzp_error *e) {
+    nmzp_sha256 sh;
+    uint64_t got = 0;
+    char msg[100];
+    nmzp_sha256_init(&sh);
+    for (;;) {
+        int r = next_of(c, id, f, c->timeout_ms, e);
+        if (r != 1) return r == 0 ? 1 : r;
+        if (f->h.type == NMZP_ERROR) {
+            read_error(&f->payload, e);
+            return 1;
+        }
+        if (f->h.type == NMZP_DATA) {
+            nmzp_sha256_update(&sh, f->payload.data, f->payload.len);
+            got += f->payload.len;
+            if (wr && wr(user, f->payload.data, f->payload.len)) { /* the caller stops: ABORT */
+                nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
+                r = drain(c, id, f, e);
+                e->code = NMZP_E_CANCELLED;
+                snprintf(e->name, sizeof e->name, "cancelled");
+                snprintf(e->message, sizeof e->message, "%s was stopped (writing it failed)", what);
+                return r < 0 ? r : 1;
+            }
+            continue;
+        }
+        if (f->h.type == NMZP_END) {
+            nmzp_val *v = nmzp_decode(f->payload.data, f->payload.len, NULL, 0);
+            long long size = -1;
+            size_t hn = 0;
+            const unsigned char *hash = nmzp_bin(nmzp_get(v, "sha256"), &hn);
+            unsigned char digest[32];
+            nmzp_sha256_final(&sh, digest);
+            nmzp_get_int(v, "size", &size);
+            if (size < 0 || (uint64_t)size != got || !hash || hn != 32 || memcmp(hash, digest, 32)) {
+                nmzp_val_free(v);
+                e->code = NMZP_E_INTEGRITY;
+                snprintf(e->name, sizeof e->name, "integrity_error");
+                snprintf(e->message, sizeof e->message,
+                         "%s does not match its END (%llu bytes received, %lld announced, or another SHA-256)", what,
+                         (unsigned long long)got, size);
+                return 1;
+            }
+            if (end) *end = v; /* the caller's */
+            else nmzp_val_free(v);
+            return 0;
+        }
+        snprintf(msg, sizeof msg, "an unexpected frame in %s", what);
+        return broken(c, e, msg);
+    }
+}
+
+/* an answer's map decoded into *out (NULL: dropped) */
+static int decode_answer(nmzp_client *c, const void *p, size_t n, nmzp_val **out, nmzp_error *e) {
+    char err[200];
+    nmzp_val *v = nmzp_decode(p, n, err, sizeof err);
+    if (!v) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "the server's answer cannot be read: %s", err);
+        return broken(c, e, msg);
+    }
+    if (out) *out = v;
+    else nmzp_val_free(v);
+    return 0;
+}
+
+/* a RESPONSE payload decoded into *out */
+static int response(nmzp_client *c, const nmzp_frame *f, nmzp_val **out, nmzp_error *e) {
+    return decode_answer(c, f->payload.data, f->payload.len, out, e);
+}
+
+typedef struct body_sink { /* an answer's map as it arrives (§8.3): at most its response_size */
+    nmzp_buf b;
+    size_t max;
+    int over;
+} body_sink;
+
+static int to_body(void *user, const void *p, size_t n) {
+    body_sink *s = (body_sink *)user;
+    if (n > s->max - s->b.len) return s->over = 1, -1;
+    return nmzp_buf_add(&s->b, p, n);
+}
+
+/* an answer larger than a frame (§8.3): f holds its head, RESPONSE MORE {"response_size"}; the map follows in DATA
+ * frames and END */
+static int large_answer(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_val **out, nmzp_error *e) {
+    nmzp_val *h = nmzp_decode(f->payload.data, f->payload.len, NULL, 0);
+    long long size = -1;
+    body_sink s;
+    int r;
+    nmzp_get_int(h, "response_size", &size);
+    nmzp_val_free(h);
+    if (size < 0 || (uint64_t)size > c->max_message_in || (uint64_t)size > (uint64_t)SIZE_MAX)
+        return broken(c, e, "the server's answer as a stream has no response_size within this client's max_message");
+    memset(&s, 0, sizeof s);
+    nmzp_buf_init(&s.b);
+    s.max = (size_t)size;
+    r = read_stream(c, id, f, to_body, &s, NULL, "the answer", e);
+    if (r == 0 && s.b.len != s.max) r = 1, s.over = 1;
+    if (r == 1 && s.over) {
+        e->code = NMZP_E_INTEGRITY;
+        snprintf(e->name, sizeof e->name, "integrity_error");
+        snprintf(e->message, sizeof e->message, "the answer is not of its response_size (%lld bytes)", size);
+    }
+    if (r == 0) r = decode_answer(c, s.b.data, s.b.len, out, e);
+    nmzp_buf_free(&s.b);
+    return r;
+}
+
+/* the answer to a request (§7.2): RESPONSE, or one larger than a frame as a stream (§8.3). 0 = *out, 1 = ERROR
+ * (*e), -1 = broken */
+static int answer(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_val **out, nmzp_error *e) {
+    int r = next_of(c, id, f, c->timeout_ms, e);
+    if (r != 1) return r == 0 ? 1 : r; /* 0: the server's ERROR about the connection, in e */
+    if (f->h.type == NMZP_ERROR) {
+        read_error(&f->payload, e);
+        return 1;
+    }
+    if (f->h.type != NMZP_RESPONSE) return broken(c, e, "an unexpected frame where the answer was due");
+    if (!(f->h.flags & NMZP_MORE)) return response(c, f, out, e);
+    if (c->max_message_out > 0) return large_answer(c, id, f, out, e);
+    return broken(c, e, "the server answered a plain request with a stream");
+}
+
+static int too_large(nmzp_client *c, nmzp_error *e, const char *msg) {
+    set_err(c, e, msg);
+    e->code = NMZP_E_PAYLOAD_TOO_LARGE;
+    snprintf(e->name, sizeof e->name, "payload_too_large");
+    return 1;
+}
+
+/* a request out (flags: MORE, an upload's head): in one frame, or a larger one as a stream of its map to a server
+ * with large-messages (§8.3). 0 = sent (*id), 1 = refused (*e: too large, or the server's early ERROR), -1 = broken */
+static int send_request(nmzp_client *c, const nmzp_buf *req, int flags, uint32_t *id, nmzp_error *e) {
+    nmzp_frame f;
+    nmzp_buf head;
+    nmzp_mw w;
+    nmzp_val *v;
+    mem_src m;
+    char err[200], msg[300];
+    int r;
+    if (ready(c, e)) return -1;
+    if (req->len <= c->max_frame) {
+        *id = nmzp_client_id(c);
+        if (nmzp_client_send(c, NMZP_REQUEST, flags, *id, req->data, req->len)) return broken(c, e, c->err);
+        return 0;
+    }
+    if (flags || req->len > c->max_message) { /* an upload's head is a frame (§8.1) */
+        snprintf(msg, sizeof msg, "the request (%lu bytes) is larger than the server takes (%s %llu bytes)",
+                 (unsigned long)req->len, flags || !c->max_message ? "max_frame" : "max_message",
+                 (unsigned long long)(flags || !c->max_message ? c->max_frame : c->max_message));
+        return too_large(c, e, msg);
+    }
+    if (!(v = nmzp_decode(req->data, req->len, err, sizeof err)) || !nmzp_get_str(v, "op")) {
+        snprintf(msg, sizeof msg, "the request cannot be sent: %s", v ? "it has no \"op\"" : err);
+        nmzp_val_free(v);
+        set_err(c, e, msg);
+        e->code = NMZP_E_BAD_REQUEST;
+        snprintf(e->name, sizeof e->name, "bad_request");
+        return 1;
+    }
+    nmzp_buf_init(&head); /* the head: the operation and the map's size; then the map */
+    nmzp_mw_init(&w, &head);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "op", nmzp_get_str(v, "op"));
+    nmzp_mw_kint(&w, "request_size", (long long)req->len);
+    nmzp_mw_end_map(&w);
+    nmzp_val_free(v);
+    *id = nmzp_client_id(c);
+    r = nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_REQUEST, NMZP_MORE, *id, head.data, head.len);
+    nmzp_buf_free(&head);
+    if (r) return broken(c, e, c->err[0] ? c->err : "out of memory");
+    m.p = (const unsigned char *)req->data;
+    m.left = req->len;
+    nmzp_frame_init(&f);
+    r = send_stream(c, *id, req->len, mem_read, &m, &f, e);
+    nmzp_frame_free(&f);
+    return r;
+}
+
+int nmzp_call(nmzp_client *c, const nmzp_buf *req, nmzp_val **out, nmzp_error *e) {
+    nmzp_frame f;
+    uint32_t id;
+    int r;
+    nmzp_error tmp;
+    if (!e) e = &tmp;
+    memset(e, 0, sizeof *e);
+    if (out) *out = NULL;
+    if ((r = send_request(c, req, 0, &id, e)) != 0) return r;
+    nmzp_frame_init(&f);
+    r = answer(c, id, &f, out, e);
+    nmzp_frame_free(&f);
+    return r;
+}
+
+/* ------------------------------------------------------------ uploads */
+
 int nmzp_call_upload_mem(nmzp_client *c, const nmzp_buf *req, const void *data, size_t n, nmzp_val **out, nmzp_error *e) {
     mem_src m;
     m.p = (const unsigned char *)data;
@@ -628,95 +848,16 @@ int nmzp_call_upload_mem(nmzp_client *c, const nmzp_buf *req, const void *data, 
 int nmzp_call_upload(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_read_fn rd, void *user, nmzp_val **out,
                      nmzp_error *e) {
     nmzp_frame f;
-    nmzp_sha256 sh;
-    unsigned char digest[32];
-    nmzp_buf end;
-    nmzp_mw w;
-    char *chunk = NULL;
     uint32_t id;
-    uint64_t sent = 0;
-    size_t csize;
     int r;
     nmzp_error tmp;
     if (!e) e = &tmp;
     memset(e, 0, sizeof *e);
     if (out) *out = NULL;
     if ((r = send_request(c, req, NMZP_MORE, &id, e)) != 0) return r;
-    csize = c->max_frame < CHUNK ? c->max_frame : CHUNK;
     nmzp_frame_init(&f);
-    nmzp_buf_init(&end);
-    nmzp_sha256_init(&sh);
-    if (!(chunk = malloc(csize))) {
-        r = broken(c, e, "out of memory");
-        goto done;
-    }
-    while (sent < size) {
-        size_t want = size - sent < csize ? (size_t)(size - sent) : csize;
-        long k = rd(user, chunk, want);
-        if (k <= 0) { /* the source gave up: abort the upload */
-            nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
-            r = next_of(c, id, &f, c->timeout_ms, e);
-            if (r == 1 && f.h.type == NMZP_ERROR) read_error(&f.payload, e);
-            set_err(c, NULL, "reading the file to upload failed");
-            if (r == 1) {
-                e->code = NMZP_E_CANCELLED;
-                snprintf(e->name, sizeof e->name, "cancelled");
-                snprintf(e->message, sizeof e->message, "reading the file to upload failed");
-                r = 1;
-            }
-            goto done;
-        }
-        nmzp_sha256_update(&sh, chunk, (size_t)k);
-        if (nmzp_client_send(c, NMZP_DATA, NMZP_MORE, id, chunk, (size_t)k)) {
-            r = broken(c, e, c->err);
-            goto done;
-        }
-        sent += (uint64_t)k;
-        { /* an early refusal (too large, forbidden): stop sending */
-            int q = nmzp_client_recv(c, &f, 0);
-            if (q < 0) {
-                r = broken(c, e, c->err);
-                goto done;
-            }
-            if (q == 1 && f.h.id == id && f.h.type == NMZP_ERROR) {
-                read_error(&f.payload, e);
-                r = 1;
-                goto done;
-            }
-            if (q == 1 && f.h.id == 0 && f.h.type == NMZP_ERROR) {
-                read_error(&f.payload, e);
-                nmzp_client_close(c);
-                r = 1;
-                goto done;
-            }
-        }
-    }
-    nmzp_sha256_final(&sh, digest);
-    nmzp_mw_init(&w, &end);
-    nmzp_mw_map(&w);
-    nmzp_mw_kint(&w, "size", (long long)size);
-    nmzp_mw_kbin(&w, "sha256", digest, 32);
-    nmzp_mw_end_map(&w);
-    if (nmzp_client_send(c, NMZP_END, 0, id, end.data, end.len)) {
-        r = broken(c, e, c->err);
-        goto done;
-    }
-    r = next_of(c, id, &f, c->timeout_ms, e);
-    if (r == 1) {
-        if (f.h.type == NMZP_ERROR) {
-            read_error(&f.payload, e);
-            r = 1;
-        } else if (f.h.type == NMZP_RESPONSE && !(f.h.flags & NMZP_MORE)) {
-            r = response(c, &f, out, e);
-        } else {
-            r = broken(c, e, "an unexpected frame after an upload");
-        }
-    } else if (r == 0) {
-        r = 1;
-    }
-done:
-    free(chunk);
-    nmzp_buf_free(&end);
+    r = send_stream(c, id, size, rd, user, &f, e);
+    if (r == 0) r = answer(c, id, &f, out, e);
     nmzp_frame_free(&f);
     return r;
 }
@@ -823,19 +964,7 @@ int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, i
         r = broken(c, e, c->err);
         goto done;
     }
-    r = next_of(c, id, &f, c->timeout_ms, e);
-    if (r == 1) {
-        if (f.h.type == NMZP_ERROR) {
-            read_error(&f.payload, e);
-            r = 1;
-        } else if (f.h.type == NMZP_RESPONSE && !(f.h.flags & NMZP_MORE)) {
-            r = response(c, &f, out, e);
-        } else {
-            r = broken(c, e, "an unexpected frame after an upload");
-        }
-    } else if (r == 0) {
-        r = 1;
-    }
+    r = answer(c, id, &f, out, e);
 done:
     nmzp_zenc_free(enc);
     free(chunk);
@@ -849,15 +978,6 @@ done:
 
 int nmzp_write_to_buf(void *user, const void *p, size_t n) { return nmzp_buf_add((nmzp_buf *)user, p, n); }
 
-/* after ABORT: read until the request's last frame */
-static int drain(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_error *e) {
-    for (;;) {
-        int r = next_of(c, id, f, c->timeout_ms, e);
-        if (r != 1) return r;
-        if (!(f->h.flags & NMZP_MORE)) return 1;
-    }
-}
-
 int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn wr, void *user,
                        nmzp_error *e) {
     return nmzp_call_download_end(c, req, head, wr, user, NULL, e);
@@ -866,8 +986,6 @@ int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmz
 int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn wr, void *user,
                            nmzp_val **end, nmzp_error *e) {
     nmzp_frame f;
-    nmzp_sha256 sh;
-    uint64_t got = 0;
     uint32_t id;
     int r;
     nmzp_error tmp;
@@ -877,74 +995,16 @@ int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head,
     if (end) *end = NULL;
     if ((r = send_request(c, req, 0, &id, e)) != 0) return r;
     nmzp_frame_init(&f);
-    nmzp_sha256_init(&sh);
     r = next_of(c, id, &f, c->timeout_ms, e);
     if (r != 1) {
-        nmzp_frame_free(&f);
-        return r == 0 ? 1 : r;
-    }
-    if (f.h.type == NMZP_ERROR) {
+        r = r == 0 ? 1 : r;
+    } else if (f.h.type == NMZP_ERROR) {
         read_error(&f.payload, e);
-        nmzp_frame_free(&f);
-        return 1;
-    }
-    if (f.h.type != NMZP_RESPONSE || !(f.h.flags & NMZP_MORE)) {
-        nmzp_frame_free(&f);
-        return broken(c, e, "the server answered a download without a stream");
-    }
-    if ((r = response(c, &f, head, e)) != 0) {
-        nmzp_frame_free(&f);
-        return r;
-    }
-    for (;;) {
-        r = next_of(c, id, &f, c->timeout_ms, e);
-        if (r != 1) {
-            r = r == 0 ? 1 : r;
-            break;
-        }
-        if (f.h.type == NMZP_ERROR) {
-            read_error(&f.payload, e);
-            r = 1;
-            break;
-        }
-        if (f.h.type == NMZP_DATA) {
-            nmzp_sha256_update(&sh, f.payload.data, f.payload.len);
-            got += f.payload.len;
-            if (wr && wr(user, f.payload.data, f.payload.len)) { /* the caller stops: ABORT */
-                nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
-                r = drain(c, id, &f, e);
-                e->code = NMZP_E_CANCELLED;
-                snprintf(e->name, sizeof e->name, "cancelled");
-                snprintf(e->message, sizeof e->message, "the download was stopped (writing it failed)");
-                r = r < 0 ? r : 1;
-                break;
-            }
-            continue;
-        }
-        if (f.h.type == NMZP_END) {
-            nmzp_val *v = nmzp_decode(f.payload.data, f.payload.len, NULL, 0);
-            long long size = -1;
-            size_t hn = 0;
-            const unsigned char *hash = nmzp_bin(nmzp_get(v, "sha256"), &hn);
-            unsigned char digest[32];
-            nmzp_sha256_final(&sh, digest);
-            nmzp_get_int(v, "size", &size);
-            if (size < 0 || (uint64_t)size != got || !hash || hn != 32 || memcmp(hash, digest, 32)) {
-                e->code = NMZP_E_INTEGRITY;
-                snprintf(e->name, sizeof e->name, "integrity_error");
-                snprintf(e->message, sizeof e->message,
-                         "the download does not match its END (%llu bytes received, %lld announced, or another SHA-256)",
-                         (unsigned long long)got, size);
-                r = 1;
-            } else {
-                r = 0;
-            }
-            if (r == 0 && end) *end = v; /* the caller's */
-            else nmzp_val_free(v);
-            break;
-        }
-        r = broken(c, e, "an unexpected frame in a download");
-        break;
+        r = 1;
+    } else if (f.h.type != NMZP_RESPONSE || !(f.h.flags & NMZP_MORE)) {
+        r = broken(c, e, "the server answered a download without a stream");
+    } else if ((r = response(c, &f, head, e)) == 0) {
+        r = read_stream(c, id, &f, wr, user, end, "the download", e);
     }
     if (r != 0 && head) {
         nmzp_val_free(*head);

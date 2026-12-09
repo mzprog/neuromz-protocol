@@ -133,6 +133,8 @@ void nmzp_mw_bool(nmzp_mw *w, int v);
 void nmzp_mw_nil(nmzp_mw *w);
 void nmzp_mw_bin(nmzp_mw *w, const void *p, size_t n);
 void nmzp_mw_f32(nmzp_mw *w, const float *v, size_t n); /* a bin of little-endian float32 (§4.4) */
+void nmzp_mw_f64(nmzp_mw *w, const double *v, size_t n); /* ... of float64 */
+void nmzp_mw_i32(nmzp_mw *w, const int32_t *v, size_t n); /* ... of int32 */
 void nmzp_mw_raw(nmzp_mw *w, const void *encoded, size_t n); /* one value, already encoded */
 void nmzp_mw_kstr(nmzp_mw *w, const char *k, const char *s);
 void nmzp_mw_kint(nmzp_mw *w, const char *k, long long v);
@@ -150,6 +152,11 @@ void nmzp_mw_val(nmzp_mw *w, const nmzp_val *v);
 /* float32 values from a bin (§4.4): n = len / 4 values into out */
 void nmzp_f32_read(const void *bin, size_t n_values, float *out);
 void nmzp_f32_write(const float *v, size_t n_values, void *out);
+/* the same of float64 (n = len / 8) and int32 (n = len / 4) */
+void nmzp_f64_read(const void *bin, size_t n_values, double *out);
+void nmzp_f64_write(const double *v, size_t n_values, void *out);
+void nmzp_i32_read(const void *bin, size_t n_values, int32_t *out);
+void nmzp_i32_write(const int32_t *v, size_t n_values, void *out);
 
 /* Valid UTF-8 (no overlong forms, no surrogates, at most U+10FFFF): 1 */
 int nmzp_utf8_valid(const char *s, size_t n);
@@ -159,6 +166,7 @@ int nmzp_utf8_valid(const char *s, size_t n);
 #define NMZP_FRAME_HEADER 12
 #define NMZP_HANDSHAKE_MAX 65536u /* frame payloads before WELCOME */
 #define NMZP_MIN_FRAME 65536u     /* the smallest max_frame a peer may announce */
+#define NMZP_MAX_MESSAGE (1ull << 30) /* the reference client's limit for an answer as a stream (§8.3): 1 GiB */
 #define NMZP_MORE 0x01
 
 enum {
@@ -369,6 +377,8 @@ typedef struct nmzp_client {
     int connect_timeout_ms; /* making the TCP connection (default 10000; 0 = timeout_ms) */
     int allow_no_auth; /* accept a server without authentication though a token is set */
     int max_frame_in;  /* announced in HELLO (0: the server's) */
+    uint64_t max_message_in; /* the largest answer taken as a stream (§8.3), announced in HELLO to a server with
+                                large-messages (default NMZP_MAX_MESSAGE; 0 = none) */
     int ping_ms;       /* §10 heartbeat: PING after this much silence while waiting (default 2000; 0 = off) */
     int lost_ms;       /* ... and the connection is lost after this much (default 10000) */
     int send_stall_ms; /* sending that makes no progress for this long, while nothing comes from the server
@@ -386,6 +396,8 @@ typedef struct nmzp_client {
     int heartbeat_s;        /* WELCOME's "heartbeat_s" (0: the server did not say) */
     uint32_t max_frame;     /* the limit for what we send */
     uint32_t max_frame_out; /* the limit the server keeps to */
+    uint64_t max_message;     /* a larger request goes as a stream of at most this (§8.3; 0: the server takes none) */
+    uint64_t max_message_out; /* ... and a larger answer comes as one of at most this (0: none) */
     uint32_t max_inflight, idle_timeout;
     int server_auth; /* 1 = hmac-sha256, 0 = none */
     /* state */

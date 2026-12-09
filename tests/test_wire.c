@@ -173,6 +173,22 @@ static void test_mpack_write(void) {
         nmzp_f32_read(b.data + 2, 2, back);
         CHECK(back[0] == 1.0f && back[1] == -2.0f);
     }
+    { /* f64 and i32 (§4.4, 1.1) */
+        double v[2] = {1.0, -2.0}, back[2];
+        int32_t iv[3] = {1, -2, INT32_MIN}, iback[3];
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_f64(&w, v, 2);
+        CHECK(hex_is(&b, "c410000000000000f03f00000000000000c0"));
+        nmzp_f64_read(b.data + 2, 2, back);
+        CHECK(back[0] == 1.0 && back[1] == -2.0);
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_i32(&w, iv, 3);
+        CHECK(hex_is(&b, "c40c01000000feffffff00000080"));
+        nmzp_i32_read(b.data + 2, 3, iback);
+        CHECK(iback[0] == 1 && iback[1] == -2 && iback[2] == INT32_MIN);
+    }
     nmzp_buf_free(&b);
 }
 
