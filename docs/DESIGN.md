@@ -270,6 +270,10 @@ Contents:
 - **A model is deleted with its versions** (`model-delete`), since left behind they fill a quota no
   one sees; `latest` undoes the last training without a download and an upload, the reply names
   everything deleted, and nothing a job uses is deleted (`conflict`).
+- **A model is renamed with its versions** (`model-rename`) for the same reason: a stage's
+  `NAME@stage1` keeps meaning a stage of that model. Renaming takes `save` as creating does, so a
+  model made for a client (a random name, kept until downloaded) can become a named model of the
+  server's store without a download and an upload.
 
 ## Generation
 

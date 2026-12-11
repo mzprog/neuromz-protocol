@@ -1023,6 +1023,7 @@ comes from.
 | `models.list` | `limit`?, `cursor`? | `read` | a page (§7.5) of `[model]`, sorted by name (without `layers` and `config`) |
 | `models.describe` | `name` | `read` | the model object (§13.1) |
 | `models.delete` | `name`, `latest`? | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it. With `model-delete`: `{"deleted": [str], "restored_from"?: str, "model"?: model}` (below) |
+| `models.rename` | `name`, `new_name`, `save`? | `train` (its owner, the project's owner) or `admin` | `{"renamed": [{"from": str, "to": str}], "model": model}`: the model and every saved version of it under the new name (capability `model-rename`, below) |
 | `models.upload` | `name`, `size`, `save`?, `overwrite`? + stream (§8.1) | `train` | `{"model": model, "created": bool}` |
 | `models.download` | `name`, `optimizer`?, `parameters`? | `read` | download (§8.2): `{"name", "version", "size", "storage", "optimizer", "parameters"?}`, then the file |
 | `models.parameters` | `name`, `layers`?, `max_columns`? | `read` | download (§8.2): `{"name", "version", "tensors", "max_columns", "size"}`, then the values (below) |
@@ -1065,6 +1066,22 @@ every name deleted (empty after a restore). Each is all or nothing, and
 or running job of any type uses a model or version it would delete.
 Usage (`storage.usage`, quotas) counts the deletion at once. Without the
 capability, `models.delete` deletes the name alone and answers `{}`.
+
+**Renaming** (capability `model-rename`): `models.rename` gives a
+model and every saved version of it a new name: `NAME` becomes
+`new_name` and `NAME@LABEL` becomes `new_name@LABEL`; the reply's
+`renamed` lists each one, `model` is the renamed model's object. They are
+then kept where `save` says (§14; without it the server's default): a
+`client` model renamed with `"save": "server"` becomes a model of the
+server's store, its versions with it. The version numbers, the owner and
+the job that made each version stay; nothing is downloaded. Both names
+are a model's (`invalid_argument` for `NAME@LABEL`: a version goes with
+its model, and the same name twice is `invalid_argument` too). It is all
+or nothing: `not_found` without the model; `conflict` when a model of a
+new name exists, or while a queued, held, preparing or running job of
+any type uses the model or one of its versions (the message names the
+job); `invalid_name` when a version's new name would be longer than 64
+characters. A cached copy under the old name is never served again.
 
 `models.set`, `models.reinit` and `models.step` (§12.6) change a model:
 `conflict` while a `jobs.train` of that model is queued, held or running
@@ -2143,6 +2160,7 @@ name optional parts; in protocol 1 so far:
 | `training-settings` | `models.set` `settings`: the training settings by name; its reply's `training` (§12.2) |
 | `hold-limits` | `batches.create` `jobs` (refused whole when they do not fit); a batch's `expected`; a user's held jobs limited and counted against `max_queued_jobs` outside a batch (§12.10) |
 | `model-delete` | `models.delete` of a model deletes its saved versions too; `latest`; the reply's `deleted`, `restored_from` (§12.2) |
+| `model-rename` | `models.rename`: a model and its saved versions under a new name, kept where `save` says (§12.2) |
 | `storage` | `storage.usage`; `datasets.list` `sha256`; nothing deleted by default (§12.9) |
 | `importance-partial` | `jobs.importance` `sample`; `targets_ci95`; a cancelled job's finished repeats as its result (`stopped`) (§12.4) |
 | `job-metrics` | `checkpoint_every` and a job's `checkpoint`; `val_auc` in `epoch` events; `jobs.status` `history` (§9, §12.4) |

@@ -2664,6 +2664,85 @@ static void t_model_delete(void) {
     reply_free(&rp);
 }
 
+/* the storage of a model, by models.describe ("" when it is not found) */
+static void storage_of(const char *name, char *out, size_t n) {
+    reply rp;
+    out[0] = '\0';
+    if (simple("models.describe", "name", name, &rp) == 0 && nmzp_get_str(rp.v, "storage"))
+        snprintf(out, n, "%s", nmzp_get_str(rp.v, "storage"));
+    reply_free(&rp);
+}
+
+static void t_model_rename(void) {
+    req r;
+    reply rp;
+    char model[80], to[80], v1[96], v1_to[96], other[80], got[16];
+    const char *first = g_allow_client ? "client" : "server", *then = g_allow_server ? "server" : "client";
+    if (!nmzp_client_has(&g_c, "model-rename")) return;
+    snprintf(model, sizeof model, "%s", nm("ren"));
+    snprintf(to, sizeof to, "%s", nm("ren2"));
+    snprintf(other, sizeof other, "%s", nm("ren3"));
+    snprintf(v1, sizeof v1, "%s@v1", model);
+    snprintf(v1_to, sizeof v1_to, "%s@v1", to);
+    create_xor(&r, model, first);
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", model, rp.e.message);
+    reply_free(&rp);
+    create_xor(&r, other, then);
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", other, rp.e.message);
+    reply_free(&rp);
+    EXPECT(train_as(model, "v1") == 0, "a version saved (v1)");
+    /* the model and its version under the new name, kept where save says */
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    nmzp_mw_kstr(&r.w, "save", then);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "renamed") && nmzp_get(rp.v, "renamed")->n == 2 &&
+               nmzp_get_str(nmzp_get(rp.v, "model"), "name") && !strcmp(nmzp_get_str(nmzp_get(rp.v, "model"), "name"), to),
+           "models.rename %s %s: the model and its version, and the model's object: %s", model, to, rp.e.message);
+    reply_free(&rp);
+    storage_of(to, got, sizeof got);
+    EXPECT(!strcmp(got, then), "the renamed model is kept where save says (%s): %s", then, got);
+    storage_of(v1_to, got, sizeof got);
+    EXPECT(got[0], "its version has the new name (%s)", v1_to);
+    simple("models.describe", "name", model, &rp);
+    EXPECT(is_error(&rp, "not_found"), "the old name is gone: %s", g_why);
+    reply_free(&rp);
+    simple("models.describe", "name", v1, &rp);
+    EXPECT(is_error(&rp, "not_found"), "the old version's name is gone: %s", g_why);
+    reply_free(&rp);
+    /* refused: a name in use, a version, the same name, no such model */
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", to);
+    nmzp_mw_kstr(&r.w, "new_name", other);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.rename onto an existing model: %s", g_why);
+    reply_free(&rp);
+    storage_of(to, got, sizeof got);
+    EXPECT(got[0], "a refused rename changes nothing (%s is there)", to);
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", v1_to);
+    nmzp_mw_kstr(&r.w, "new_name", nm("ren4"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.rename of a version: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", to);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.rename to its own name: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", nm("ren-none"));
+    nmzp_mw_kstr(&r.w, "new_name", nm("ren5"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "models.rename of no model: %s", g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", to, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", other, &rp);
+    reply_free(&rp);
+}
+
 static int submit_xor(const char *dataset, int epochs, char *id, size_t n) {
     req r;
     reply rp;
@@ -3531,6 +3610,7 @@ int main(int argc, char **argv) {
     run("job tags", t_job_tags);
     run("saved versions", t_model_versions);
     run("deleting models and versions", t_model_delete);
+    run("renaming models with their versions", t_model_rename);
     run("several validation datasets", t_train_validations);
     run("hold limits, batches refused whole", t_hold_limits);
     run("collapse warnings of training jobs", t_job_warnings);

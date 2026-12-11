@@ -9,6 +9,12 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **`model-rename`:** `models.rename` (`name`, `new_name`, `save`?) gives a
+  model and every saved version of it a new name (`NAME@LABEL` becomes
+  `NEW@LABEL`), kept where `save` says: a client model renamed with
+  `"save": "server"` becomes a model of the server's store. All or
+  nothing; `conflict` while a job uses any of them or when a new name is
+  taken. nmz-conformance checks it.
 - **Requests and answers of any size (capability `large-messages`, §8.3):**
   a request larger than the server's `max_frame` goes as a stream of its
   map: `REQUEST` (MORE) `{"op", "request_size"}`, `DATA` frames, `END`
