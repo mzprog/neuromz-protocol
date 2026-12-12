@@ -7,6 +7,42 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 ## 1.1.0 — unreleased (with NeuroMZ 2.1.0)
 
+### Release notes
+
+**New**
+
+- Requests and answers of any size as streams (`large-messages`), and a
+  server that sends PING while an upload waits on its disk.
+- Chat sessions, imports, model renames, saved versions, the views of
+  text models made on the server, training settings and generation
+  settings stored with a model, and the storage use, each announced as a
+  capability.
+
+**Changed**
+
+- No fixed memory limits: the limits give the memory available, and the
+  storage quota is the only limit on what is stored.
+- `models.reinit` without a seed draws one and returns it.
+
+**Fixed**
+
+- A `datasets.upload`'s `sha256` is checked without a resume too.
+
+**Upgrading**
+
+- Transformer blocks of width 128 or more written without `heads=` now
+  get more heads, one per 64 of the width (256 → 4); the parameter count
+  is the same, and stored models keep the heads they were saved with.
+- 2.0 programs and servers can still stall on uploads to a busy disk:
+  the fix needs both sides at 2.1.
+- The protocol is 1.1: 2.0 and 2.1 programs and servers still talk to
+  each other, and what 2.1 adds is announced as capabilities.
+- One change is not additive: `models.create` refuses `preset`, and
+  `server.capabilities` no longer lists presets; a client sends the
+  preset's arguments instead.
+
+### Every change
+
 Additive within protocol 1, with one exception: presets (below).
 
 - **`model-rename`:** `models.rename` (`name`, `new_name`, `save`?) gives a

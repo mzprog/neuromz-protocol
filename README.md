@@ -14,8 +14,9 @@ an HMAC-SHA256 challenge so the token never travels, several requests at
 once, files in chunks with their SHA-256, and training progress pushed on
 the same connection. There is no HTTP.
 
-This is the protocol's 1.0.0, released with NeuroMZ 2.0.0 on 2026-12-02
-(development continues on the `2.1.0-dev` branch).
+This is the protocol's 1.1.0-dev, the development of 1.1.0 for NeuroMZ
+2.1.0 (1.0.0 was released with NeuroMZ 2.0.0 on 2026-12-02), on the
+`2.1.0-dev` branch.
 
 | | |
 |---|---|
@@ -87,16 +88,21 @@ build/nmz-conformance --host 127.0.0.1:6769 --token TRAIN_OR_ADMIN_TOKEN [--read
 (`build/Release/nmz-conformance.exe` with Visual Studio.) The suite brings
 its own tiny datasets, names everything it creates with a random prefix
 and deletes it at the end, so it can run against a shared server. It checks
-31 areas — the greeting, the handshake and both proofs, refused tokens and
+48 areas — the greeting, the handshake and both proofs, refused tokens and
 replayed proofs, bad magic, versions and HTTP, malformed, oversized,
 truncated and unknown frames, refused requests, interleaved requests and
 uploads, the in-flight limit and ABORT, upload integrity, then every
 operation (server, capabilities, errors, datasets, models, model files, a
 training job and its events, cancelling and unsubscribing, disconnects in
-streams, job lists, the save policy, inference, trace, permissions, paging,
-the heartbeat, the password login, projects and settings, batches, datasets
-parsed once with columns, windows, predict and importance jobs, the idle
-timeout, clean-up) — and prints TAP-like lines (an area it cannot check
+streams, job lists, the save policy, inference, trace, model operations,
+job tags, saved versions, deleting and renaming models with their
+versions, several validation datasets, hold limits, collapse warnings,
+derived datasets, chat sessions, the views of text models and traces
+computed by the server, requests and answers larger than a frame, imports,
+the queue, metrics, storage, permissions, paging, the heartbeat, the
+password login, projects and settings, batches, datasets parsed once with
+columns, windows, predict and importance jobs, the idle timeout, clean-up)
+— and prints TAP-like lines (an area it cannot check
 against this server, such as permissions without `--read-token`, says
 `# SKIP`); the exit status is 0 only when every check passed.
 
