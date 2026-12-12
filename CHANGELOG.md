@@ -45,6 +45,8 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **The sanitizer build at `-O1`:** `NMZP_SANITIZE` compiles with `-O1 -g` and
+  the frame pointers, as the library does there.
 - **`model-rename`:** `models.rename` (`name`, `new_name`, `save`?) gives a
   model and every saved version of it a new name (`NAME@LABEL` becomes
   `NEW@LABEL`), kept where `save` says: a client model renamed with

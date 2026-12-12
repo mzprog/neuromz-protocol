@@ -53,8 +53,10 @@ if(NMZP_SANITIZE)
   if(MSVC)
     message(FATAL_ERROR "NMZP_SANITIZE is for GCC/Clang")
   endif()
+  # -O1, with the debug information and the frame pointers kept: the sanitizers' usual level, several times faster
+  # than none, with whole stacks
   target_compile_options(nmzp_warnings INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer
-                                                 -fno-sanitize-recover=all)
+                                                 -fno-sanitize-recover=all -O1 -g)
   target_link_options(nmzp_warnings INTERFACE -fsanitize=address,undefined)
 endif()
 
