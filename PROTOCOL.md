@@ -12,7 +12,7 @@ payload form described here; the [conformance suite](conformance/) checks
 a live server. The models are those of the
 [NeuroMZ library](https://github.com/mzprog/neuromz).
 
-This is protocol 1 (major 1, minor 0 in the handshake). The protocol's
+This is protocol 1.1 (major 1, minor 1 in the handshake). The protocol's
 number is its own, not the version of a program or a repository (§16).
 
 Contents:
@@ -258,7 +258,7 @@ The payload starts with 12 fixed bytes, then a map:
 |---|---|---|
 | 0 | 8 | magic: `4e 4d 5a 50 0d 0a 1a 0a` (`"NMZP\r\n\x1a\n"`) |
 | 8 | 2 | `u16` little-endian: the highest protocol major the server speaks (1) |
-| 10 | 2 | `u16` little-endian: its minor (0) |
+| 10 | 2 | `u16` little-endian: its minor (1) |
 | 12 | … | a map (§4) |
 
 The magic is fixed for every version, so a client can tell a NeuroMZ
@@ -307,7 +307,7 @@ A map:
 
 | key | type | |
 |---|---|---|
-| `"protocol"` | str | the version in use, `"MAJOR.MINOR"` (`"1.0"`) |
+| `"protocol"` | str | the version both now speak, `"MAJOR.MINOR"` (`"1.1"`; `"1.0"` with a 1.0 client) |
 | `"user"` | str | the user: the token's or the password's (`"anonymous"` without authentication) |
 | `"permissions"` | array of str | the session's scope: `"read"`, `"train"`, `"admin"` (§6.5) |
 | `"proof"` | bin (32) | with `hmac-sha256` or `password`: the server's proof (§6) |
@@ -326,9 +326,11 @@ A map:
 
 The handshake carries a major and a minor version. The major is the
 protocol's number (1 here), and majors are incompatible with each other.
-The minor is 0 and stays 0: additions within a major come as capabilities
-and as operations, map keys and error codes that older peers ignore
-(§16). The rules below still say what a peer does with a minor it does not
+The minor counts the additive releases of a major: 0 for 1.0 (NeuroMZ
+2.0), 1 for 1.1 (NeuroMZ 2.1). It gates nothing: additions within a major
+come as capabilities and as operations, map keys and error codes that
+older peers ignore (§16), and the minor only says which release both
+peers share. The rules below say what a peer does with a minor it does not
 know.
 
 * The **client** reads the greeting's magic first: anything else means the
@@ -933,7 +935,7 @@ server ignores it.
 
 | op | arguments | permission | result |
 |---|---|---|---|
-| `health` | — | any | `{"status": "ok", "protocol": "1.0"}` |
+| `health` | — | any | `{"status": "ok", "protocol": "1.1"}` (`protocol`: the version this connection speaks, as WELCOME says it; `server.info` and `server.capabilities` give the same) |
 | `server.info` | `project`? | any | `{"name", "version", "build", "protocol", "library", "library_build", "protocol_build", "started": int, "uptime_s": int, "session", "mode": str, "user": {"name", "permissions": [str], "auth": str, "token": str\|nil, "project": str, "admin": bool, "role": str, "role_project": str, "usage": int}}` (`mode`: `tokens`, `users`, `both` or `none`; `project`? names the project `role` is for, else the user's default) |
 | `server.capabilities` | — | any | below |
 | `server.release` | — | `admin` | `{"freed_mb": float, "held_mb": float, "context_released": bool}`: the GPU's memory given back now; `conflict` while a job or request computes on it or a chat session holds it, `unavailable` without a usable GPU |
@@ -2091,7 +2093,7 @@ until `jobs.delete` (`keep_finished_hours` 0).
 
 ## 16. Versions and extensions
 
-This is protocol **1** (major 1, minor 0 in the handshake). The number is
+This is protocol **1** (major 1, minor 1 in the handshake: 1.1). The number is
 the protocol's own: it is not the version of neuromz-server, of the
 program or of this repository, and it changes only when the bytes on the
 wire change incompatibly — then it is a new major, negotiated in the
@@ -2239,7 +2241,7 @@ The server's GREETING — header, the fixed 12 bytes, the map
 
 ```
 ba 00 00 00 01 00 00 00 00 00 00 00   header: length 186, type 0x01, flags 0, reserved 0, request id 0
-4e 4d 5a 50 0d 0a 1a 0a 01 00 00 00   magic "NMZP\r\n\x1a\n", major 1, minor 0
+4e 4d 5a 50 0d 0a 1a 0a 01 00 01 00   magic "NMZP\r\n\x1a\n", major 1, minor 1
 88 a6 73 65 72 76 65 72 ae 6e 65 75 72 6f 6d 7a
 2d 73 65 72 76 65 72 a7 76 65 72 73 69 6f 6e a9
 32 2e 30 2e 30 2d 64 65 76 a9 6d 69 6e 5f 6d 61
@@ -2265,7 +2267,7 @@ the `auth.json` values for the test token and these nonces:
 
 ```
 a4 00 00 00 02 00 00 00 00 00 00 00   header: length 164, type 0x02, flags 0, reserved 0, request id 0
-4e 4d 5a 50 0d 0a 1a 0a 01 00 00 00   magic "NMZP\r\n\x1a\n", major 1, minor 0
+4e 4d 5a 50 0d 0a 1a 0a 01 00 01 00   magic "NMZP\r\n\x1a\n", major 1, minor 1
 86 a6 63 6c 69 65 6e 74 ab 6e 65 75 72 6f 6d 7a
 2d 63 6c 69 a7 76 65 72 73 69 6f 6e a9 32 2e 30
 2e 30 2d 64 65 76 a4 61 75 74 68 ab 68 6d 61 63
@@ -2282,7 +2284,7 @@ The server's WELCOME (`frame-welcome.bin`):
 
 ```
 a4 00 00 00 03 00 00 00 00 00 00 00   header: length 164, type 0x03, flags 0, reserved 0, request id 0
-89 a8 70 72 6f 74 6f 63 6f 6c a3 31 2e 30 a4 75
+89 a8 70 72 6f 74 6f 63 6f 6c a3 31 2e 31 a4 75
 73 65 72 a5 61 6c 69 63 65 ab 70 65 72 6d 69 73
 73 69 6f 6e 73 92 a4 72 65 61 64 a5 74 72 61 69
 6e a5 70 72 6f 6f 66 c4 20 79 36 18 65 56 d3 1d
@@ -2303,5 +2305,5 @@ The request `{"op": "health"}` with id 1 and its answer:
 
 18 00 00 00 11 00 00 00 01 00 00 00   header: length 24, type 0x11, flags 0, reserved 0, request id 1
 82 a6 73 74 61 74 75 73 a2 6f 6b a8 70 72 6f 74
-6f 63 6f 6c a3 31 2e 30
+6f 63 6f 6c a3 31 2e 31
 ```

@@ -715,8 +715,12 @@ static void t_server(void) {
     long long up = -1, started = 0;
     EXPECT(simple("health", NULL, NULL, &rp) == 0 && nmzp_get_str(rp.v, "status") && !strcmp(nmzp_get_str(rp.v, "status"), "ok"),
            "health: %s", rp.e.message);
-    EXPECT(nmzp_get_str(rp.v, "protocol") && !strcmp(nmzp_get_str(rp.v, "protocol"), NMZP_PROTOCOL),
-           "health: protocol is not %s", NMZP_PROTOCOL);
+    { /* the version both sides speak on this connection: the smaller minor of the two (§5.4) */
+        char agreed[16];
+        snprintf(agreed, sizeof agreed, "%d.%d", g_c.major, g_c.minor);
+        EXPECT(nmzp_get_str(rp.v, "protocol") && !strcmp(nmzp_get_str(rp.v, "protocol"), agreed),
+               "health: protocol is not %s, the version of this connection", agreed);
+    }
     reply_free(&rp);
     EXPECT(simple("server.info", NULL, NULL, &rp) == 0, "server.info: %s", rp.e.message);
     EXPECT(nmzp_get_str(rp.v, "name") && nmzp_get_str(rp.v, "version") && nmzp_get_str(rp.v, "library"),

@@ -39,7 +39,7 @@ application will reach a server).
 
 ```
 client                                    server            TCP port 6769
-  | <---- GREETING  magic, version 1.0, nonce Ns, auth, max_frame, capabilities
+  | <---- GREETING  magic, version 1.1, nonce Ns, auth, max_frame, capabilities
   | ----> HELLO     magic, version, key id, nonce Nc, proof = HMAC(SHA-256(token), label | Ns | Nc)
   | <---- WELCOME   user, permissions, the server's proof, max_inflight, idle_timeout
   | ----> REQUEST id 1  {"op": "models.create", "name": "xor", "args": ["2", "4", "1"]}
@@ -173,8 +173,9 @@ This is protocol 1 (PROTOCOL [§5.4](PROTOCOL.md#54-versions) and
 [§16](PROTOCOL.md#16-versions-and-extensions)): its number changes only
 when the bytes on the wire change incompatibly, and then it is a new
 major, negotiated in the handshake; additions within protocol 1 come with
-capabilities. This repository versions the protocol: it is 1.0.0, its
-first release, and its MAJOR is the protocol's number;
+capabilities, and its minor counts those releases (1.0 with NeuroMZ 2.0,
+1.1 with 2.1; two peers speak the smaller). This repository versions the
+protocol: its MAJOR.MINOR is the protocol's version (1.1.0 speaks 1.1);
 the library, the program and the server move in lockstep at 2.x
 ([DESIGN](docs/DESIGN.md), Versions and repositories). Changes: [`CHANGELOG.md`](CHANGELOG.md).
 

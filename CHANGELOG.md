@@ -23,6 +23,9 @@ This repository versions the protocol: its MAJOR is the protocol's number
 - No fixed memory limits: the limits give the memory available, and the
   storage quota is the only limit on what is stored.
 - `models.reinit` without a seed draws one and returns it.
+- The handshake says 1.1 (minor 1): WELCOME, `health`, `server.info` and
+  `server.capabilities` give the version both sides speak, 1.1 between
+  2.1 peers and 1.0 when either side is 2.0.
 
 **Fixed**
 
@@ -45,6 +48,14 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 Additive within protocol 1, with one exception: presets (below).
 
+- **Minor 1:** `NMZP_PROTOCOL` is `"1.1"` and the greeting and HELLO carry
+  minor 1 (§5.4: the minor counts the additive releases of a major and
+  gates nothing; peers speak the smaller minor, so 1.0 peers are
+  unchanged). The `"protocol"` of WELCOME, `health`, `server.info` and
+  `server.capabilities` is that agreed version; nmz-conformance checks
+  `health` against its connection's. The vectors with a prefix or a
+  `"protocol"` key were written again (the minor byte and `"1.1"`, nothing
+  else).
 - **The sanitizer build at `-O1`:** `NMZP_SANITIZE` compiles with `-O1 -g` and
   the frame pointers, as the library does there.
 - **`model-rename`:** `models.rename` (`name`, `new_name`, `save`?) gives a

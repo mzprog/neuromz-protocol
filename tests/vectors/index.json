@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0",
+  "protocol": "1.1",
   "note": "PROTOCOL.md section 17; values are typed JSON (see vectors.c)",
   "vectors": [
     {"name": "nil", "group": "value"},

@@ -707,7 +707,7 @@ static void frames(void) {
     nmzp_buf_clear(&p);
     nmzp_mw_init(&w, &p);
     nmzp_mw_map(&w);
-    nmzp_mw_kstr(&w, "protocol", "1.0");
+    nmzp_mw_kstr(&w, "protocol", NMZP_PROTOCOL);
     nmzp_mw_kstr(&w, "user", "alice");
     nmzp_mw_key(&w, "permissions");
     nmzp_mw_arr(&w);
@@ -782,7 +782,7 @@ static void frames(void) {
         nmzp_buf_clear(&p);
         nmzp_mw_init(&w, &p);
         nmzp_mw_map(&w);
-        nmzp_mw_kstr(&w, "protocol", "1.0");
+        nmzp_mw_kstr(&w, "protocol", NMZP_PROTOCOL);
         nmzp_mw_kstr(&w, "user", k_pw_user);
         nmzp_mw_key(&w, "permissions");
         nmzp_mw_arr(&w);
@@ -814,7 +814,7 @@ static void frames(void) {
     nmzp_mw_init(&w, &p);
     nmzp_mw_map(&w);
     nmzp_mw_kstr(&w, "status", "ok");
-    nmzp_mw_kstr(&w, "protocol", "1.0");
+    nmzp_mw_kstr(&w, "protocol", NMZP_PROTOCOL);
     nmzp_mw_end_map(&w);
     frame_vector("frame-response", NMZP_RESPONSE, 0, 1, 0, &p, 0, "its RESPONSE");
     /* an upload: REQUEST MORE, DATA, END */
