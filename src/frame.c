@@ -83,7 +83,7 @@ int nmzp_frame_send(nmzp_socket s, int type, int flags, uint32_t id, const void 
         int r = nmzp_send_all(s, small, NMZP_FRAME_HEADER);
         if (r) return r;
     }
-    return nmzp_send_all(s, payload, n); /* -2: no progress for the send timeout (P63) */
+    return nmzp_send_all(s, payload, n); /* -2: no progress for the send timeout */
 }
 
 int nmzp_frame_next(const void *buf, size_t n, uint32_t max_payload, nmzp_frame_head *h, const unsigned char **payload,

@@ -18,15 +18,17 @@ extern "C" {
 
 /* The protocol this library speaks: protocol 1. Its number is the major of
  * the handshake; it changes only when the bytes on the wire change
- * incompatibly (PROTOCOL §5.4, §16), and this repository's MAJOR with it. */
-#define NMZP_PROTOCOL "1.0" /* major.minor, as WELCOME and health say it */
+ * incompatibly (PROTOCOL §5.4, §16), and this repository's MAJOR with it.
+ * The minor counts the additive releases of a major (1.0 with NeuroMZ 2.0,
+ * 1.1 with 2.1); two peers speak the smaller of their minors. */
+#define NMZP_PROTOCOL "1.1" /* major.minor: the highest this library speaks */
 #define NMZP_PROTOCOL_MAJOR 1
-#define NMZP_PROTOCOL_MINOR 0
-/* This library, the repository's version: "1.0.0-dev" until its first
- * release, 1.0.0 (docs/DESIGN.md P39). */
-#define NMZP_VERSION "1.0.0"
+#define NMZP_PROTOCOL_MINOR 1
+/* This library, the repository's version: a -dev suffix until the release;
+ * its MAJOR is the protocol's number (docs/DESIGN.md). */
+#define NMZP_VERSION "1.1.0"
 #define NMZP_VERSION_MAJOR 1
-#define NMZP_VERSION_MINOR 0
+#define NMZP_VERSION_MINOR 1
 #define NMZP_VERSION_PATCH 0
 /* this library's build: "SHA DATE" (git short SHA, "-dirty" for a modified tree; UTC date) */
 const char *nmzp_build_id(void);
@@ -133,6 +135,8 @@ void nmzp_mw_bool(nmzp_mw *w, int v);
 void nmzp_mw_nil(nmzp_mw *w);
 void nmzp_mw_bin(nmzp_mw *w, const void *p, size_t n);
 void nmzp_mw_f32(nmzp_mw *w, const float *v, size_t n); /* a bin of little-endian float32 (§4.4) */
+void nmzp_mw_f64(nmzp_mw *w, const double *v, size_t n); /* ... of float64 */
+void nmzp_mw_i32(nmzp_mw *w, const int32_t *v, size_t n); /* ... of int32 */
 void nmzp_mw_raw(nmzp_mw *w, const void *encoded, size_t n); /* one value, already encoded */
 void nmzp_mw_kstr(nmzp_mw *w, const char *k, const char *s);
 void nmzp_mw_kint(nmzp_mw *w, const char *k, long long v);
@@ -150,6 +154,11 @@ void nmzp_mw_val(nmzp_mw *w, const nmzp_val *v);
 /* float32 values from a bin (§4.4): n = len / 4 values into out */
 void nmzp_f32_read(const void *bin, size_t n_values, float *out);
 void nmzp_f32_write(const float *v, size_t n_values, void *out);
+/* the same of float64 (n = len / 8) and int32 (n = len / 4) */
+void nmzp_f64_read(const void *bin, size_t n_values, double *out);
+void nmzp_f64_write(const double *v, size_t n_values, void *out);
+void nmzp_i32_read(const void *bin, size_t n_values, int32_t *out);
+void nmzp_i32_write(const int32_t *v, size_t n_values, void *out);
 
 /* Valid UTF-8 (no overlong forms, no surrogates, at most U+10FFFF): 1 */
 int nmzp_utf8_valid(const char *s, size_t n);
@@ -159,6 +168,7 @@ int nmzp_utf8_valid(const char *s, size_t n);
 #define NMZP_FRAME_HEADER 12
 #define NMZP_HANDSHAKE_MAX 65536u /* frame payloads before WELCOME */
 #define NMZP_MIN_FRAME 65536u     /* the smallest max_frame a peer may announce */
+#define NMZP_MAX_MESSAGE (1ull << 30) /* the reference client's limit for an answer as a stream (§8.3): 1 GiB */
 #define NMZP_MORE 0x01
 
 enum {
@@ -321,7 +331,11 @@ nmzp_socket nmzp_listen(const char *bind, int port, int backlog, int *bound, cha
  * (*timed_out = 1 when nothing came). peer: "address:port". */
 nmzp_socket nmzp_accept(nmzp_socket s, int timeout_ms, int *timed_out, char *peer, size_t peern);
 int nmzp_send_all(nmzp_socket s, const void *p, size_t n); /* 0 = ok, -2 = no progress for the send timeout */
-int nmzp_socket_send_timeout(nmzp_socket s, int ms); /* SO_SNDTIMEO: sending that makes no progress for ms fails (P63) */
+/* Of p[0..n), what s takes now, waiting no more than timeout_ms for room: the bytes sent (> 0), 0 when none went, -1
+ * an error. With heard, it waits for the peer's bytes too: *heard = 1 when some are waiting to be read (the peer
+ * lives, though it takes nothing now). */
+long nmzp_send_some(nmzp_socket s, const void *p, size_t n, int timeout_ms, int *heard);
+int nmzp_socket_send_timeout(nmzp_socket s, int ms); /* SO_SNDTIMEO: sending that makes no progress for ms fails */
 /* > 0 bytes, 0 = closed by the peer, -1 = error, -2 = nothing within timeout_ms */
 long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms);
 void nmzp_close(nmzp_socket s);
@@ -365,10 +379,14 @@ typedef struct nmzp_client {
     int connect_timeout_ms; /* making the TCP connection (default 10000; 0 = timeout_ms) */
     int allow_no_auth; /* accept a server without authentication though a token is set */
     int max_frame_in;  /* announced in HELLO (0: the server's) */
+    uint64_t max_message_in; /* the largest answer taken as a stream (§8.3), announced in HELLO to a server with
+                                large-messages (default NMZP_MAX_MESSAGE; 0 = none) */
     int ping_ms;       /* §10 heartbeat: PING after this much silence while waiting (default 2000; 0 = off) */
     int lost_ms;       /* ... and the connection is lost after this much (default 10000) */
-    int send_stall_ms; /* sending that makes no progress for this long: the connection is lost (default
-                          10000, P63: a link lost during an upload is said in seconds; 0 = the system's) */
+    int send_stall_ms; /* sending that makes no progress for this long, while nothing comes from the server
+                          either, is a lost connection (default 10000: a link lost during an upload is said in
+                          seconds; 0 = never). A server that takes nothing for a while (its disk) sends PING
+                          meanwhile (§10), read as it arrives. */
     /* from the handshake */
     int connected, major, minor;
     char server[64], server_version[32], user[64], session[32];
@@ -380,6 +398,8 @@ typedef struct nmzp_client {
     int heartbeat_s;        /* WELCOME's "heartbeat_s" (0: the server did not say) */
     uint32_t max_frame;     /* the limit for what we send */
     uint32_t max_frame_out; /* the limit the server keeps to */
+    uint64_t max_message;     /* a larger request goes as a stream of at most this (§8.3; 0: the server takes none) */
+    uint64_t max_message_out; /* ... and a larger answer comes as one of at most this (0: none) */
     uint32_t max_inflight, idle_timeout;
     int server_auth; /* 1 = hmac-sha256, 0 = none */
     /* state */
@@ -430,14 +450,18 @@ int nmzp_call_upload_mem(nmzp_client *c, const nmzp_buf *req, const void *data, 
 typedef int (*nmzp_write_fn)(void *user, const void *p, size_t n);
 int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn write, void *user,
                        nmzp_error *e);
+/* the same, with the END map (*end, free with nmzp_val_free; NULL on an error): what a stream reports at its end,
+ * e.g. chat.turn's "reused" */
+int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn write, void *user,
+                           nmzp_val **end, nmzp_error *e);
 int nmzp_write_to_buf(void *user, const void *p, size_t n); /* user = an nmzp_buf */
 
-/* Compressed uploads (§8.1, P77, capability "upload-zstd"): one zstd frame per
+/* Compressed uploads (§8.1, capability "upload-zstd"): one zstd frame per
  * upload stream (zstd 1.5.7, vendored: third_party/zstd). A window of
  * 2^NMZP_ZSTD_WINDOW_LOG bytes (128 MiB, as `zstd --long=27`) with
  * long-distance matching; the frame records its content size. */
 #define NMZP_ZSTD_WINDOW_LOG 27
-#define NMZP_ZSTD_LEVEL 9 /* the program's default level (P77: 86-89% smaller on the measured CSVs, 30+ MB/s) */
+#define NMZP_ZSTD_LEVEL 9 /* the program's default level (86-89% smaller on the measured CSVs, 30+ MB/s) */
 const char *nmzp_zstd_version(void); /* "1.5.7" */
 typedef struct nmzp_zenc nmzp_zenc;
 /* a compressor for one frame of `total` bytes (level 1..19; err: why, on NULL) */

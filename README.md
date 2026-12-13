@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/mzprog/neuromz-protocol/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mzprog/neuromz-protocol/actions/workflows/ci.yml?query=branch%3Amaster)
 
-The network protocol of [NeuroMZ](https://github.com/mzprog/neuromz): how
+The network protocol of [NeuroMZ](https://github.com/mzprog/neuromz), a neural network manager
+system in C: how
 clients create models, upload data, train, follow the progress, run
 inference and fetch traces on a NeuroMZ server. The NeuroMZ protocol
 (protocol 1) is a binary protocol of its own over one TCP connection — in
@@ -13,8 +14,9 @@ an HMAC-SHA256 challenge so the token never travels, several requests at
 once, files in chunks with their SHA-256, and training progress pushed on
 the same connection. There is no HTTP.
 
-This is the protocol's 1.0.0, released with NeuroMZ 2.0.0 on 2026-12-02
-(development continues on the `1.0.0-dev` branch).
+This is the protocol's 1.1.0, released with NeuroMZ 2.1.0 on 2026-12-13
+(1.0.0 was released with NeuroMZ 2.0.0 on 2026-12-02; development
+continues on the `2.1.0-dev` branch).
 
 | | |
 |---|---|
@@ -22,7 +24,7 @@ This is the protocol's 1.0.0, released with NeuroMZ 2.0.0 on 2026-12-02
 | [`tests/vectors/`](tests/vectors/) | canonical bytes of every encoding, frame and handshake, with typed JSON descriptions: what another implementation tests against |
 | [`conformance/`](conformance/conformance.c) | `nmz-conformance`: checks a live server against the protocol |
 | [`include/nmzp.h`](include/nmzp.h), [`src/`](src/) | `nmzp`, the protocol in C11 (frames, the payload codec, the handshake and HMAC-SHA256, a client, sockets, SHA-256), shared by the server and the program |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | why it looks the way it does (P18–P79; P1–P17 were the HTTP stage of early development; P38–P41, P43 and P46 are shared by every repository) |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | the design principles: how the protocol is built and why |
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -37,7 +39,7 @@ application will reach a server).
 
 ```
 client                                    server            TCP port 6769
-  | <---- GREETING  magic, version 1.0, nonce Ns, auth, max_frame, capabilities
+  | <---- GREETING  magic, version 1.1, nonce Ns, auth, max_frame, capabilities
   | ----> HELLO     magic, version, key id, nonce Nc, proof = HMAC(SHA-256(token), label | Ns | Nc)
   | <---- WELCOME   user, permissions, the server's proof, max_inflight, idle_timeout
   | ----> REQUEST id 1  {"op": "models.create", "name": "xor", "args": ["2", "4", "1"]}
@@ -86,16 +88,21 @@ build/nmz-conformance --host 127.0.0.1:6769 --token TRAIN_OR_ADMIN_TOKEN [--read
 (`build/Release/nmz-conformance.exe` with Visual Studio.) The suite brings
 its own tiny datasets, names everything it creates with a random prefix
 and deletes it at the end, so it can run against a shared server. It checks
-31 areas — the greeting, the handshake and both proofs, refused tokens and
+48 areas — the greeting, the handshake and both proofs, refused tokens and
 replayed proofs, bad magic, versions and HTTP, malformed, oversized,
 truncated and unknown frames, refused requests, interleaved requests and
 uploads, the in-flight limit and ABORT, upload integrity, then every
 operation (server, capabilities, errors, datasets, models, model files, a
 training job and its events, cancelling and unsubscribing, disconnects in
-streams, job lists, the save policy, inference, trace, permissions, paging,
-the heartbeat, the password login, projects and settings, batches, datasets
-parsed once with columns, windows, predict and importance jobs, the idle
-timeout, clean-up) — and prints TAP-like lines (an area it cannot check
+streams, job lists, the save policy, inference, trace, model operations,
+job tags, saved versions, deleting and renaming models with their
+versions, several validation datasets, hold limits, collapse warnings,
+derived datasets, chat sessions, the views of text models and traces
+computed by the server, requests and answers larger than a frame, imports,
+the queue, metrics, storage, permissions, paging, the heartbeat, the
+password login, projects and settings, batches, datasets parsed once with
+columns, windows, predict and importance jobs, the idle timeout, clean-up)
+— and prints TAP-like lines (an area it cannot check
 against this server, such as permissions without `--read-token`, says
 `# SKIP`); the exit status is 0 only when every check passed.
 
@@ -132,7 +139,7 @@ directory of them.
 
 ```cmake
 include(FetchContent)
-# no releases yet: pin a full commit SHA of the 1.0.0-dev branch, as the server and the program do
+# pin a release tag, or a full commit SHA of the 2.1.0-dev branch as the server and the program do
 FetchContent_Declare(neuromz_protocol GIT_REPOSITORY https://github.com/mzprog/neuromz-protocol.git GIT_TAG <commit SHA>)
 FetchContent_MakeAvailable(neuromz_protocol)
 target_link_libraries(app PRIVATE nmzp::nmzp)
@@ -166,10 +173,11 @@ This is protocol 1 (PROTOCOL [§5.4](PROTOCOL.md#54-versions) and
 [§16](PROTOCOL.md#16-versions-and-extensions)): its number changes only
 when the bytes on the wire change incompatibly, and then it is a new
 major, negotiated in the handshake; additions within protocol 1 come with
-capabilities. This repository versions the protocol: it is 1.0.0, its
-first release, and its MAJOR is the protocol's number;
+capabilities, and its minor counts those releases (1.0 with NeuroMZ 2.0,
+1.1 with 2.1; two peers speak the smaller). This repository versions the
+protocol: its MAJOR.MINOR is the protocol's version (1.1.0 speaks 1.1);
 the library, the program and the server move in lockstep at 2.x
-([DESIGN](docs/DESIGN.md) P39). Changes: [`CHANGELOG.md`](CHANGELOG.md).
+([DESIGN](docs/DESIGN.md), Versions and repositories). Changes: [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 

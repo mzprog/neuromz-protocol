@@ -27,7 +27,7 @@ static int g_n, g_pass, g_fail, g_skip;
 static char g_prefix[48];
 static char g_why[600];
 static int g_allow_client = 1, g_allow_server = 1, g_trace_enabled = 1;
-static long long g_max_epochs = 1000, g_max_layer = 0, g_max_frame = 65536, g_max_inflight = 1, g_idle = 0;
+static long long g_max_epochs = 1000, g_max_frame = 65536, g_idle = 0;
 static nmzp_client g_c; /* the main connection (train token) */
 
 /* ---------------------------------------------------------- reporting */
@@ -371,7 +371,6 @@ static void t_handshake(void) {
     EXPECT(nmzp_client_connect(&c, &e) == 0, "the handshake: %s", c.err);
     EXPECT(c.major == NMZP_PROTOCOL_MAJOR && c.user[0] && c.permissions[0] && c.max_inflight >= 1,
            "WELCOME lacks user, permissions or max_inflight, or the major is not %d", NMZP_PROTOCOL_MAJOR);
-    g_max_inflight = c.max_inflight;
     g_idle = c.idle_timeout;
     EXPECT(c.max_frame >= 65536 && c.max_frame_out >= 65536, "max_frame below 65536");
     /* the server's proof was checked by nmzp_client_connect */
@@ -716,8 +715,12 @@ static void t_server(void) {
     long long up = -1, started = 0;
     EXPECT(simple("health", NULL, NULL, &rp) == 0 && nmzp_get_str(rp.v, "status") && !strcmp(nmzp_get_str(rp.v, "status"), "ok"),
            "health: %s", rp.e.message);
-    EXPECT(nmzp_get_str(rp.v, "protocol") && !strcmp(nmzp_get_str(rp.v, "protocol"), NMZP_PROTOCOL),
-           "health: protocol is not %s", NMZP_PROTOCOL);
+    { /* the version both sides speak on this connection: the smaller minor of the two (§5.4) */
+        char agreed[16];
+        snprintf(agreed, sizeof agreed, "%d.%d", g_c.major, g_c.minor);
+        EXPECT(nmzp_get_str(rp.v, "protocol") && !strcmp(nmzp_get_str(rp.v, "protocol"), agreed),
+               "health: protocol is not %s, the version of this connection", agreed);
+    }
     reply_free(&rp);
     EXPECT(simple("server.info", NULL, NULL, &rp) == 0, "server.info: %s", rp.e.message);
     EXPECT(nmzp_get_str(rp.v, "name") && nmzp_get_str(rp.v, "version") && nmzp_get_str(rp.v, "library"),
@@ -746,7 +749,6 @@ static void t_capabilities(void) {
     }
     EXPECT(cpu, "the cpu backend is not available");
     EXPECT(nmzp_get_str(rp.v, "default_device"), "default_device missing");
-    EXPECT(nmzp_get(rp.v, "presets") && nmzp_get(rp.v, "presets")->n > 0, "no presets");
     sv = nmzp_get(rp.v, "save");
     al = nmzp_get(sv, "allowed");
     EXPECT(sv && nmzp_get_str(sv, "default") && al && al->n > 0, "save.default/allowed missing");
@@ -758,7 +760,6 @@ static void t_capabilities(void) {
     lim = nmzp_get(rp.v, "limits");
     EXPECT(lim, "limits missing");
     if (nmzp_get_int(lim, "max_epochs", &g_max_epochs) && g_max_epochs < 1) g_max_epochs = 1000;
-    if (!nmzp_get_int(lim, "max_layer_size", &g_max_layer) || g_max_layer < 1 || g_max_layer > 1000000000) g_max_layer = 0;
     tr = nmzp_get(rp.v, "trace");
     EXPECT(tr && nmzp_get_bool(tr, "enabled", &g_trace_enabled), "trace.enabled missing");
     EXPECT(nmzp_get(rp.v, "capabilities") && nmzp_get(rp.v, "capabilities")->type == NMZP_ARRAY, "capabilities missing");
@@ -845,14 +846,18 @@ static void t_datasets(void) {
     reply_free(&rp);
 }
 
+/* XOR's 2 4 1 with a fixed seed: the same first weights and (the generator is the model's) the same order of the
+ * samples on every server, so the training job checks the server trains and does not fail by chance (an unseeded
+ * start can end in XOR's local minimum, predicting 0.5 for two of the four rows). Seed 6 converges after 146 of
+ * the default 1000 epochs with the reference CPU kernels, the fast ones and the GPU alike. */
 static void create_xor(req *r, const char *name, const char *save) {
+    static const char *const args[] = {"2", "4", "1", "--seed", "6"};
+    size_t i;
     req_begin(r, "models.create");
     nmzp_mw_kstr(&r->w, "name", name);
     nmzp_mw_key(&r->w, "args");
     nmzp_mw_arr(&r->w);
-    nmzp_mw_str(&r->w, "2");
-    nmzp_mw_str(&r->w, "4");
-    nmzp_mw_str(&r->w, "1");
+    for (i = 0; i < sizeof args / sizeof *args; i++) nmzp_mw_str(&r->w, args[i]);
     nmzp_mw_end_arr(&r->w);
     if (save) nmzp_mw_kstr(&r->w, "save", save);
 }
@@ -893,21 +898,21 @@ static void t_models(void) {
     nmzp_mw_end_arr(&r.w);
     call(&r, &rp);
     EXPECT(is_error(&rp, "invalid_argument"), "a bad layer spec: %s", g_why);
-    EXPECT(strstr(rp.e.message, "layer spec"), "the library's message is not passed on: %s", rp.e.message);
+    EXPECT(strstr(rp.e.message, "'x'"), "the library's message (naming the layer) is not passed on: %s", rp.e.message);
     reply_free(&rp);
-    if (g_max_layer > 0) { /* a layer above the server's limit is refused before it is built (§15) */
-        char spec[40];
-        snprintf(spec, sizeof spec, "%lld:relu", g_max_layer + 1);
+    { /* a model beyond any memory is refused before it is built, saying what it needs (§15) */
+        int k;
         req_begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", nm("huge"));
         nmzp_mw_key(&r.w, "args");
         nmzp_mw_arr(&r.w);
         nmzp_mw_str(&r.w, "2");
-        nmzp_mw_str(&r.w, spec);
+        for (k = 0; k < 13; k++) nmzp_mw_str(&r.w, "46000:relu"); /* about 380 GiB with its gradients and moments */
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
         call(&r, &rp);
-        EXPECT(is_error(&rp, "invalid_argument"), "a layer above max_layer_size: %s", g_why);
+        EXPECT(is_error(&rp, "out_of_memory") && strstr(rp.e.message, "available"),
+               "a model beyond the memory available: %s", g_why);
         reply_free(&rp);
         simple("models.describe", "name", nm("huge"), &rp);
         EXPECT(is_error(&rp, "not_found"), "a refused model was stored: %s", g_why);
@@ -950,15 +955,22 @@ static void t_models(void) {
     EXPECT(is_error(&rp, "invalid_argument"), "options.lr = -1: %s", g_why);
     EXPECT(strstr(rp.e.message, "--lr"), "the option's message: %s", rp.e.message);
     reply_free(&rp);
-    req_begin(&r, "models.create");
+    req_begin(&r, "models.create"); /* a text model on a dataset: its 44 characters are the vocabulary */
     nmzp_mw_kstr(&r.w, "name", nm("names"));
-    nmzp_mw_kstr(&r.w, "preset", "names");
+    nmzp_mw_kstr(&r.w, "input", "text");
+    nmzp_mw_key(&r.w, "layers");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "16");
+    nmzp_mw_str(&r.w, "16:embed");
+    nmzp_mw_str(&r.w, "128:rnn");
+    nmzp_mw_str(&r.w, "44:out");
+    nmzp_mw_end_arr(&r.w);
     nmzp_mw_kstr(&r.w, "dataset", nm("names"));
     nmzp_mw_key(&r.w, "options");
     nmzp_mw_map(&r.w);
     nmzp_mw_kint(&r.w, "epochs", 1);
     nmzp_mw_end_map(&r.w);
-    EXPECT(call(&r, &rp) == 0, "a preset with a dataset: %s", rp.e.message);
+    EXPECT(call(&r, &rp) == 0, "a text model with a dataset: %s", rp.e.message);
     {
         int seq = 0;
         long long v = 0;
@@ -1021,9 +1033,47 @@ static void t_model_files(void) {
         EXPECT(nmzp_get_int(nmzp_get(rp.v, "model"), "params", &p) && p == 17, "the uploaded model has %lld parameters", p);
     }
     reply_free(&rp);
+    if (nmzp_client_has(&g_c, "model-dedupe")) { /* the uploaded file's SHA-256, so a client need not send it again */
+        char hex[65];
+        const char *had;
+        nmzp_sha256_hex(file.data, file.len, hex);
+        EXPECT(simple("models.describe", "name", nm("copy"), &rp) == 0, "models.describe of the upload: %s", rp.e.message);
+        had = nmzp_get_str(rp.v, "upload_sha256");
+        EXPECT(had && !strcmp(had, hex), "upload_sha256 is %s, the file's is %s", had ? had : "absent", hex);
+        reply_free(&rp);
+        EXPECT(simple("models.describe", "name", nm("xor"), &rp) == 0 && !nmzp_get(rp.v, "upload_sha256"),
+               "a model made by models.create has an upload_sha256");
+        reply_free(&rp);
+    }
     upload_on(&g_c, "models.upload", nm("copy"), NULL, file.data, file.len, "save", 0, &rp);
     EXPECT(is_error(&rp, "conflict"), "a second upload without overwrite: %s", g_why);
     reply_free(&rp);
+    { /* a model file cut short, or with a byte changed, is refused as it is checked, saying why */
+        char *bad = malloc(file.len);
+        if (bad) {
+            memcpy(bad, file.data, file.len);
+            upload_on(&g_c, "models.upload", nm("cut"), NULL, bad, file.len - 7, "save", 0, &rp);
+            EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "end of file"),
+                   "a model file cut short: %s", g_why);
+            reply_free(&rp);
+            bad[file.len / 2] ^= 0x10;
+            upload_on(&g_c, "models.upload", nm("cut"), NULL, bad, file.len, "save", 0, &rp);
+            EXPECT(is_error(&rp, "invalid_argument"), "a model file with a byte changed: %s", g_why);
+            reply_free(&rp);
+            free(bad);
+        }
+    }
+    { /* the stored upload is a model: it predicts */
+        req_begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", nm("copy"));
+        nmzp_mw_key(&r.w, "inputs");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_int(&r.w, 0);
+        nmzp_mw_end_arr(&r.w);
+        EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "outputs"), "models.predict of the upload: %s", rp.e.message);
+        reply_free(&rp);
+    }
     nmzp_buf_free(&file);
     upload_on(&g_c, "models.upload", nm("garbage"), NULL, "not a model", 11, "save", 0, &rp);
     EXPECT(is_error(&rp, "invalid_argument"), "a file that is not a model: %s", g_why);
@@ -1270,7 +1320,9 @@ static void t_save_policy(void) {
     EXPECT(call(&r, &rp) == 0, "save=client: %s", rp.e.message);
     EXPECT(nmzp_get_str(nmzp_get(rp.v, "model"), "storage") && !strcmp(nmzp_get_str(nmzp_get(rp.v, "model"), "storage"), "client"),
            "storage is not client");
-    EXPECT(nmzp_get_int(nmzp_get(rp.v, "model"), "expires", NULL), "a client model without expires");
+    /* capability storage: client models are kept by default, so they may have no expiry */
+    EXPECT(nmzp_client_has(&g_c, "storage") || nmzp_get_int(nmzp_get(rp.v, "model"), "expires", NULL),
+           "a client model without expires");
     reply_free(&rp);
     if (!g_allow_server) return;
     EXPECT(simple("models.describe", "name", nm("xor"), &rp) == 0, "the xor model");
@@ -1374,10 +1426,19 @@ static void t_inference(void) {
         EXPECT(nmzp_get_num(rp.v, "loss", NULL), "no loss");
     }
     reply_free(&rp);
+    if (nmzp_client_has(&g_c, "generate-settings")) { /* no length in the request or the model: refused */
+        req_begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", nm("names"));
+        nmzp_mw_kint(&r.w, "count", 1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument"), "generate with no length: %s", g_why);
+        reply_free(&rp);
+    }
     req_begin(&r, "models.generate");
     nmzp_mw_kstr(&r.w, "name", nm("names"));
     nmzp_mw_kint(&r.w, "count", 3);
     nmzp_mw_kint(&r.w, "seed", 5);
+    nmzp_mw_kint(&r.w, "length", 16);
     EXPECT(call(&r, &rp) == 0, "models.generate: %s", rp.e.message);
     EXPECT(nmzp_get_str(rp.v, "kind") && !strcmp(nmzp_get_str(rp.v, "kind"), "items"), "kind is not items");
     EXPECT(nmzp_get(rp.v, "items") && nmzp_get(rp.v, "items")->type == NMZP_ARRAY && nmzp_get(rp.v, "items")->n <= 3, "items");
@@ -1452,6 +1513,1382 @@ static void t_trace(void) {
     }
 }
 
+/* capability model-ops: models.step changes the current version in place, models.set too; models.reinit
+ * makes a new version; models.gradcheck reads the model */
+static void t_model_ops(void) {
+    req r;
+    reply rp;
+    nmzp_val *head = NULL;
+    nmzp_error e;
+    nmzp_buf lines;
+    long long v0 = 0, v = 0, step = 0, checked = 0;
+    double L = 0, La = 0;
+    int st, passed = 0;
+    if (!nmzp_client_has(&g_c, "model-ops")) return;
+    create_xor(&r, nm("ops"), g_allow_server ? "server" : "client");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    EXPECT(call(&r, &rp) == 0, "models.create: %s", rp.e.message);
+    nmzp_get_int(nmzp_get(rp.v, "model"), "version", &v0);
+    reply_free(&rp);
+    req_begin(&r, "models.step");
+    nmzp_mw_kstr(&r.w, "name", nm("ops"));
+    nmzp_mw_key(&r.w, "inputs");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 1);
+    nmzp_mw_int(&r.w, 0);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_key(&r.w, "target");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 1);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_buf_init(&lines);
+    st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &lines, &e);
+    nmzp_buf_free(&r.b);
+    nmzp_buf_free(&lines);
+    EXPECT(st == 0, "models.step: %s", e.message);
+    nmzp_get_int(head, "step", &step);
+    EXPECT(nmzp_get_num(head, "loss", &L) && nmzp_get_num(head, "loss_after", &La) && step == 1,
+           "the step's head: step %lld, loss and loss_after", step);
+    nmzp_val_free(head);
+    EXPECT(simple("models.describe", "name", nm("ops"), &rp) == 0, "models.describe: %s", rp.e.message);
+    nmzp_get_int(rp.v, "version", &v);
+    reply_free(&rp);
+    EXPECT(v == v0, "a step changed the version from %lld to %lld (it changes the current one in place)", v0, v);
+    req_begin(&r, "models.set");
+    nmzp_mw_kstr(&r.w, "name", nm("ops"));
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kfloat(&r.w, "lr", 0.25);
+    nmzp_mw_end_map(&r.w);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "config") && strstr(nmzp_get_str(rp.v, "config"), "lr 0.25"),
+           "models.set lr 0.25: %s", rp.status ? rp.e.message : "no config");
+    nmzp_get_int(nmzp_get(rp.v, "model"), "version", &v);
+    reply_free(&rp);
+    EXPECT(v == v0, "models.set changed the version (%lld)", v);
+    if (nmzp_client_has(&g_c, "training-settings")) { /* the settings by name, as `set` writes them */
+        const nmzp_val *tv;
+        req_begin(&r, "models.set");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "lr", "0.125");
+        nmzp_mw_kstr(&r.w, "batch", "2");
+        nmzp_mw_kstr(&r.w, "shuffle", "off");
+        nmzp_mw_end_map(&r.w);
+        EXPECT(call(&r, &rp) == 0, "models.set settings: %s", rp.e.message);
+        tv = nmzp_get(rp.v, "training");
+        EXPECT(nmzp_get_str(tv, "lr") && !strcmp(nmzp_get_str(tv, "lr"), "0.125") && nmzp_get_str(tv, "batch") &&
+                   !strcmp(nmzp_get_str(tv, "batch"), "2") && nmzp_get_str(tv, "shuffle") &&
+                   !strcmp(nmzp_get_str(tv, "shuffle"), "off") && nmzp_get_str(tv, "optimizer") && nmzp_get_str(tv, "loss"),
+               "models.set settings: the reply's training is not every setting with the new values");
+        reply_free(&rp);
+        req_begin(&r, "models.set"); /* all or nothing: a bad value changes none */
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "batch", "4");
+        nmzp_mw_kstr(&r.w, "lr", "-1");
+        nmzp_mw_end_map(&r.w);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "lr"), "models.set lr -1: %s", g_why);
+        reply_free(&rp);
+        req_begin(&r, "models.set");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "speed", "1");
+        nmzp_mw_end_map(&r.w);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "speed"), "models.set speed: %s", g_why);
+        reply_free(&rp);
+        req_begin(&r, "models.set");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_key(&r.w, "settings");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kstr(&r.w, "epochs", "3");
+        nmzp_mw_end_map(&r.w);
+        EXPECT(call(&r, &rp) == 0 && nmzp_get_str(nmzp_get(rp.v, "training"), "batch") &&
+                   !strcmp(nmzp_get_str(nmzp_get(rp.v, "training"), "batch"), "2"),
+               "models.set: a refused request changed a setting");
+        reply_free(&rp);
+    }
+    req_begin(&r, "models.gradcheck");
+    nmzp_mw_kstr(&r.w, "name", nm("ops"));
+    nmzp_mw_key(&r.w, "inputs");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_float(&r.w, 0.3);
+    nmzp_mw_float(&r.w, 0.7);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_key(&r.w, "target");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 1);
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "models.gradcheck: %s", rp.e.message);
+    nmzp_get_int(rp.v, "checked", &checked);
+    nmzp_get_bool(rp.v, "passed", &passed);
+    reply_free(&rp);
+    EXPECT(checked > 0 && passed, "gradcheck: %lld checked, passed %d", checked, passed);
+    req_begin(&r, "models.reinit");
+    nmzp_mw_kstr(&r.w, "name", nm("ops"));
+    nmzp_mw_kint(&r.w, "seed", 3);
+    EXPECT(call(&r, &rp) == 0, "models.reinit: %s", rp.e.message);
+    nmzp_get_int(nmzp_get(rp.v, "model"), "version", &v);
+    reply_free(&rp);
+    EXPECT(v == v0 + 1, "models.reinit made version %lld (a new one: %lld)", v, v0 + 1);
+    if (nmzp_client_has(&g_c, "download-resume")) { /* from an offset, the rest; the head has the whole hash */
+        nmzp_buf whole, tail;
+        nmzp_val *h1 = NULL, *h2 = NULL;
+        char hex[65];
+        nmzp_buf_init(&whole);
+        nmzp_buf_init(&tail);
+        req_begin(&r, "models.download");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        st = nmzp_call_download(&g_c, req_end(&r), &h1, nmzp_write_to_buf, &whole, &e);
+        nmzp_buf_free(&r.b);
+        req_begin(&r, "models.download");
+        nmzp_mw_kstr(&r.w, "name", nm("ops"));
+        nmzp_mw_kint(&r.w, "offset", 10);
+        if (st == 0) st = nmzp_call_download(&g_c, req_end(&r), &h2, nmzp_write_to_buf, &tail, &e);
+        nmzp_buf_free(&r.b);
+        nmzp_sha256_hex(whole.data, whole.len, hex);
+        passed = st == 0 && whole.len > 10 && tail.len == whole.len - 10 && !memcmp(tail.data, whole.data + 10, tail.len) &&
+                 nmzp_get_str(h2, "sha256") && !strcmp(nmzp_get_str(h2, "sha256"), hex);
+        nmzp_val_free(h1);
+        nmzp_val_free(h2);
+        nmzp_buf_free(&whole);
+        nmzp_buf_free(&tail);
+        EXPECT(passed, "a download from offset 10 is the rest of the file, its head the whole file's sha256 (%s)", e.message);
+    }
+    simple("models.delete", "name", nm("ops"), &rp);
+    reply_free(&rp);
+}
+
+/* capability job-tags: a job's tags, and jobs.list's tag filter */
+static void t_job_tags(void) {
+    req r;
+    reply rp;
+    const nmzp_val *it, *tg;
+    char tag[64];
+    if (!nmzp_client_has(&g_c, "job-tags")) return;
+    snprintf(tag, sizeof tag, "%s", nm("tag")); /* this run's own: a server may keep older runs' jobs */
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_end_map(&r.w);
+    nmzp_mw_key(&r.w, "tags");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, tag);
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "jobs.train with tags: %s", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "jobs.list");
+    nmzp_mw_kstr(&r.w, "tag", tag);
+    EXPECT(call(&r, &rp) == 0, "jobs.list tag: %s", rp.e.message);
+    it = nmzp_get(rp.v, "items");
+    tg = it && it->n ? nmzp_get(it->items[0], "tags") : NULL;
+    EXPECT(it && it->n == 1 && tg && tg->n == 1 && nmzp_str(tg->items[0]) && !strcmp(nmzp_str(tg->items[0]), tag),
+           "jobs.list tag lists the one job, with its tags");
+    reply_free(&rp);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_key(&r.w, "tags");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "bad tag");
+    nmzp_mw_end_arr(&r.w);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "a tag that is not a name: %s", g_why);
+    reply_free(&rp);
+}
+
+static void t_model_versions(void) {
+    req r;
+    reply rp;
+    char jid[32] = "", got[32] = "", ver[80];
+    if (!nmzp_client_has(&g_c, "model-versions")) return;
+    snprintf(ver, sizeof ver, "%s@confv", nm("xor"));
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_kstr(&r.w, "as", "confv");
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_end_map(&r.w);
+    EXPECT(call(&r, &rp) == 0, "jobs.train as: %s", rp.e.message);
+    if (rp.v && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+    reply_free(&rp);
+    if (!jid[0]) return;
+    wait_state(jid, "succeeded", 120, got, sizeof got);
+    EXPECT(!strcmp(got, "succeeded"), "the job saving a version: %s", got);
+    EXPECT(simple("models.describe", "name", ver, &rp) == 0, "models.describe %s: %s", ver, rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", ver);
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "training a saved version: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.reinit");
+    nmzp_mw_kstr(&r.w, "name", ver);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.reinit of a saved version: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "jobs.predict");
+    nmzp_mw_kstr(&r.w, "model", ver);
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    EXPECT(call(&r, &rp) == 0, "jobs.predict on a saved version: %s", rp.e.message);
+    if (rp.v && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+    reply_free(&rp);
+    wait_state(jid, "succeeded", 120, got, sizeof got); /* the version is deleted below: not while a job reads it */
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_kstr(&r.w, "as", "not a name");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "an \"as\" that is not a name: %s", g_why);
+    reply_free(&rp);
+    EXPECT(simple("models.delete", "name", ver, &rp) == 0, "models.delete %s: %s", ver, rp.e.message);
+    reply_free(&rp);
+}
+
+static void t_train_validations(void) {
+    req r;
+    reply rp;
+    char jid[32] = "", got[32] = "";
+    const nmzp_val *v;
+    if (!nmzp_client_has(&g_c, "train-validations")) return;
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_key(&r.w, "validations");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, nm("xor"));
+    nmzp_mw_str(&r.w, nm("xor"));
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_end_map(&r.w);
+    EXPECT(call(&r, &rp) == 0, "jobs.train validations: %s", rp.e.message);
+    if (rp.v && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+    v = rp.v ? nmzp_get(rp.v, "validations") : NULL;
+    EXPECT(v && v->n == 2 && nmzp_get_str(rp.v, "validation"), "the job's object: validations (2) and validation (the first)");
+    reply_free(&rp);
+    if (jid[0]) wait_state(jid, "succeeded", 120, got, sizeof got);
+    EXPECT(!strcmp(got, "succeeded"), "the job with two validation datasets: %s", got);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_kstr(&r.w, "validation", nm("xor"));
+    nmzp_mw_key(&r.w, "validations");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, nm("xor"));
+    nmzp_mw_end_arr(&r.w);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "validation and validations together: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_key(&r.w, "validations");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, nm("xor"));
+    nmzp_mw_str(&r.w, nm("no-such-set"));
+    nmzp_mw_end_arr(&r.w);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "a validation dataset that does not exist: %s", g_why);
+    reply_free(&rp);
+}
+
+static void t_hold_limits(void) {
+    req r;
+    reply rp;
+    const nmzp_val *b;
+    long long ex = 0;
+    if (!nmzp_client_has(&g_c, "hold-limits")) return;
+    req_begin(&r, "batches.create");
+    nmzp_mw_kstr(&r.w, "label", nm("hl"));
+    nmzp_mw_kint(&r.w, "jobs", 1);
+    EXPECT(call(&r, &rp) == 0, "batches.create jobs 1: %s", rp.e.message);
+    b = rp.v ? nmzp_get(rp.v, "batch") : NULL;
+    EXPECT(b && nmzp_get_int(b, "expected", &ex) && ex == 1, "the batch's \"expected\": 1");
+    if (b && nmzp_get_str(b, "id")) {
+        char id[32];
+        snprintf(id, sizeof id, "%s", nmzp_get_str(b, "id"));
+        reply_free(&rp);
+        simple("batches.delete", "id", id, &rp);
+    }
+    reply_free(&rp);
+    req_begin(&r, "batches.create");
+    nmzp_mw_kint(&r.w, "jobs", 0);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "batches.create jobs 0: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "batches.create");
+    nmzp_mw_kint(&r.w, "jobs", 100000);
+    if (call(&r, &rp) == 0) { /* a server whose limits hold 100000 jobs: nothing to refuse */
+        b = rp.v ? nmzp_get(rp.v, "batch") : NULL;
+        if (b && nmzp_get_str(b, "id")) {
+            char id[32];
+            snprintf(id, sizeof id, "%s", nmzp_get_str(b, "id"));
+            reply_free(&rp);
+            simple("batches.delete", "id", id, &rp);
+        }
+    } else {
+        EXPECT(is_error(&rp, "queue_full") && rp.e.message[0] && strstr(rp.e.message, "fit"),
+               "a batch of 100000 jobs is refused whole, saying how many fit: %s", g_why);
+    }
+    reply_free(&rp);
+}
+
+/* a "warnings" array that has code */
+static int has_warning(const nmzp_val *wa, const char *code) {
+    size_t i;
+    for (i = 0; wa && i < wa->n; i++)
+        if (nmzp_get_str(wa->items[i], "code") && !strcmp(nmzp_get_str(wa->items[i], "code"), code) &&
+            nmzp_get_str(wa->items[i], "message"))
+            return 1;
+    return 0;
+}
+
+static void t_job_warnings(void) {
+    static const char k_huge[] = "100000,200000,1\n-150000,50000,0\n120000,-90000,1\n-80000,-70000,0\n";
+    req r;
+    reply rp;
+    char jid[32] = "", got[32] = "";
+    const nmzp_val *h;
+    size_t i;
+    int in_event = 0;
+    if (!nmzp_client_has(&g_c, "job-warnings")) return;
+    EXPECT(upload_on(&g_c, "datasets.upload", nm("huge"), "csv", k_huge, strlen(k_huge), NULL, 1, &rp) == 0, "upload %s: %s",
+           nm("huge"), rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", nm("huge"));
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_str(&r.w, "4:tanh");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_str(&r.w, "--normalize");
+    nmzp_mw_str(&r.w, "none");
+    nmzp_mw_end_arr(&r.w);
+    if (g_allow_server) nmzp_mw_kstr(&r.w, "save", "server");
+    else nmzp_mw_kstr(&r.w, "save", "client");
+    EXPECT(call(&r, &rp) == 0, "models.create %s (no normalization): %s", nm("huge"), rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("huge"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("huge"));
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_end_map(&r.w);
+    if (call(&r, &rp) == 0 && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+    reply_free(&rp);
+    EXPECT(jid[0], "jobs.train on inputs of 100000");
+    if (!jid[0]) return;
+    wait_state(jid, "succeeded", 120, got, sizeof got);
+    EXPECT(!strcmp(got, "succeeded"), "the job: %s", got);
+    req_begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", jid);
+    nmzp_mw_kbool(&r.w, "history", 1);
+    EXPECT(call(&r, &rp) == 0, "jobs.status history: %s", rp.e.message);
+    EXPECT(rp.v && has_warning(nmzp_get(rp.v, "warnings"), "large_preactivation"),
+           "the job's object: warnings has large_preactivation with a message");
+    h = rp.v ? nmzp_get(rp.v, "history") : NULL;
+    for (i = 0; h && i < h->n; i++) in_event |= has_warning(nmzp_get(h->items[i], "warnings"), "large_preactivation");
+    EXPECT(in_event, "the epoch event that found it carries it in \"warnings\"");
+    reply_free(&rp);
+    simple("models.delete", "name", nm("huge"), &rp);
+    reply_free(&rp);
+    simple("datasets.delete", "name", nm("huge"), &rp);
+    reply_free(&rp);
+}
+
+/* datasets.derive: the request with "from", the column file as the stream */
+static int derive(const char *name, const char *from, const char *cols, reply *rp) {
+    req r;
+    memset(rp, 0, sizeof *rp);
+    req_begin(&r, "datasets.derive");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kstr(&r.w, "from", from);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    nmzp_mw_kint(&r.w, "size", (long long)strlen(cols));
+    rp->status = nmzp_call_upload_mem(&g_c, req_end(&r), cols, strlen(cols), &rp->v, &rp->e);
+    nmzp_buf_free(&r.b);
+    return rp->status;
+}
+
+/* capability chat: a session keeps the model and its cache between turns (the second turn reuses the first's
+ * positions), a turn streams its answer as a download, a closed session is gone, and the chat format is a model
+ * setting (models.set chat_user, chat_agent) */
+static int chat_turn(const char *sid, const char *prime, nmzp_buf *text, long long *reused, nmzp_error *e) {
+    req r;
+    nmzp_val *head = NULL, *end = NULL;
+    int st;
+    req_begin(&r, "chat.turn");
+    nmzp_mw_kstr(&r.w, "session", sid);
+    nmzp_mw_kstr(&r.w, "prime", prime);
+    nmzp_mw_kint(&r.w, "length", 6);
+    nmzp_mw_kint(&r.w, "seed", 1);
+    nmzp_mw_key(&r.w, "stop");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "U:");
+    nmzp_mw_end_arr(&r.w);
+    st = nmzp_call_download_end(&g_c, req_end(&r), &head, nmzp_write_to_buf, text, &end, e);
+    nmzp_buf_free(&r.b);
+    *reused = -1;
+    nmzp_get_int(end, "reused", reused);
+    nmzp_val_free(head);
+    nmzp_val_free(end);
+    return st;
+}
+
+/* capability model-import: a file held by content and resumable, what models.import refuses, and that a failed
+ * import keeps the files (a whole import is the program's smoke test, with a checkpoint's files) */
+static void t_import(void) {
+    static const char cfg[] = "{\"model_type\": \"gpt2\"}\n";
+    char sha[65];
+    req r;
+    reply rp;
+    long long off = -1;
+    if (!nmzp_client_has(&g_c, "model-import")) return;
+    nmzp_sha256_hex(cfg, sizeof cfg - 1, sha);
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == 0, "models.import_offset of a new file: %s",
+           rp.status ? rp.e.message : "not 0");
+    reply_free(&rp);
+    req_begin(&r, "models.import_upload"); /* the first 5 bytes, then the rest from there */
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "offset", 0);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    {
+        nmzp_error e;
+        nmzp_val *out = NULL;
+        int st;
+        /* a whole stream of 5 bytes for a file of more: refused, the 5 bytes kept */
+        st = nmzp_call_upload_mem(&g_c, req_end(&r), cfg, 5, &out, &e);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(out);
+        EXPECT(st != 0, "models.import_upload: a stream shorter than size - offset was taken");
+    }
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    off = -1;
+    call(&r, &rp);
+    nmzp_get_int(rp.v, "offset", &off);
+    reply_free(&rp);
+    req_begin(&r, "models.import_upload");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "offset", off >= 0 && off <= 5 ? off : 0);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    {
+        nmzp_error e;
+        nmzp_val *out = NULL;
+        long long from = off >= 0 && off <= 5 ? off : 0;
+        EXPECT(nmzp_call_upload_mem(&g_c, req_end(&r), cfg + from, sizeof cfg - 1 - (size_t)from, &out, &e) == 0 &&
+                   nmzp_get_str(out, "sha256") && !strcmp(nmzp_get_str(out, "sha256"), sha),
+               "models.import_upload from offset %lld: %s", from, e.message);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(out);
+    }
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    off = -1;
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == (long long)(sizeof cfg - 1),
+           "models.import_offset of a whole file: %lld", off);
+    reply_free(&rp);
+#define IMPORT_REQ(PATH, IMPORT, SHA)                                                                                  \
+    do {                                                                                                               \
+        req_begin(&r, "models.import");                                                                                \
+        nmzp_mw_kstr(&r.w, "name", nm("imp"));                                                                         \
+        nmzp_mw_kstr(&r.w, "import", IMPORT);                                                                          \
+        nmzp_mw_key(&r.w, "files");                                                                                    \
+        nmzp_mw_arr(&r.w);                                                                                             \
+        nmzp_mw_map(&r.w);                                                                                             \
+        nmzp_mw_kstr(&r.w, "path", PATH);                                                                              \
+        nmzp_mw_kstr(&r.w, "sha256", SHA);                                                                             \
+        nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));                                                       \
+        nmzp_mw_end_map(&r.w);                                                                                         \
+        nmzp_mw_end_arr(&r.w);                                                                                         \
+        call(&r, &rp);                                                                                                 \
+    } while (0)
+    IMPORT_REQ("../config.json", ".", sha);
+    EXPECT(is_error(&rp, "bad_request"), "models.import of a path outside the folder: %s", g_why);
+    reply_free(&rp);
+    IMPORT_REQ("config.json", ".", "0000000000000000000000000000000000000000000000000000000000000000");
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "config.json"), "models.import of a file the server "
+           "does not hold: %s", g_why);
+    reply_free(&rp);
+    IMPORT_REQ("config.json", ".", sha); /* no weights there: the library's message, and the file kept */
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "weights"), "models.import without weights: %s", g_why);
+    reply_free(&rp);
+#undef IMPORT_REQ
+    req_begin(&r, "models.import_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("imp"));
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+    off = -1;
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "offset", &off) && off == (long long)(sizeof cfg - 1),
+           "a failed import did not keep its file (%lld bytes held)", off);
+    reply_free(&rp);
+    if (nmzp_client_has(&g_c, "storage")) { /* the kept file counts against the quotas, as an import's */
+        long long imports = -1;
+        req_begin(&r, "storage.usage");
+        EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "imports", &imports) && imports >= (long long)(sizeof cfg - 1),
+               "storage.usage: a failed import's file is not counted in \"imports\" (%lld)", imports);
+        reply_free(&rp);
+    }
+}
+
+/* models.gates, models.attention: a text model's statistics over a text, and over its training data (the
+ * dataset its job trained on), computed by the server: the numbers, never the model */
+static void make_text_model(const char *name, const char *block) {
+    req r;
+    reply rp;
+    req_begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "text");
+    nmzp_mw_str(&r.w, "32");
+    nmzp_mw_str(&r.w, "8:embed");
+    nmzp_mw_str(&r.w, block);
+    nmzp_mw_str(&r.w, "96:out");
+    nmzp_mw_str(&r.w, "--seed");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", name, rp.e.message);
+    reply_free(&rp);
+}
+
+static void t_inspect(void) {
+    req r;
+    reply rp;
+    const nmzp_val *ls, *l0, *h;
+    long long n = -1, steps = -1, units = -1, k, total;
+    char jid[32], state[32];
+    if (!nmzp_client_has(&g_c, "model-inspect")) return;
+    make_text_model(nm("gates"), "8:lstm");
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    nmzp_mw_kstr(&r.w, "text", "Hello world\r\nagain");
+    EXPECT(call(&r, &rp) == 0, "models.gates over a text: %s", rp.e.message);
+    ls = rp.v ? nmzp_get(rp.v, "layers") : NULL;
+    l0 = ls && ls->n == 1 ? ls->items[0] : NULL;
+    h = l0 ? nmzp_get(l0, "hist") : NULL;
+    EXPECT(rp.v && nmzp_get_int(rp.v, "characters", &n) && n == 17 && nmzp_is_nil(nmzp_get(rp.v, "dataset")) && l0 &&
+               nmzp_get_int(l0, "steps", &steps) && steps == 17 && nmzp_get_int(l0, "units", &units) && units == 8 &&
+               nmzp_get(l0, "sums") && nmzp_get(l0, "sums")->n == 32 && h && h->n == 4,
+           "models.gates: 17 characters (CRLF read as LF), one lstm layer of 8 units, its sums and bins");
+    for (k = 0, total = 0; h && k < 4; k++) { /* the i f o gates' values, each in one bin */
+        size_t b;
+        for (b = 0; k != 2 && b < h->items[k]->n; b++) {
+            long long v = 0;
+            nmzp_int(h->items[k]->items[b], &v);
+            total += v;
+        }
+    }
+    EXPECT(total == 3 * steps * units, "models.gates: the bins hold every gate value once (%lld)", total);
+    reply_free(&rp);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "training data"),
+           "models.gates of an untrained model without a text: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    nmzp_mw_kstr(&r.w, "text", "Hello \x7f");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "U+007F"), "a character outside the vocabulary: %s",
+           g_why);
+    reply_free(&rp);
+    /* trained one epoch on the names: their first characters without a text */
+    EXPECT(submit(nm("gates"), nm("names"), g_allow_server ? "server" : "client", 1, 0, jid, sizeof jid, &rp) == 0,
+           "jobs.train (a text model): %s", rp.e.message);
+    reply_free(&rp);
+    wait_state(jid, "succeeded", 120, state, sizeof state);
+    EXPECT(!strcmp(state, "succeeded"), "the text model's job: %s", state);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("gates"));
+    nmzp_mw_kint(&r.w, "chars", 40);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "dataset") && !strcmp(nmzp_get_str(rp.v, "dataset"), nm("names")) &&
+               nmzp_get_int(rp.v, "characters", &n) && n == 40,
+           "models.gates over the training data: %s", rp.status ? rp.e.message : "not the names' 40 characters");
+    reply_free(&rp);
+    make_text_model(nm("attn"), "8:heads=2");
+    req_begin(&r, "models.attention");
+    nmzp_mw_kstr(&r.w, "name", nm("attn"));
+    nmzp_mw_kstr(&r.w, "text", "the cat sat on the mat");
+    nmzp_mw_kint(&r.w, "head", 2);
+    EXPECT(call(&r, &rp) == 0, "models.attention over a text: %s", rp.e.message);
+    ls = rp.v ? nmzp_get(rp.v, "layers") : NULL;
+    l0 = ls && ls->n == 1 ? ls->items[0] : NULL;
+    {
+        size_t wn = 0;
+        long long heads = -1, window = -1, q = -1;
+        const void *wb = nmzp_bin(nmzp_get(rp.v, "weights"), &wn);
+        EXPECT(rp.v && nmzp_get_int(rp.v, "heads", &heads) && heads == 2 && nmzp_get_int(rp.v, "window", &window) &&
+                   window == 32 && nmzp_get(rp.v, "ids") && nmzp_get(rp.v, "ids")->n == 22 && wb && wn == 22 * 22 * 4 && l0 &&
+                   nmzp_get_int(l0, "queries", &q) && q == 20 && nmzp_get(l0, "mass")->n == 18 &&
+                   nmzp_get(l0, "entropy")->n == 2,
+               "models.attention: 2 heads, the first window's ids and one head's weights (22 x 22), 20 queries");
+    }
+    reply_free(&rp);
+    req_begin(&r, "models.attention");
+    nmzp_mw_kstr(&r.w, "name", nm("attn"));
+    nmzp_mw_kstr(&r.w, "text", "the cat");
+    nmzp_mw_kint(&r.w, "layer", 2);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "fewer attention layers"),
+           "models.attention layer 2 of a one-block model: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.gates");
+    nmzp_mw_kstr(&r.w, "name", nm("attn"));
+    nmzp_mw_kstr(&r.w, "text", "the cat");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "no gated layer"), "models.gates without lstm: %s",
+           g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", nm("gates"), &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", nm("attn"), &rp);
+    reply_free(&rp);
+}
+
+/* trace-views: the program's views of a trace and a step made by the server from the program's sample (only the
+ * lines come back), and a comparison's numbers for one model */
+static void tensor_arg(nmzp_mw *w, const char *k, const int *shape, int rank, const float *v, size_t n) {
+    int i;
+    nmzp_mw_key(w, k);
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "shape");
+    nmzp_mw_arr(w);
+    for (i = 0; i < rank; i++) nmzp_mw_int(w, shape[i]);
+    nmzp_mw_end_arr(w);
+    nmzp_mw_key(w, "data");
+    nmzp_mw_f32(w, v, n);
+    nmzp_mw_end_map(w);
+}
+
+/* the bytes of needle somewhere in p[0..n) (memmem is not everywhere) */
+static int has_bytes(const char *p, size_t n, const char *needle) {
+    size_t k = strlen(needle), i;
+    for (i = 0; p && i + k <= n; i++)
+        if (!memcmp(p + i, needle, k)) return 1;
+    return 0;
+}
+
+static void t_trace_views(void) {
+    static const float x[2] = {1, 0}, t[1] = {1};
+    static const int xs[2] = {1, 2}, ts[2] = {1, 1};
+    req r;
+    reply rp;
+    nmzp_val *head = NULL;
+    nmzp_error e;
+    nmzp_buf text;
+    long long size = -1;
+    int st;
+    if (!nmzp_client_has(&g_c, "trace-views")) return;
+    req_begin(&r, "models.trace");
+    nmzp_mw_kstr(&r.w, "name", nm("xor"));
+    nmzp_mw_key(&r.w, "view");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kbool(&r.w, "ascii", 1);
+    nmzp_mw_end_map(&r.w);
+    tensor_arg(&r.w, "x", xs, 2, x, 2);
+    tensor_arg(&r.w, "t", ts, 2, t, 1);
+    nmzp_buf_init(&text);
+    st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text, &e);
+    nmzp_buf_free(&r.b);
+    EXPECT(st == 0, "models.trace view: %s", e.message);
+    EXPECT(head && nmzp_get_str(head, "format") && !strcmp(nmzp_get_str(head, "format"), "text") &&
+               nmzp_get_int(head, "size", &size) && size == (long long)text.len && nmzp_get(head, "loss"),
+           "models.trace view: the head says the text, its size and the loss");
+    EXPECT(text.len > 0 && has_bytes(text.data, text.len, "FORWARD PASS") && text.data[text.len - 1] == '\n' &&
+               !has_bytes(text.data, text.len, "\xe2"),
+           "models.trace view: the lines of the program's view (ASCII asked: no Unicode)");
+    nmzp_val_free(head);
+    head = NULL;
+    nmzp_buf_free(&text);
+    req_begin(&r, "models.trace"); /* a sample of the wrong size */
+    nmzp_mw_kstr(&r.w, "name", nm("xor"));
+    nmzp_mw_key(&r.w, "view");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_end_map(&r.w);
+    tensor_arg(&r.w, "x", xs, 2, x, 1);
+    tensor_arg(&r.w, "t", ts, 2, t, 1);
+    nmzp_buf_init(&text);
+    st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text, &e);
+    nmzp_buf_free(&r.b);
+    EXPECT(st == 1 && !strcmp(e.name, "bad_request"), "a view's x of the wrong size: %s", e.name);
+    nmzp_val_free(head);
+    head = NULL;
+    nmzp_buf_free(&text);
+    make_text_model(nm("surv"), "8:lstm");
+    { /* a text model's target as classes: the view of the same pass as with the one-hot target */
+        static const int32_t next_ids[3] = {41, 42, 43};
+        static const float ids[3] = {40, 41, 42};
+        static const int xs3[2] = {1, 3}, ts3[3] = {1, 3, 96}; /* make_text_model's vocabulary: 96 */
+        float *onehot = calloc(3 * 96, sizeof *onehot);
+        nmzp_buf text2;
+        int k, ok;
+        EXPECT(onehot != NULL, "out of memory");
+        for (k = 0; k < 3; k++) onehot[k * 96 + next_ids[k]] = 1.0f;
+        req_begin(&r, "models.trace");
+        nmzp_mw_kstr(&r.w, "name", nm("surv"));
+        nmzp_mw_key(&r.w, "view");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kbool(&r.w, "ascii", 1);
+        nmzp_mw_end_map(&r.w);
+        tensor_arg(&r.w, "x", xs3, 2, ids, 3);
+        tensor_arg(&r.w, "t", ts3, 3, onehot, 3 * 96);
+        free(onehot);
+        nmzp_buf_init(&text);
+        st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text, &e);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        head = NULL;
+        req_begin(&r, "models.trace");
+        nmzp_mw_kstr(&r.w, "name", nm("surv"));
+        nmzp_mw_key(&r.w, "view");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kbool(&r.w, "ascii", 1);
+        nmzp_mw_end_map(&r.w);
+        tensor_arg(&r.w, "x", xs3, 2, ids, 3);
+        nmzp_mw_key(&r.w, "t");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_key(&r.w, "shape");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_int(&r.w, 3);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, next_ids, 3);
+        nmzp_mw_end_map(&r.w);
+        nmzp_buf_init(&text2);
+        ok = st == 0 && nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text2, &e) == 0;
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        head = NULL;
+        k = ok && text.len > 0 && text.len == text2.len && !memcmp(text.data, text2.data, text.len);
+        nmzp_buf_free(&text);
+        nmzp_buf_free(&text2);
+        EXPECT(ok, "models.trace view of a text model: %s", e.message);
+        EXPECT(k, "models.trace view: a target as classes gives another view than the same target one-hot");
+    }
+    req_begin(&r, "models.survival");
+    nmzp_mw_kstr(&r.w, "name", nm("surv"));
+    {
+        static const int32_t ids[4] = {40, 41, 42, 43};
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, 4);
+    }
+    {
+        long long steps = -1;
+        size_t hn = 0, cn = 0;
+        EXPECT(call(&r, &rp) == 0, "models.survival: %s", rp.e.message);
+        EXPECT(rp.v && nmzp_get_str(rp.v, "kind") && !strcmp(nmzp_get_str(rp.v, "kind"), "lstm") &&
+                   nmzp_get_int(rp.v, "steps", &steps) && steps == 3 && nmzp_bin(nmzp_get(rp.v, "h"), &hn) &&
+                   hn == 3 * 8 && nmzp_get(rp.v, "loss") && nmzp_bin(nmzp_get(rp.v, "c"), &cn) && cn == 3 * 8,
+               "models.survival: an lstm's numbers over 3 steps (h and c: bin (f64) of 3)");
+        reply_free(&rp);
+    }
+    simple("models.delete", "name", nm("surv"), &rp);
+    reply_free(&rp);
+}
+
+/* xor's predictions of k samples (the four inputs in turn), checked: 1 = right */
+static int xor_right(const reply *rp, int k) {
+    size_t n = 0;
+    const unsigned char *out = nmzp_bin(nmzp_get(rp->v, "outputs"), &n);
+    float *y;
+    int i, ok;
+    if (!out || n != (size_t)k * 4 || !(y = malloc(n))) return 0;
+    nmzp_f32_read(out, (size_t)k, y);
+    for (i = 0, ok = 1; i < k; i++) ok &= (y[i] > 0.5f) == (i % 4 == 1 || i % 4 == 2);
+    free(y);
+    return ok;
+}
+
+static void xor_request(req *r, int k, size_t padding) {
+    float *in = malloc((size_t)k * 2 * sizeof *in);
+    unsigned char *pad = calloc(padding ? padding : 1, 1);
+    int i;
+    req_begin(r, "models.predict");
+    nmzp_mw_kstr(&r->w, "name", nm("xor"));
+    for (i = 0; in && i < k; i++) {
+        in[2 * i] = (float)((i % 4) / 2);
+        in[2 * i + 1] = (float)(i % 2);
+    }
+    nmzp_mw_key(&r->w, "inputs");
+    if (in) nmzp_mw_f32(&r->w, in, (size_t)k * 2);
+    else nmzp_mw_nil(&r->w);
+    if (padding) { /* an argument the operation ignores (§7.1): the request's size */
+        nmzp_mw_key(&r->w, "padding");
+        if (pad) nmzp_mw_bin(&r->w, pad, padding);
+        else nmzp_mw_nil(&r->w);
+    }
+    free(in);
+    free(pad);
+}
+
+/* messages larger than a frame (§8.3, capability large-messages): a request past the server's max_frame travels as a
+ * stream of its map and is answered as one in a frame is; an answer past the client's frame comes as a stream to a
+ * client that takes one, and is payload_too_large to one that does not; a stream whose map names another operation
+ * than its head is bad_request, one over max_message payload_too_large before its bytes */
+static void t_large_messages(void) {
+    nmzp_client c;
+    req r;
+    reply rp;
+    if (!nmzp_client_has(&g_c, "large-messages")) return;
+    EXPECT(g_c.max_message > g_c.max_frame && g_c.max_message_out > g_c.max_frame_out,
+           "WELCOME gives no max_message above max_frame, or no max_message_out to a client that gave max_message");
+    xor_request(&r, 4, (size_t)g_max_frame + 1000);
+    EXPECT(r.b.len > (size_t)g_max_frame, "the request is not larger than the greeting's max_frame");
+    EXPECT(call(&r, &rp) == 0, "models.predict sent as a stream: %s", rp.e.message);
+    EXPECT(xor_right(&rp, 4), "models.predict sent as a stream: not XOR's answers");
+    reply_free(&rp);
+    /* an answer larger than the client's frames: 20000 samples' outputs and predictions to a 64 KiB frame */
+    nmzp_client_init(&c, g_host, g_port, g_token);
+    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    c.allow_no_auth = 1;
+    c.max_frame_in = 65536;
+    EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
+    EXPECT(c.max_frame_out == 65536 && c.max_message_out > 65536,
+           "a client's max_frame 65536: max_frame_out %lu, max_message_out %llu", (unsigned long)c.max_frame_out,
+           (unsigned long long)c.max_message_out);
+    xor_request(&r, 20000, 0);
+    call_on(&c, &r, &rp);
+    nmzp_client_close(&c);
+    EXPECT(rp.status == 0, "models.predict answered as a stream: %s", rp.e.message);
+    EXPECT(xor_right(&rp, 20000), "models.predict answered as a stream: not XOR's answers");
+    reply_free(&rp);
+    nmzp_client_init(&c, g_host, g_port, g_token); /* the same to a client that takes no answer as a stream */
+    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    c.allow_no_auth = 1;
+    c.max_frame_in = 65536;
+    c.max_message_in = 0;
+    EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
+    xor_request(&r, 20000, 0);
+    call_on(&c, &r, &rp);
+    nmzp_client_close(&c);
+    EXPECT(rp.status == 1 && is_error(&rp, "payload_too_large"),
+           "an answer larger than a frame to a client without max_message: %s", rp.e.name);
+    reply_free(&rp);
+    { /* raw: a map that names another operation than the head; a size over max_message */
+        nmzp_buf head, end;
+        nmzp_mw w;
+        unsigned char digest[32];
+        size_t at;
+        int ok;
+        if (!session(&c)) return;
+        xor_request(&r, 4, (size_t)g_max_frame + 1000);
+        req_end(&r);
+        nmzp_buf_init(&head);
+        nmzp_mw_init(&w, &head);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "op", "models.describe");
+        nmzp_mw_kint(&w, "request_size", (long long)r.b.len);
+        nmzp_mw_end_map(&w);
+        nmzp_client_send(&c, NMZP_REQUEST, NMZP_MORE, 1, head.data, head.len);
+        for (at = 0; at < r.b.len; at += 65536)
+            nmzp_client_send(&c, NMZP_DATA, NMZP_MORE, 1, r.b.data + at, r.b.len - at < 65536 ? r.b.len - at : 65536);
+        nmzp_sha256_of(r.b.data, r.b.len, digest);
+        nmzp_buf_init(&end);
+        nmzp_mw_init(&w, &end);
+        nmzp_mw_map(&w);
+        nmzp_mw_kint(&w, "size", (long long)r.b.len);
+        nmzp_mw_kbin(&w, "sha256", digest, 32);
+        nmzp_mw_end_map(&w);
+        nmzp_client_send(&c, NMZP_END, 0, 1, end.data, end.len);
+        nmzp_buf_free(&end);
+        nmzp_buf_free(&r.b);
+        nmzp_buf_free(&head);
+        if (!expect_error_on(&c, 1, "bad_request", 0)) {
+            nmzp_client_close(&c);
+            EXPECT(0, "a stream whose map names another operation: %s", g_why);
+        }
+        nmzp_buf_init(&head);
+        nmzp_mw_init(&w, &head);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "op", "models.predict");
+        nmzp_mw_kint(&w, "request_size", (long long)c.max_message + 1);
+        nmzp_mw_end_map(&w);
+        nmzp_client_send(&c, NMZP_REQUEST, NMZP_MORE, 2, head.data, head.len);
+        nmzp_buf_free(&head);
+        ok = expect_error_on(&c, 2, "payload_too_large", 0);
+        nmzp_client_close(&c);
+        EXPECT(ok, "a request over max_message: %s", g_why);
+    }
+}
+
+static void t_chat(void) {
+    req r;
+    reply rp;
+    nmzp_error e;
+    nmzp_buf a1, a2;
+    char sid[64] = "", prime[256];
+    long long reused1 = -1, reused2 = -1;
+    if (!nmzp_client_has(&g_c, "chat")) return;
+    req_begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "text");
+    nmzp_mw_str(&r.w, "64");
+    nmzp_mw_str(&r.w, "8:embed");
+    nmzp_mw_str(&r.w, "8");
+    nmzp_mw_str(&r.w, "96:out");
+    nmzp_mw_str(&r.w, "--seed");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "models.create (a text model): %s", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "chat.open");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument") && strstr(rp.e.message, "chat format"), "chat.open without a format: %s",
+           g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.set");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    nmzp_mw_kstr(&r.w, "chat_user", "U: ");
+    nmzp_mw_kstr(&r.w, "chat_agent", "A: ");
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(nmzp_get(rp.v, "chat"), "user") &&
+               !strcmp(nmzp_get_str(nmzp_get(rp.v, "chat"), "user"), "U: "),
+           "models.set chat_user, chat_agent: %s", rp.status ? rp.e.message : "no chat in the reply");
+    reply_free(&rp);
+    req_begin(&r, "chat.open");
+    nmzp_mw_kstr(&r.w, "name", nm("chat"));
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "session"), "chat.open: %s", rp.e.message);
+    snprintf(sid, sizeof sid, "%s", nmzp_get_str(rp.v, "session") ? nmzp_get_str(rp.v, "session") : "");
+    reply_free(&rp);
+    nmzp_buf_init(&a1);
+    nmzp_buf_init(&a2);
+    EXPECT(chat_turn(sid, "U: hello\nA: ", &a1, &reused1, &e) == 0, "chat.turn: %s", e.message);
+    EXPECT(reused1 == 0, "the first turn reused %lld positions (a new session has none)", reused1);
+    snprintf(prime, sizeof prime, "U: hello\nA: %.*s\nU: and now?\nA: ", (int)a1.len, a1.data ? a1.data : "");
+    EXPECT(chat_turn(sid, prime, &a2, &reused2, &e) == 0, "the second chat.turn: %s", e.message);
+    EXPECT(reused2 >= 10, "the second turn reused %lld positions: the session's cache was not kept", reused2);
+    nmzp_buf_free(&a1);
+    nmzp_buf_free(&a2);
+    nmzp_buf_init(&a1);
+    EXPECT(chat_turn("0123456789abcdef", "U: x\nA: ", &a1, &reused1, &e) != 0 && !strcmp(e.name, "not_found"),
+           "chat.turn of a session that does not exist: %s", e.message);
+    nmzp_buf_free(&a1);
+    req_begin(&r, "chat.close");
+    nmzp_mw_kstr(&r.w, "session", sid);
+    EXPECT(call(&r, &rp) == 0, "chat.close: %s", rp.e.message);
+    reply_free(&rp);
+    nmzp_buf_init(&a1);
+    EXPECT(chat_turn(sid, "U: x\nA: ", &a1, &reused1, &e) != 0 && !strcmp(e.name, "not_found"),
+           "chat.turn after chat.close: %s", e.message);
+    nmzp_buf_free(&a1);
+    simple("models.delete", "name", nm("chat"), &rp);
+    reply_free(&rp);
+}
+
+static void t_derive(void) {
+    static const char k_base[] = "x,y\n1,2\n3,4\n", k_cols[] = "y,z\n5,6\n7,8\n", k_short[] = "z\n1\n";
+    reply rp;
+    char base_sha[65] = "", old_sha[65] = "";
+    const nmzp_val *d, *a, *rr;
+    long long rows = 0;
+    if (!nmzp_client_has(&g_c, "datasets-derive")) return;
+    EXPECT(upload_on(&g_c, "datasets.upload", nm("dbase"), "csv", k_base, strlen(k_base), NULL, 1, &rp) == 0, "upload: %s",
+           rp.e.message);
+    d = rp.v ? nmzp_get(rp.v, "dataset") : NULL;
+    if (d && nmzp_get_str(d, "sha256")) snprintf(base_sha, sizeof base_sha, "%s", nmzp_get_str(d, "sha256"));
+    reply_free(&rp);
+    EXPECT(derive(nm("dnew"), nm("dbase"), k_cols, &rp) == 0, "datasets.derive: %s", rp.e.message);
+    d = rp.v ? nmzp_get(rp.v, "dataset") : NULL;
+    a = rp.v ? nmzp_get(rp.v, "added") : NULL;
+    rr = rp.v ? nmzp_get(rp.v, "replaced") : NULL;
+    EXPECT(rp.v && nmzp_get_int(rp.v, "rows", &rows) && rows == 2, "rows: 2");
+    EXPECT(rr && rr->n == 1 && nmzp_str(rr->items[0]) && !strcmp(nmzp_str(rr->items[0]), "y"), "replaced: [\"y\"]");
+    EXPECT(a && a->n == 1 && nmzp_str(a->items[0]) && !strcmp(nmzp_str(a->items[0]), "z"), "added: [\"z\"]");
+    {
+        char want[65];
+        nmzp_sha256_hex("x,y,z\n1,5,6\n3,7,8\n", strlen("x,y,z\n1,5,6\n3,7,8\n"), want);
+        EXPECT(d && nmzp_get_str(d, "sha256") && !strcmp(nmzp_get_str(d, "sha256"), want),
+               "the new dataset is x,y,z / 1,5,6 / 3,7,8 (its own SHA-256)");
+    }
+    reply_free(&rp);
+    EXPECT(simple("datasets.describe", "name", nm("dbase"), &rp) == 0 && rp.v && nmzp_get_str(rp.v, "sha256"),
+           "the old dataset is still there: %s", rp.e.message);
+    if (rp.v && nmzp_get_str(rp.v, "sha256")) snprintf(old_sha, sizeof old_sha, "%s", nmzp_get_str(rp.v, "sha256"));
+    EXPECT(!strcmp(old_sha, base_sha), "the old dataset is unchanged");
+    reply_free(&rp);
+    derive(nm("dnew2"), nm("dbase"), k_short, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "a column file of another row count: %s", g_why);
+    reply_free(&rp);
+    derive(nm("dnew2"), nm("no-such-set"), k_cols, &rp);
+    EXPECT(is_error(&rp, "not_found"), "from a dataset that does not exist: %s", g_why);
+    reply_free(&rp);
+    derive(nm("dbase"), nm("dbase"), k_cols, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "the old dataset's own name: %s", g_why);
+    reply_free(&rp);
+    simple("datasets.delete", "name", nm("dnew"), &rp);
+    reply_free(&rp);
+    simple("datasets.delete", "name", nm("dbase"), &rp);
+    reply_free(&rp);
+}
+
+/* train MODEL as LABEL for one epoch and wait for it; 0 = it succeeded */
+static int train_as(const char *model, const char *label) {
+    req r;
+    reply rp;
+    char jid[32] = "", got[32] = "";
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_kstr(&r.w, "as", label);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_end_map(&r.w);
+    if (call(&r, &rp) == 0 && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+    reply_free(&rp);
+    if (jid[0]) wait_state(jid, "succeeded", 120, got, sizeof got);
+    return strcmp(got, "succeeded") ? -1 : 0;
+}
+
+/* the names in a models.delete reply's "deleted" */
+static int deleted_has(const reply *rp, const char *name) {
+    const nmzp_val *d = rp->v ? nmzp_get(rp->v, "deleted") : NULL;
+    size_t i;
+    for (i = 0; d && i < d->n; i++)
+        if (nmzp_str(d->items[i]) && !strcmp(nmzp_str(d->items[i]), name)) return 1;
+    return 0;
+}
+
+static void t_model_delete(void) {
+    req r;
+    reply rp;
+    char model[80], v1[96], v2[96], a[32] = "", got[32] = "", *big;
+    const nmzp_val *d;
+    size_t n = 0;
+    int i;
+    if (!nmzp_client_has(&g_c, "model-delete")) return;
+    snprintf(model, sizeof model, "%s", nm("del"));
+    snprintf(v1, sizeof v1, "%s@v1", model);
+    snprintf(v2, sizeof v2, "%s@v2", model);
+    create_xor(&r, model, g_allow_server ? "server" : "client");
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", model, rp.e.message);
+    reply_free(&rp);
+    EXPECT(train_as(model, "v1") == 0 && train_as(model, "v2") == 0, "two versions saved (v1, v2)");
+    /* a long training job on the model: nothing it uses is deleted */
+    if (!(big = malloc(4000 * 4 * 6 + 1))) return;
+    for (i = 0; i < 4000 * 4; i++) n += (size_t)sprintf(big + n, "%d,%d,%d\n", (i >> 1) & 1, i & 1, ((i >> 1) ^ i) & 1);
+    EXPECT(upload_on(&g_c, "datasets.upload", nm("dbig"), "csv", big, n, NULL, 1, &rp) == 0, "upload %s: %s", nm("dbig"),
+           rp.e.message);
+    reply_free(&rp);
+    free(big);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", nm("dbig"));
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 10000);
+    nmzp_mw_kfloat(&r.w, "target_loss", 0);
+    nmzp_mw_end_map(&r.w);
+    if (call(&r, &rp) == 0 && nmzp_get_str(rp.v, "id")) snprintf(a, sizeof a, "%s", nmzp_get_str(rp.v, "id"));
+    reply_free(&rp);
+    EXPECT(a[0], "a long training job on %s", model);
+    simple("models.delete", "name", model, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.delete of a model a job uses: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kbool(&r.w, "latest", 1);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.delete latest of a model a job uses: %s", g_why);
+    reply_free(&rp);
+    EXPECT(simple("models.delete", "name", v1, &rp) == 0 && deleted_has(&rp, v1) &&
+               (d = nmzp_get(rp.v, "deleted")) != NULL && d->n == 1,
+           "models.delete %s deletes that version alone: %s", v1, rp.e.message);
+    reply_free(&rp);
+    if (a[0]) {
+        simple("jobs.cancel", "id", a, &rp);
+        reply_free(&rp);
+        wait_state(a, "cancelled", 60, got, sizeof got);
+    }
+    /* latest: the model continues from its newest version, which stays */
+    req_begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kbool(&r.w, "latest", 1);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "restored_from") && !strcmp(nmzp_get_str(rp.v, "restored_from"), v2) &&
+               nmzp_get(rp.v, "model"),
+           "models.delete latest: restored_from %s and the model: %s", v2, rp.e.message);
+    reply_free(&rp);
+    EXPECT(simple("models.describe", "name", model, &rp) == 0, "the model is there after latest: %s", rp.e.message);
+    reply_free(&rp);
+    EXPECT(simple("models.describe", "name", v2, &rp) == 0, "its version stays: %s", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", v2);
+    nmzp_mw_kbool(&r.w, "latest", 1);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "latest with a version's name: %s", g_why);
+    reply_free(&rp);
+    /* the model's name: the model and every version */
+    EXPECT(simple("models.delete", "name", model, &rp) == 0 && deleted_has(&rp, model) && deleted_has(&rp, v2),
+           "models.delete NAME deletes the model and its versions: %s", rp.e.message);
+    reply_free(&rp);
+    simple("models.describe", "name", v2, &rp);
+    EXPECT(is_error(&rp, "not_found"), "the version went with its model: %s", g_why);
+    reply_free(&rp);
+    /* latest without a version: the model goes */
+    create_xor(&r, model, g_allow_server ? "server" : "client");
+    call(&r, &rp);
+    reply_free(&rp);
+    req_begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kbool(&r.w, "latest", 1);
+    EXPECT(call(&r, &rp) == 0 && deleted_has(&rp, model) && !nmzp_get_str(rp.v, "restored_from"),
+           "models.delete latest without a version deletes the model: %s", rp.e.message);
+    reply_free(&rp);
+    simple("datasets.delete", "name", nm("dbig"), &rp);
+    reply_free(&rp);
+}
+
+/* the storage of a model, by models.describe ("" when it is not found) */
+static void storage_of(const char *name, char *out, size_t n) {
+    reply rp;
+    out[0] = '\0';
+    if (simple("models.describe", "name", name, &rp) == 0 && nmzp_get_str(rp.v, "storage"))
+        snprintf(out, n, "%s", nmzp_get_str(rp.v, "storage"));
+    reply_free(&rp);
+}
+
+static void t_model_rename(void) {
+    req r;
+    reply rp;
+    char model[80], to[80], v1[96], v1_to[96], other[80], got[16];
+    const char *first = g_allow_client ? "client" : "server", *then = g_allow_server ? "server" : "client";
+    if (!nmzp_client_has(&g_c, "model-rename")) return;
+    snprintf(model, sizeof model, "%s", nm("ren"));
+    snprintf(to, sizeof to, "%s", nm("ren2"));
+    snprintf(other, sizeof other, "%s", nm("ren3"));
+    snprintf(v1, sizeof v1, "%s@v1", model);
+    snprintf(v1_to, sizeof v1_to, "%s@v1", to);
+    create_xor(&r, model, first);
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", model, rp.e.message);
+    reply_free(&rp);
+    create_xor(&r, other, then);
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", other, rp.e.message);
+    reply_free(&rp);
+    EXPECT(train_as(model, "v1") == 0, "a version saved (v1)");
+    /* the model and its version under the new name, kept where save says */
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    nmzp_mw_kstr(&r.w, "save", then);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "renamed") && nmzp_get(rp.v, "renamed")->n == 2 &&
+               nmzp_get_str(nmzp_get(rp.v, "model"), "name") && !strcmp(nmzp_get_str(nmzp_get(rp.v, "model"), "name"), to),
+           "models.rename %s %s: the model and its version, and the model's object: %s", model, to, rp.e.message);
+    reply_free(&rp);
+    storage_of(to, got, sizeof got);
+    EXPECT(!strcmp(got, then), "the renamed model is kept where save says (%s): %s", then, got);
+    storage_of(v1_to, got, sizeof got);
+    EXPECT(got[0], "its version has the new name (%s)", v1_to);
+    simple("models.describe", "name", model, &rp);
+    EXPECT(is_error(&rp, "not_found"), "the old name is gone: %s", g_why);
+    reply_free(&rp);
+    simple("models.describe", "name", v1, &rp);
+    EXPECT(is_error(&rp, "not_found"), "the old version's name is gone: %s", g_why);
+    reply_free(&rp);
+    /* refused: a name in use, a version, the same name, no such model */
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", to);
+    nmzp_mw_kstr(&r.w, "new_name", other);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.rename onto an existing model: %s", g_why);
+    reply_free(&rp);
+    storage_of(to, got, sizeof got);
+    EXPECT(got[0], "a refused rename changes nothing (%s is there)", to);
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", v1_to);
+    nmzp_mw_kstr(&r.w, "new_name", nm("ren4"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.rename of a version: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", to);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.rename to its own name: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", nm("ren-none"));
+    nmzp_mw_kstr(&r.w, "new_name", nm("ren5"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "models.rename of no model: %s", g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", to, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", other, &rp);
+    reply_free(&rp);
+}
+
+static int submit_xor(const char *dataset, int epochs, char *id, size_t n) {
+    req r;
+    reply rp;
+    int ok;
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", dataset);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", epochs);
+    if (epochs > 1) nmzp_mw_kfloat(&r.w, "target_loss", 0); /* it runs its epochs: no early stop */
+    nmzp_mw_end_map(&r.w);
+    ok = call(&r, &rp) == 0 && nmzp_get_str(rp.v, "id");
+    snprintf(id, n, "%s", ok ? nmzp_get_str(rp.v, "id") : "");
+    reply_free(&rp);
+    return ok;
+}
+
+static void t_job_queue(void) {
+    req r;
+    reply rp;
+    char a[32], b[32], *big;
+    int paused = 0, i;
+    size_t n = 0;
+    if (!nmzp_client_has(&g_c, "job-queue")) return;
+    /* a job that runs for a while (cancelled below): xor's rows, 4000 times */
+    if (!(big = malloc(4000 * 4 * 6 + 1))) return;
+    for (i = 0; i < 4000 * 4; i++) n += (size_t)sprintf(big + n, "%d,%d,%d\n", (i >> 1) & 1, i & 1, ((i >> 1) ^ i) & 1);
+    EXPECT(upload_on(&g_c, "datasets.upload", nm("qbig"), "csv", big, n, NULL, 1, &rp) == 0, "upload %s: %s", nm("qbig"),
+           rp.e.message);
+    reply_free(&rp);
+    free(big);
+    EXPECT(submit_xor(nm("qbig"), 10000, a, sizeof a) && submit_xor(nm("xor"), 1, b, sizeof b), "two training jobs on one model");
+    if (!a[0] || !b[0]) return;
+    /* b waits behind a (its model's queue): it pauses, moves, resumes */
+    EXPECT(simple("jobs.pause", "id", b, &rp) == 0, "jobs.pause of a waiting job: %s", rp.e.message);
+    EXPECT(rp.v && nmzp_bool(nmzp_get(rp.v, "paused"), &paused) && paused, "a paused job's object has \"paused\": true");
+    EXPECT(rp.v && nmzp_get(rp.v, "order"), "a waiting job's object has \"order\"");
+    reply_free(&rp);
+    req_begin(&r, "jobs.move");
+    nmzp_mw_kstr(&r.w, "id", b);
+    nmzp_mw_kbool(&r.w, "first", 1);
+    EXPECT(call(&r, &rp) == 0, "jobs.move first: %s", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "jobs.move");
+    nmzp_mw_kstr(&r.w, "id", b);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "jobs.move without before or first: %s", g_why);
+    reply_free(&rp);
+    EXPECT(simple("jobs.resume", "id", b, &rp) == 0, "jobs.resume: %s", rp.e.message);
+    reply_free(&rp);
+    simple("jobs.resume", "id", b, &rp);
+    EXPECT(is_error(&rp, "conflict"), "jobs.resume of a job not paused: %s", g_why);
+    reply_free(&rp);
+    simple("jobs.cancel", "id", a, &rp);
+    reply_free(&rp);
+    simple("jobs.cancel", "id", b, &rp);
+    reply_free(&rp);
+    { /* a stops after its batch: until then a new job on the model would wait for it, and go with it */
+        char got[32] = "";
+        wait_state(a, "cancelled", 60, got, sizeof got);
+    }
+    simple("jobs.pause", "id", a, &rp);
+    EXPECT(is_error(&rp, "conflict"), "jobs.pause of a finished job: %s", g_why);
+    reply_free(&rp);    simple("datasets.delete", "name", nm("qbig"), &rp);
+    reply_free(&rp);
+}
+
+static void t_job_metrics(void) {
+    req r;
+    reply rp;
+    char jid[32] = "", got[32] = "", ver[80];
+    const nmzp_val *h, *ck;
+    long long ep = 0;
+    if (!nmzp_client_has(&g_c, "job-metrics")) return;
+    snprintf(ver, sizeof ver, "%s@checkpoint", nm("xor"));
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_kint(&r.w, "checkpoint_every", 2);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 4);
+    nmzp_mw_kfloat(&r.w, "target_loss", 0);
+    nmzp_mw_end_map(&r.w);
+    EXPECT(call(&r, &rp) == 0, "jobs.train checkpoint_every: %s", rp.e.message);
+    if (rp.v && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+    reply_free(&rp);
+    if (!jid[0]) return;
+    wait_state(jid, "succeeded", 120, got, sizeof got);
+    EXPECT(!strcmp(got, "succeeded"), "the job with checkpoints: %s", got);
+    req_begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", jid);
+    nmzp_mw_kbool(&r.w, "history", 1);
+    EXPECT(call(&r, &rp) == 0, "jobs.status history: %s", rp.e.message);
+    h = rp.v ? nmzp_get(rp.v, "history") : NULL;
+    EXPECT(h && h->n == 4 && nmzp_get_int(h->items[3], "epoch", &ep) && ep == 4, "history: the 4 epochs' events, in order");
+    ck = rp.v ? nmzp_get(rp.v, "checkpoint") : NULL;
+    EXPECT(ck && nmzp_get_str(ck, "model") && !strcmp(nmzp_get_str(ck, "model"), ver) && nmzp_get_int(ck, "epoch", &ep) && ep == 4,
+           "the job's checkpoint: %s at epoch 4", ver);
+    reply_free(&rp);
+    EXPECT(simple("models.describe", "name", ver, &rp) == 0, "models.describe %s: %s", ver, rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    nmzp_mw_kint(&r.w, "checkpoint_every", -1);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "checkpoint_every -1: %s", g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", ver, &rp);
+    reply_free(&rp);
+}
+
+static void t_storage(void) {
+    req r;
+    reply rp;
+    const nmzp_val *it;
+    long long used = -1, m = -1, d = -1, j = -1, up = -1, im = -1, cm = -1;
+    char hex[65];
+    if (!nmzp_client_has(&g_c, "storage")) return;
+    req_begin(&r, "storage.usage");
+    nmzp_mw_kbool(&r.w, "detail", 1);
+    EXPECT(call(&r, &rp) == 0, "storage.usage: %s", rp.e.message);
+    EXPECT(rp.v && nmzp_get_int(rp.v, "used", &used) && nmzp_get_int(rp.v, "models", &m) && nmzp_get_int(rp.v, "datasets", &d) &&
+               nmzp_get_int(rp.v, "jobs", &j) && nmzp_get_int(rp.v, "uploads", &up) && nmzp_get_int(rp.v, "imports", &im) &&
+               nmzp_get_int(rp.v, "client_models", &cm) && cm <= m && used == m + d + j + up + im &&
+               nmzp_get(rp.v, "quota_mb"),
+           "storage.usage: used = models (client models among them) + datasets + jobs + uploads + imports, and quota_mb");
+    it = rp.v ? nmzp_get(rp.v, "items") : NULL;
+    EXPECT(it && it->n > 0 && nmzp_get_str(it->items[0], "kind"), "storage.usage detail: the items");
+    reply_free(&rp);
+    nmzp_sha256_hex(k_xor, strlen(k_xor), hex);
+    req_begin(&r, "datasets.list");
+    nmzp_mw_kstr(&r.w, "sha256", hex);
+    EXPECT(call(&r, &rp) == 0, "datasets.list sha256: %s", rp.e.message);
+    it = rp.v ? nmzp_get(rp.v, "items") : NULL;
+    EXPECT(it && it->n >= 1 && nmzp_get_str(it->items[0], "sha256") && !strcmp(nmzp_get_str(it->items[0], "sha256"), hex),
+           "datasets.list sha256 finds the xor dataset");
+    reply_free(&rp);
+}
+
 static void t_permissions(void) {
     nmzp_client c;
     reply rp;
@@ -1486,7 +2923,7 @@ static void t_permissions(void) {
     nmzp_client_close(&c);
 }
 
-/* ------------------------------------------- real studies (P56-P60) */
+/* ------------------------------- data jobs: several files, columns, windows, predict, importance */
 
 static int has_cap(const char *cap);
 
@@ -1725,17 +3162,37 @@ static void t_studies(void) {
             long long tot = 0;
             EXPECT(g && g->type == NMZP_ARRAY && g->n == 2 && nmzp_get_str(g->items[0], "name"),
                    "the importance result has no 2 groups");
-            if (has_cap("importance-outputs")) /* P68: a seed per repeat, each repeat, a term per target */
+            if (has_cap("importance-outputs")) /* a seed per repeat, each repeat, a term per target */
                 EXPECT(nmzp_get(res, "seeds") && nmzp_get(res, "seeds")->n == 2 && nmzp_get(res, "target_base") &&
                            g && g->n == 2 && nmzp_get(g->items[0], "repeats") && nmzp_get(g->items[0], "targets"),
                        "importance-outputs: seeds, repeats and targets in the result");
-            if (has_cap("job-preparing")) /* P64: an importance job counts its passes over the data */
+            if (has_cap("importance-partial")) /* each target's interval in the result */
+                EXPECT(g && g->n == 2 && nmzp_get(g->items[0], "targets_ci95"), "importance-partial: targets_ci95 in the result");
+            if (has_cap("job-preparing")) /* an importance job counts its passes over the data */
                 EXPECT(nmzp_get_str(rp.v, "unit") && !strcmp(nmzp_get_str(rp.v, "unit"), "passes") &&
                            nmzp_get_int(rp.v, "total", &tot) && tot == 1 + 2 * 2 && nmzp_get(rp.v, "setup_s"),
                        "job-preparing: an importance job's unit passes, total 5, setup_s (got total %lld)", tot);
         }
         reply_free(&rp);
-        if (has_cap("jobs-delete")) { /* P63: a finished job is deleted; then it is gone */
+        if (has_cap("importance-partial")) { /* sample, rows drawn at random */
+            req_begin(&r, "jobs.importance");
+            nmzp_mw_kstr(&r.w, "model", nm("st"));
+            nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+            nmzp_mw_kint(&r.w, "repeats", 1);
+            nmzp_mw_kint(&r.w, "sample", 2);
+            {
+                char sj[32] = "", sst[32] = "";
+                long long ns = 0;
+                EXPECT(submit_req(&r, sj, sizeof sj, &rp) == 0, "jobs.importance sample: %s", rp.e.message);
+                reply_free(&rp);
+                job_end(sj, sst, sizeof sst);
+                EXPECT(simple("jobs.status", "id", sj, &rp) == 0 && nmzp_get_int(nmzp_get(rp.v, "result"), "samples", &ns) &&
+                           ns == 2,
+                       "importance sample 2: the result counts %lld samples", ns);
+                reply_free(&rp);
+            }
+        }
+        if (has_cap("jobs-delete")) { /* a finished job is deleted; then it is gone */
             EXPECT(simple("jobs.delete", "id", jid, &rp) == 0, "jobs.delete of a finished job: %s", rp.e.message);
             reply_free(&rp);
             simple("jobs.status", "id", jid, &rp);
@@ -1749,7 +3206,7 @@ static void t_studies(void) {
             reply_free(&rp);
         }
     }
-    if (has_cap("upload-resume")) { /* P67: a resumable upload names its file; the server holds nothing yet */
+    if (has_cap("upload-resume")) { /* a resumable upload names its file; the server holds nothing yet */
         static const char data[] = "0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
         char sha[65], bad[65];
         size_t n = sizeof data - 1;
@@ -1862,7 +3319,7 @@ static void t_cleanup(void) {
     }
 }
 
-/* ------------------------------------------------- this phase (P48-P53) */
+/* ------------------------- users, projects, settings, paging, the heartbeat, persistent jobs */
 
 static int has_cap(const char *cap) { return nmzp_client_has(&g_c, cap); }
 
@@ -2153,6 +3610,23 @@ int main(int argc, char **argv) {
     run("save policy", t_save_policy);
     run("inference", t_inference);
     run("trace", t_trace);
+    run("model ops", t_model_ops);
+    run("job tags", t_job_tags);
+    run("saved versions", t_model_versions);
+    run("deleting models and versions", t_model_delete);
+    run("renaming models with their versions", t_model_rename);
+    run("several validation datasets", t_train_validations);
+    run("hold limits, batches refused whole", t_hold_limits);
+    run("collapse warnings of training jobs", t_job_warnings);
+    run("datasets derived with columns added or replaced", t_derive);
+    run("chat sessions", t_chat);
+    run("a text model's gates and attention, computed by the server", t_inspect);
+    run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
+    run("requests and answers larger than a frame, as streams", t_large_messages);
+    run("imports", t_import);
+    run("queue: pause, resume, move", t_job_queue);
+    run("metrics: checkpoints, history", t_job_metrics);
+    run("storage", t_storage);
     run("permissions", t_permissions);
     run("paging", t_paging);
     run("heartbeat", t_heartbeat);

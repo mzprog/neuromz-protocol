@@ -169,7 +169,7 @@ void nmzp_auth_proof(const unsigned char key[32], int server, const unsigned cha
     nmzp_hmac_final(&h, out);
 }
 
-/* ------------------------------------------- passwords (§6.2, decision P48) */
+/* ------------------------------------------- passwords (§6.2, SCRAM-SHA-256's keys) */
 
 void nmzp_pbkdf2_sha256(const void *pw, size_t pwn, const void *salt, size_t sn, unsigned long iterations,
                         unsigned char *out, size_t outn) {

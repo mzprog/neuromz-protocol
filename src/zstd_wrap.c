@@ -1,4 +1,4 @@
-/* zstd_wrap.c — compressed uploads (PROTOCOL.md §8.1, P77): one zstd frame
+/* zstd_wrap.c — compressed uploads (PROTOCOL.md §8.1): one zstd frame
  * per upload stream, compressed by the client as it reads the file and
  * decompressed by the server as the DATA frames arrive.
  *

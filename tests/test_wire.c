@@ -173,6 +173,22 @@ static void test_mpack_write(void) {
         nmzp_f32_read(b.data + 2, 2, back);
         CHECK(back[0] == 1.0f && back[1] == -2.0f);
     }
+    { /* f64 and i32 (§4.4, 1.1) */
+        double v[2] = {1.0, -2.0}, back[2];
+        int32_t iv[3] = {1, -2, INT32_MIN}, iback[3];
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_f64(&w, v, 2);
+        CHECK(hex_is(&b, "c410000000000000f03f00000000000000c0"));
+        nmzp_f64_read(b.data + 2, 2, back);
+        CHECK(back[0] == 1.0 && back[1] == -2.0);
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_i32(&w, iv, 3);
+        CHECK(hex_is(&b, "c40c01000000feffffff00000080"));
+        nmzp_i32_read(b.data + 2, 3, iback);
+        CHECK(iback[0] == 1 && iback[1] == -2 && iback[2] == INT32_MIN);
+    }
     nmzp_buf_free(&b);
 }
 
@@ -512,7 +528,7 @@ static void test_names_time_hosts(void) {
 }
 
 
-/* a connection that cannot be made says why and what to check (P61): a
+/* a connection that cannot be made says why and what to check: a
  * refused port at once; the client's own connect timeout, not the reply's */
 static void test_connect_errors(void) {
     char err[600];
@@ -537,7 +553,7 @@ static void test_connect_errors(void) {
 }
 
 
-/* P63: a peer that takes nothing more (a lost link): sending fails within
+/* a peer that takes nothing more (a lost link): sending fails within
  * the send timeout instead of waiting for the system's retransmissions */
 static void test_send_stall(void) {
     char err[600], peer[64];
@@ -565,7 +581,44 @@ static void test_send_stall(void) {
     nmzp_close(ls);
 }
 
-/* zstd for uploads (P77): round trips in any chunking, and the decoder's bounds */
+/* a peer that takes nothing (its buffers full) but sends (a server whose disk holds its reader, §10): sending says
+ * it heard it; one that neither takes nor sends: nothing within the wait; once it reads, sending goes on */
+static void test_send_some(void) {
+    char err[600], peer[64], tmp[65536];
+    int port = 0, to = 0, heard = -1;
+    long r = 1, k;
+    nmzp_socket ls = nmzp_listen("127.0.0.1", 0, 4, &port, err, sizeof err), cs, as;
+    static char block[1 << 20];
+    size_t sent = 0;
+    double t0;
+    CHECK(ls != NMZP_NO_SOCKET);
+    if (ls == NMZP_NO_SOCKET) return;
+    cs = nmzp_connect("127.0.0.1", port, 5000, err, sizeof err);
+    as = nmzp_accept(ls, 5000, &to, peer, sizeof peer);
+    CHECK(cs != NMZP_NO_SOCKET && as != NMZP_NO_SOCKET);
+    if (cs == NMZP_NO_SOCKET || as == NMZP_NO_SOCKET) return;
+    while (r > 0 && sent < ((size_t)1 << 30)) { /* the buffers fill: then nothing goes within the wait */
+        r = nmzp_send_some(cs, block, sizeof block, 200, &heard);
+        if (r > 0) sent += (size_t)r;
+    }
+    CHECK(r == 0 && heard == 0 && sent > 0);
+    t0 = nmzp_clock();
+    CHECK(nmzp_send_some(cs, block, sizeof block, 300, NULL) == 0);
+    CHECK(nmzp_clock() - t0 >= 0.2);
+    CHECK(nmzp_send_all(as, "PING", 4) == 0); /* the peer sends: heard at once, though it takes nothing */
+    t0 = nmzp_clock();
+    CHECK(nmzp_send_some(cs, block, sizeof block, 5000, &heard) == 0 && heard == 1);
+    CHECK(nmzp_clock() - t0 < 2.0);
+    CHECK(nmzp_recv(cs, tmp, sizeof tmp, 1000) == 4 && !memcmp(tmp, "PING", 4));
+    while ((k = nmzp_recv(as, tmp, sizeof tmp, 200)) > 0) sent -= (size_t)k; /* the peer reads it all */
+    CHECK(sent == 0);
+    CHECK(nmzp_send_some(cs, block, 100, 1000, &heard) == 100 && heard == 0);
+    nmzp_close(cs);
+    nmzp_close(as);
+    nmzp_close(ls);
+}
+
+/* zstd for uploads: round trips in any chunking, and the decoder's bounds */
 static int zsink(void *user, const void *p, size_t n) { return nmzp_buf_add((nmzp_buf *)user, p, n); }
 
 static void test_zstd(void) {
@@ -654,6 +707,7 @@ static void test_zstd(void) {
 int main(void) {
     test_connect_errors();
     test_send_stall();
+    test_send_some();
     test_mpack_write();
     test_mpack_read();
     test_utf8();
