@@ -14,9 +14,9 @@ an HMAC-SHA256 challenge so the token never travels, several requests at
 once, files in chunks with their SHA-256, and training progress pushed on
 the same connection. There is no HTTP.
 
-This is the protocol's 1.1.0-dev, the development of 1.1.0 for NeuroMZ
-2.1.0 (1.0.0 was released with NeuroMZ 2.0.0 on 2026-12-02), on the
-`2.1.0-dev` branch.
+This is the protocol's 1.1.0, released with NeuroMZ 2.1.0 on 2026-12-13
+(1.0.0 was released with NeuroMZ 2.0.0 on 2026-12-02; development
+continues on the `2.1.0-dev` branch).
 
 | | |
 |---|---|

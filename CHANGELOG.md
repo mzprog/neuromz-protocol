@@ -5,7 +5,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This repository versions the protocol: its MAJOR is the protocol's number
 ([PROTOCOL §16](PROTOCOL.md#16-versions-and-extensions)).
 
-## 1.1.0 — unreleased (with NeuroMZ 2.1.0)
+## 1.1.0 — 2026-12-13 (with NeuroMZ 2.1.0)
 
 ### Release notes
 

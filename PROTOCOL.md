@@ -271,7 +271,7 @@ The map:
 | key | type | |
 |---|---|---|
 | `"server"` | str | the server program (`"neuromz-server"`) |
-| `"version"` | str | the program's version (`"2.0.0"`), not the protocol's |
+| `"version"` | str | the program's version (`"2.1.0"`), not the protocol's |
 | `"min_major"` | int | the lowest protocol major it accepts (1) |
 | `"auth"` | str | `"hmac-sha256"` (§6.1) or `"none"` (every client is `anonymous`) |
 | `"auth_methods"` | array of str | every method the server takes: `"hmac-sha256"` (a token), `"password"` (§6.2); empty with `"none"`. A client that finds no `auth_methods` reads `auth` alone |
