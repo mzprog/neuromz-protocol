@@ -784,6 +784,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
 | `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
+| `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
 
 **Collapse warnings** (capability `job-warnings`): a training job
@@ -1045,6 +1046,72 @@ trains on, and stays after the job ends. With capability
 between an epoch's batches; then the job's `checkpoint` adds `"batch":
 int`, the batches of `epoch` it holds (0: the epoch's end), `epoch` being
 the epoch it is in.
+
+**Resuming** (capability `train-resume`, 1.2.0): a training job that was
+running when the server stopped (a crash, a restart, a stop) goes on from
+its last checkpoint when the server starts again, if
+`jobs.resume_interrupted` allows it: from the epoch and batch the
+checkpoint holds (a whole epoch: the next one), with the checkpoint's
+weights and its place in the learning-rate schedule; the rest of its
+epoch takes the batches it had not trained, in a new order. Its object
+has `"resumed": {"times": int, "epoch": int, "batch": int}` (the epoch it
+went on in, and the batches of it done before). Without a checkpoint it
+runs again from the start, as before. `jobs.retry` always runs a job
+from its start.
+
+**Gradient accumulation** (capability `train-accumulate`, 1.2.0): the
+option `--accumulate N` in `args` makes each update the mean gradient of
+N mini-batches (`--batch` rows each), in the memory of one; the schedules
+count updates. A training job's `result` has `batch_size` and
+`accumulate`.
+
+**Samples** (capability `train-sample`, 1.2.0): `jobs.train` of a text
+model takes `sample` (str, 1 to 4000 bytes) and `sample_length` (int 1 to
+4000 characters; default 200): after each epoch (a plan's stage: at its
+end) the model continues `sample` (temperature and end as the model's
+generation settings, seed 1), and the text is sent as a `sample` event
+`{"epoch", "text"}` and kept with the job: its object has `"sample":
+{"prime", "length", "texts": [{"epoch", "text"}]}`, the last 10.
+`invalid_argument` when the job starts for a model that is not a text
+model.
+
+**Plans** (capability `train-plans`, 1.2.0): `jobs.train` with `"stages":
+true` and/or `"split": true` makes a plan: the model is trained in
+stages, each a training job queued behind the one before on the model
+(so each starts from the weights the one before left), together a
+batch (the request's `batch`, or one of their own). `stages`: a stage for each dataset of `datasets`. `split`: each
+`text` and `csv` dataset larger than the server's `jobs.split_mb` (MiB) or
+with more rows than `jobs.split_rows` (CSV) is cut into parts of about
+equal size, stored as the datasets `NAME.p01`, `NAME.p02` … (text at line
+ends, CSV rows with the header in every part; parts holding the same
+bytes as before are kept), and a stage takes the parts (or whole
+datasets) in a row that fit within those limits; with `stages` too a
+stage never takes from two datasets. `limit` is not taken with `split`.
+Data that fits in one stage is one job, as without a plan. The stages
+share one learning-rate schedule: a stage covers its share of the plan's
+updates, by the size of its data (its `stage`'s `schedule_from` and
+`schedule_span`, fractions), so a warmup happens once at the start of the
+plan and the decay runs to the end of the last stage; `--lr`, `--min-lr`
+and `--warmup` apply to the plan. Each stage saves its result as
+`MODEL@stageN`, N counting on from the model's highest `stageN` (and
+those of its queued jobs): a second plan goes on at 61 after 60.
+`labels` (an array, one per stage) names the stages' versions instead;
+`as` names the last stage's (the plan's result). The answer:
+
+```
+{"plan": {"model": "books", "stages": 12, "batch": "b4", "split_mb": 10, "split_rows": 10000,
+          "datasets": [{"dataset": "books", "bytes": 125829120, "parts": 12}],
+          "items": [{"k": 1, "job": "j31", "label": "stage61", "datasets": ["books.p01"], "bytes": 10485760,
+                     "schedule_from": 0.0, "schedule_span": 0.0833}, ...]},
+ "jobs": [job, ...]}
+```
+
+`rows` in a CSV dataset's and stage's entries; one stage: no `batch`
+of its own, `label` only when given. A stage's job object has `"stage":
+{"k", "n", "schedule_from", "schedule_span"}` (the server's: a request
+does not give it). A plan is made whole or not at all: when a stage
+cannot be submitted, those made are cancelled (and the batch made for
+them deleted).
 
 **Training a copy** (capability `train-updates`, 1.2.0): `jobs.train`
 takes `output_model` (a model name without `@`): the model is copied to
@@ -1544,7 +1611,10 @@ reference program does), or uploads them as a dataset for `jobs.predict`;
 a sample, or its answer, larger than a frame travels as a stream (§8.3).
 
 **`models.test`** (`read`): `name`, `dataset` (required), `limit` (int),
-`header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?.
+`header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?,
+`batch`? (int 1..1000000, capability `test-batch`: the rows, or
+sequences, evaluated in a pass; the memory a pass takes grows with it;
+default the library's).
 
 ```
 {"dataset": "iris", "samples": 150, "loss": 0.105, "accuracy": 0.973, "perplexity": nil,
@@ -2214,6 +2284,11 @@ name optional parts; in protocol 1 so far:
 | `train-updates` | training always updates the model it trains, as a new version, whatever `save` (§14); `jobs.train` `output_model` (a copy trained); a job's `from_model` and `model_gone` (§12.4) |
 | `job-phases` | a running training job's `phase` (`training`, `evaluating`, `validating`, `saving`), `phase_done`, `phase_total` in its `progress` and its `batch` events (§9, §13.3) |
 | `checkpoint-minutes` | `jobs.train` `checkpoint_minutes`: checkpoints by the clock, also within an epoch; the checkpoint's `batch` (§12.4) |
+| `train-plans` | `jobs.train` `stages`, `split`, `labels`: a plan of stages with one learning-rate schedule, stage numbers counting on; a job's `stage` (§12.4) |
+| `train-accumulate` | `--accumulate N` in `jobs.train` `args`; a training result's `batch_size` and `accumulate` (§12.4) |
+| `train-resume` | a training job running when the server stopped resumes from its checkpoint; a job's `resumed` (§12.4) |
+| `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
+| `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `job-queue` | `jobs.pause`, `jobs.resume`, `jobs.move`; a waiting job's `order` and `paused` (§12.4) |
 | `job-tags` | `tags` (at most 4 names) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |

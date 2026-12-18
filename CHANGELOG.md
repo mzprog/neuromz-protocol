@@ -17,6 +17,15 @@ This repository versions the protocol: its MAJOR is the protocol's number
 
 ### Added
 
+- `train-plans`: `jobs.train` `stages` and `split` make a plan of stages
+  (data too large for one job cut into parts by the server), with one
+  learning-rate schedule over all of them; stage numbers count on.
+- `train-accumulate`: gradient accumulation (`--accumulate N`); a result's
+  `batch_size` and `accumulate`.
+- `train-resume`: a job running when the server stopped resumes from its
+  checkpoint; a job's `resumed`.
+- `train-sample`: `jobs.train` `sample`; `sample` events; a job's `sample`.
+- `test-batch`: `models.test` `batch`.
 - `job-phases`: a running training job's phase and its progress.
 - `checkpoint-minutes`: checkpoints by the clock, also within an epoch.
 - `"window"` in generation answers past the context window; ABORT stops
