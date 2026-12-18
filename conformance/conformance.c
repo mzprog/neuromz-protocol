@@ -2895,6 +2895,64 @@ static void t_model_rename(void) {
     reply_free(&rp);
 }
 
+/* models.grow (model-grow): Transformer blocks added, a new version or a new model; add 0, a model without blocks,
+ * a taken name refused */
+static long long grow_call(const char *name, long long add, const char *to, reply *rp) {
+    req r;
+    long long v = 0;
+    req_begin(&r, "models.grow");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kint(&r.w, "add", add);
+    if (to) nmzp_mw_kstr(&r.w, "new_name", to);
+    if (call(&r, rp) == 0) nmzp_get_int(nmzp_get(rp->v, "model"), "version", &v);
+    return v;
+}
+
+static void t_model_grow(void) {
+    reply rp;
+    req r;
+    char model[80], to[80], xor[80];
+    long long p0 = 0, p1 = 0, p2 = 0, v;
+    if (!nmzp_client_has(&g_c, "model-grow")) return;
+    snprintf(model, sizeof model, "%s", nm("gr"));
+    snprintf(to, sizeof to, "%s", nm("gr2"));
+    snprintf(xor, sizeof xor, "%s", nm("gr-xor"));
+    make_text_model(model, "8");
+    simple("models.describe", "name", model, &rp);
+    nmzp_get_int(rp.v, "params", &p0);
+    reply_free(&rp);
+    v = grow_call(model, 2, NULL, &rp);
+    nmzp_get_int(nmzp_get(rp.v, "model"), "params", &p1);
+    EXPECT(v == 2 && p1 > p0 && nmzp_get_str(rp.v, "line") && strstr(nmzp_get_str(rp.v, "line"), "block 8 x3"),
+           "models.grow %s by 2: version 2, more parameters, three blocks: %s", model, rp.e.message);
+    reply_free(&rp);
+    v = grow_call(model, 1, to, &rp);
+    nmzp_get_int(nmzp_get(rp.v, "model"), "params", &p2);
+    EXPECT(v == 1 && p2 - p1 == (p1 - p0) / 2, "models.grow %s by 1 as %s: a new model: %s", model, to, rp.e.message);
+    reply_free(&rp);
+    simple("models.describe", "name", model, &rp);
+    EXPECT(rp.v && nmzp_get_int(rp.v, "version", &v) && v == 2, "the source stays at version 2: %s", rp.e.message);
+    reply_free(&rp);
+    grow_call(model, 1, to, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.grow onto an existing model: %s", g_why);
+    reply_free(&rp);
+    grow_call(model, 0, NULL, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "models.grow add 0: %s", g_why);
+    reply_free(&rp);
+    create_xor(&r, xor, g_allow_server ? "server" : "client");
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", xor, rp.e.message);
+    reply_free(&rp);
+    grow_call(xor, 1, NULL, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.grow of a model without blocks: %s", g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", xor, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", to, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", model, &rp);
+    reply_free(&rp);
+}
+
 /* models.copy (model-copy): a saved version as a new, writable model; a taken name and a version refused */
 static void t_model_copy(void) {
     req r;
@@ -3812,6 +3870,7 @@ int main(int argc, char **argv) {
     run("deleting models and versions", t_model_delete);
     run("renaming models with their versions", t_model_rename);
     run("copying a model or a version", t_model_copy);
+    run("growing a model by blocks", t_model_grow);
     run("several validation datasets", t_train_validations);
     run("hold limits, batches refused whole", t_hold_limits);
     run("collapse warnings of training jobs", t_job_warnings);
