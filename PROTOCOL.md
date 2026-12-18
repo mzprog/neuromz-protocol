@@ -782,7 +782,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | event | `seq` | `data` |
 |---|---|---|
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
-| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
+| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
@@ -1424,6 +1424,7 @@ the allowed roots, with `/` between its parts (no `..`, nothing absolute:
 | `jobs.status` | `id`, `history`? (bool, capability `job-metrics`) | `read` | the job object; with `history`, also `"history": [epoch event data]`, every epoch's `epoch` event (§9) in order |
 | `jobs.cancel` | `id` | `train` (its owner, the project's owner) or `admin` | the job object; `conflict` if it finished |
 | `jobs.delete` | `id` | `train` and at least trainer of its project (its owner, the project's owner) or `admin` | `{"deleted": id}`: a finished job is forgotten (capability `jobs-delete`); `conflict` while it is queued, preparing or running |
+| `jobs.prune` | `project`?, `all_projects`?, `model`?, `tag`?, `state`? (`succeeded`, `failed` or `cancelled`), `older_than`? (int, seconds since it finished), `dry_run`? | `train`; the jobs the caller may delete | `{"dry_run": bool, "deleted": [id], "batches": [id], "followed": int}`: now, what `keep_finished_hours` deletes later (capability `jobs-prune`): the succeeded, failed and cancelled jobs the filters let through, and each batch whose last job goes with them; queued, running and interrupted jobs stay, and so does a job being followed (`followed` counts them); `dry_run` lists only |
 | `jobs.retry` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, queued again (`attempt` + 1); `conflict` unless it `failed`, was `cancelled` or `interrupted` |
 | `jobs.pause` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, `paused` true: a waiting job does not start until `jobs.resume` (capability `job-queue`); `conflict` unless it is `queued` or `held` |
 | `jobs.resume` | `id` | as `jobs.pause` | the job object, `paused` false; `conflict` unless it is paused |
@@ -1519,7 +1520,9 @@ job counts in `attempt`.
 (bool, default false: the dataset's targets beside the predictions, and
 `loss` and `accuracy` in the result: the program's `test --out`); `limit`,
 `header`, `inputs`, `targets`, `window` (§12.3), `device`, `keep_alive`,
-`batch`. The dataset may hold inputs only. Its result is
+`batch`. The dataset may hold inputs only; without `targets` (and
+without `with_targets`) the columns that are not `inputs` are ignored
+(before 2.2 they were taken as targets and had to fit the model). Its result is
 `{"rows": int, "outputs": int, "with_targets": bool, "size": int, "loss"?,
 "accuracy"?}`; `jobs.output` downloads its rows: a header line
 (`out0`, `out1`, ...; `p_CLASS` for a classifier; `mean0`, ..., `sd0`, ...
@@ -1549,7 +1552,12 @@ that many rows drawn at random from `seed`, instead of all of them);
 per group `targets_ci95` (each target's 95% half-width, nil with one
 repeat); and a cancelled job keeps the repeats it finished: it ends
 `cancelled` with a result that has `"stopped": true` and `repeats` = the
-finished ones (none finished: no result, as before).
+finished ones (none finished: no result, as before). With capability
+`importance-groups` the groups run one after the other, each with all its
+repeats: a running job's object (§13.3) has `partial`, the result's fields
+for the groups finished so far (each final) with `groups_total`; a
+cancelled job's result holds those groups, with `"stopped": true` and
+`groups_total` (none finished: no result).
 
 Predict and importance jobs read the model and never write it: they wait
 in the same queue, within the same limits and devices, and hold no
@@ -1624,7 +1632,18 @@ default the library's).
 
 `confusion[t][p]`: samples of true class `t` predicted as `p` (classifiers
 with 2–100 outputs; else nil — regression, where `accuracy` is nil, has
-none); `perplexity` for text models.
+none); `perplexity` for text models. With capability `output-accuracy`, a
+model with several bce outputs adds `output_accuracy` (each output's
+accuracy, p >= 0.5; nil for another loss's output; `accuracy` is their
+mean) and has no `confusion` (its outputs decide one by one).
+
+Class labels (capability `class-match`): a CSV numbers its labels in the
+order they first appear in it; the server matches them by name to the
+model's classes, for training, validation, `models.test`, `jobs.predict`
+and `jobs.importance` alike. A label the model does not know fails the
+request or job (`invalid_argument`, naming it); training data gives a model
+with fewer classes than outputs (a new one) its next classes, in the order
+of its files.
 
 **`models.generate`** (`read`): the program's `generate` — `prime` (str),
 `length` (int), `temperature` (float), `top_k` (int), `seed` (int ≥ 0),
@@ -2044,7 +2063,8 @@ mini-batches of a training job; `total` 0 until known), `rows` (a predict
 job) or `passes` (an importance job: 1 + groups × repeats); `waiting`
 (str) says why a queued job does not run yet (another job of the user's,
 the GPU budget, ...); `after` (str, 1.2.0) is the id of the earlier job on
-its model a waiting job runs after, when there is one. `progress` is nil until the job starts. `result` (when it succeeded, or
+its model a waiting job runs after, when there is one. `progress` is nil until the job starts. A running importance job has
+`partial` once a group is finished (capability `importance-groups`, §12.4). `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
 "accuracy", "val_loss", "val_accuracy" (float or nil), "converged": bool,
 "stopped": bool, "best_epoch": int, "early_stopped": bool, "target_loss":
@@ -2173,7 +2193,7 @@ deletes — separated by commas:
 Nothing in use goes: a model a job holds, a dataset a job will read. The
 reference server applies retention once a minute; its default is `keep`
 for every kind (datasets, stored and client models), and jobs are kept
-until `jobs.delete` (`keep_finished_hours` 0).
+until `jobs.delete` or `jobs.prune` (`keep_finished_hours` 0).
 
 ## 15. Limits
 
@@ -2292,6 +2312,10 @@ name optional parts; in protocol 1 so far:
 | `train-resume` | a training job running when the server stopped resumes from its checkpoint; a job's `resumed` (§12.4) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
+| `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |
+| `importance-groups` | importance groups one at a time with all their repeats; a running job's `partial`; a cancelled job's finished groups and `groups_total` (§12.4, §13.3) |
+| `output-accuracy` | `val_output_accuracy` in `epoch` events, `models.test` `output_accuracy` (§9, §12.4) |
+| `class-match` | class labels matched by name to the model's classes for every job and `models.test`; an unknown label fails it (§12.4) |
 | `job-queue` | `jobs.pause`, `jobs.resume`, `jobs.move`; a waiting job's `order` and `paused` (§12.4) |
 | `job-tags` | `tags` (at most 4 names) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |

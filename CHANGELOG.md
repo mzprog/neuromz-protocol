@@ -26,6 +26,14 @@ This repository versions the protocol: its MAJOR is the protocol's number
   checkpoint; a job's `resumed`.
 - `train-sample`: `jobs.train` `sample`; `sample` events; a job's `sample`.
 - `test-batch`: `models.test` `batch`.
+- `jobs-prune`: `jobs.prune`, finished jobs deleted now.
+- `importance-groups`: importance a group at a time; a running job's
+  `partial`; a cancelled job keeps its finished groups.
+- `output-accuracy`: `val_output_accuracy` in epoch events, `models.test`
+  `output_accuracy`.
+- `class-match`: class labels matched by name to the model's classes.
+- `jobs.predict` without `targets` ignores the columns that are not
+  inputs.
 - `job-phases`: a running training job's phase and its progress.
 - `checkpoint-minutes`: checkpoints by the clock, also within an epoch.
 - A waiting job's `after`: the id of the earlier job on its model.
