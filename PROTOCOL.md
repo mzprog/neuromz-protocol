@@ -1027,6 +1027,7 @@ comes from.
 | `models.describe` | `name` | `read` | the model object (§13.1) |
 | `models.delete` | `name`, `latest`? | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it. With `model-delete`: `{"deleted": [str], "restored_from"?: str, "model"?: model}` (below) |
 | `models.rename` | `name`, `new_name`, `save`? | `train` (its owner, the project's owner) or `admin` | `{"renamed": [{"from": str, "to": str}], "model": model}`: the model and every saved version of it under the new name (capability `model-rename`, below) |
+| `models.copy` | `name` (a model or `MODEL@LABEL`), `new_name`, `overwrite`?, `save`? | `train` | `{"copied_from": str, "created": bool, "model": model}`: a new, writable model, its file the source's whole (capability `model-copy`, 1.2.0) |
 | `models.upload` | `name`, `size`, `save`?, `overwrite`? + stream (§8.1) | `train` | `{"model": model, "created": bool}` |
 | `models.download` | `name`, `optimizer`?, `parameters`? | `read` | download (§8.2): `{"name", "version", "size", "storage", "optimizer", "parameters"?}`, then the file |
 | `models.parameters` | `name`, `layers`?, `max_columns`? | `read` | download (§8.2): `{"name", "version", "tensors", "max_columns", "size"}`, then the values (below) |
@@ -2042,7 +2043,8 @@ counts from `running`. `done` and `total` count `unit`s: `batches` (the
 mini-batches of a training job; `total` 0 until known), `rows` (a predict
 job) or `passes` (an importance job: 1 + groups × repeats); `waiting`
 (str) says why a queued job does not run yet (another job of the user's,
-the GPU budget, ...). `progress` is nil until the job starts. `result` (when it succeeded, or
+the GPU budget, ...); `after` (str, 1.2.0) is the id of the earlier job on
+its model a waiting job runs after, when there is one. `progress` is nil until the job starts. `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
 "accuracy", "val_loss", "val_accuracy" (float or nil), "converged": bool,
 "stopped": bool, "best_epoch": int, "early_stopped": bool, "target_loss":
@@ -2278,6 +2280,7 @@ name optional parts; in protocol 1 so far:
 | `hold-limits` | `batches.create` `jobs` (refused whole when they do not fit); a batch's `expected`; a user's held jobs limited and counted against `max_queued_jobs` outside a batch (§12.10) |
 | `model-delete` | `models.delete` of a model deletes its saved versions too; `latest`; the reply's `deleted`, `restored_from` (§12.2) |
 | `model-rename` | `models.rename`: a model and its saved versions under a new name, kept where `save` says (§12.2) |
+| `model-copy` | `models.copy`: a model or a saved version as a new, writable model (none of the source's versions); `overwrite` replaces a model of the new name (§12.2) |
 | `storage` | `storage.usage`; `datasets.list` `sha256`; nothing deleted by default (§12.9) |
 | `importance-partial` | `jobs.importance` `sample`; `targets_ci95`; a cancelled job's finished repeats as its result (`stopped`) (§12.4) |
 | `job-metrics` | `checkpoint_every` and a job's `checkpoint`; `val_auc` in `epoch` events; `jobs.status` `history` (§9, §12.4) |

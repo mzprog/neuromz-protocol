@@ -28,6 +28,8 @@ This repository versions the protocol: its MAJOR is the protocol's number
 - `test-batch`: `models.test` `batch`.
 - `job-phases`: a running training job's phase and its progress.
 - `checkpoint-minutes`: checkpoints by the clock, also within an epoch.
+- A waiting job's `after`: the id of the earlier job on its model.
+- `model-copy`: `models.copy`, a model or a saved version as a new model.
 - `"window"` in generation answers past the context window; ABORT stops
   `models.generate` at its next step.
 - The C client's `interrupt` flag: a signal handler's flag sends ABORT for

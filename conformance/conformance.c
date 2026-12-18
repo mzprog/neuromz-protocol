@@ -2895,6 +2895,54 @@ static void t_model_rename(void) {
     reply_free(&rp);
 }
 
+/* models.copy (model-copy): a saved version as a new, writable model; a taken name and a version refused */
+static void t_model_copy(void) {
+    req r;
+    reply rp;
+    char model[80], v1[96], to[80], bad[96];
+    if (!nmzp_client_has(&g_c, "model-copy")) return;
+    snprintf(model, sizeof model, "%s", nm("cp"));
+    snprintf(to, sizeof to, "%s", nm("cp2"));
+    snprintf(v1, sizeof v1, "%s@v1", model);
+    snprintf(bad, sizeof bad, "%s@x", to);
+    create_xor(&r, model, g_allow_server ? "server" : "client");
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", model, rp.e.message);
+    reply_free(&rp);
+    EXPECT(train_as(model, "v1") == 0, "a version saved (v1)");
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", v1);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "copied_from") && !strcmp(nmzp_get_str(rp.v, "copied_from"), v1) &&
+               nmzp_get_str(nmzp_get(rp.v, "model"), "name") && !strcmp(nmzp_get_str(nmzp_get(rp.v, "model"), "name"), to),
+           "models.copy %s %s: the new model's object: %s", v1, to, rp.e.message);
+    reply_free(&rp);
+    simple("models.describe", "name", v1, &rp);
+    EXPECT(rp.v && !rp.e.message[0], "the version stays: %s", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.copy onto an existing model: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kstr(&r.w, "new_name", bad);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.copy as a version: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", nm("cp-none"));
+    nmzp_mw_kstr(&r.w, "new_name", nm("cp3"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "models.copy of no model: %s", g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", to, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", model, &rp);
+    reply_free(&rp);
+}
+
 static int submit_xor(const char *dataset, int epochs, char *id, size_t n) {
     req r;
     reply rp;
@@ -3763,6 +3811,7 @@ int main(int argc, char **argv) {
     run("saved versions", t_model_versions);
     run("deleting models and versions", t_model_delete);
     run("renaming models with their versions", t_model_rename);
+    run("copying a model or a version", t_model_copy);
     run("several validation datasets", t_train_validations);
     run("hold limits, batches refused whole", t_hold_limits);
     run("collapse warnings of training jobs", t_job_warnings);
