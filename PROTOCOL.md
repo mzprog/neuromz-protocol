@@ -1038,7 +1038,21 @@ comes from.
 the read-only version `MODEL@checkpoint`, replacing the one before,
 and the job's object has `"checkpoint": {"model": "MODEL@checkpoint",
 "epoch": int}`. A checkpoint is read like any version while the job
-trains on, and stays after the job ends.
+trains on, and stays after the job ends. With capability
+`checkpoint-minutes` (1.2.0) `jobs.train` also takes `checkpoint_minutes`
+(int 0..100000; default the server's setting `jobs.checkpoint_minutes`,
+30; 0 = none): a checkpoint at least that often by the clock, also
+between an epoch's batches; then the job's `checkpoint` adds `"batch":
+int`, the batches of `epoch` it holds (0: the epoch's end), `epoch` being
+the epoch it is in.
+
+**Training a copy** (capability `train-updates`, 1.2.0): `jobs.train`
+takes `output_model` (a model name without `@`): the model is copied to
+that new model when the job is submitted (`conflict` if it exists;
+`invalid_argument` for the model's own name), and the job trains the
+copy (its `model`); the job's object has `from_model`, the model copied.
+`as` then names the copy's version. Training always updates the model it
+trains (§14).
 
 **Saved versions** (capability `model-versions`): `jobs.train` takes
 `as`, a name of up to 24 characters; when the job succeeds, the trained
@@ -1054,6 +1068,10 @@ not on its model's queue: a test of `abc@stage1` runs while `abc` trains.
 Saving the same label again replaces that version; `models.delete`
 of `NAME@LABEL` deletes that version. The job's object has `version_saved` (`MODEL@AS`)
 when the job was given `as`. Without the capability, `@` is not in a name.
+A job whose model was deleted, or replaced by `models.create`
+`overwrite`, since it ran has `"model_gone": true` (capability
+`train-updates`): its `model` names another model now (renaming the
+model renames it in its jobs).
 
 **Deleting** (capability `model-delete`): `models.delete` of a
 model's name deletes the model **and every saved version of it**
@@ -1586,7 +1604,18 @@ S: END             {"size": 20, "sha256": <32 bytes>}
 
 The DATA frames carry the generated text only (not the prime), in UTF-8
 pieces whose concatenation is the text (a piece may end inside a
-character); a stop text never appears. ABORT ends the generation.
+character); a stop text never appears. ABORT ends the generation at its
+next step, and the stream ends with ERROR `cancelled` (§7.4); a
+generation that fails after some text ends with its ERROR too (1.2.0:
+before, such a stream had no last frame).
+
+**Past the context window** (1.2.0): when the prime's tokens and `length`
+together are longer than the window (`context`, else the model's), the
+answer of `models.generate` and the head of `models.generate_stream` add
+`"window": int`, the window: past it the model sees only the newest half
+of the window (the window slides), which a client says before the text.
+ABORT of `models.generate` also ends the generation at its next step
+(answered `cancelled`).
 
 **Chat sessions** (capability `chat`): a conversation with a text
 model whose turns reuse what the model already read. `chat.open`
@@ -1915,9 +1944,17 @@ path). `sha256` is lowercase hexadecimal.
  "config": "sgd lr 0.5, momentum 0.9, batch 4, max epochs 200, target loss 0.001, shuffle on",
  "progress": {"epoch": 41, "epochs": 200, "batch": 1, "batches": 1, "loss": 0.21,
               "accuracy": 0.75, "val_loss": nil, "val_accuracy": nil,
-              "learning_rate": 0.5, "elapsed_s": 0.03},
+              "learning_rate": 0.5, "elapsed_s": 0.03, "phase": "training"},
  "result": nil, "error": nil, "output_model": nil, "gpu_memory_peak_mb": nil}
 ```
+
+A running training job's `progress` has `phase` (capability
+`job-phases`, 1.2.0): `training` (its mini-batches), `evaluating` (the
+pass over the training data that measures an epoch), `validating` (the
+validation set's) or `saving` (the result); while evaluating or
+validating, `phase_done` of `phase_total` samples. `batch` events carry
+the same `phase` fields (a measuring pass sends them a few times a
+second).
 
 `type`: `train`, `predict` or `importance`. A multi-dataset run has
 `datasets` (the names, in order) beside `dataset` (the first). A predict or
@@ -2033,13 +2070,21 @@ Operations that create or change a model take `"save": "server"` or
 or both (`server.capabilities` → `save`); others get `save_not_allowed`.
 
 * **Creating, uploading**: the new model gets that storage.
-* **Training** (`jobs.train`):
+* **Training** (`jobs.train`) always updates the model it trains, as a new
+  version (1.2.0; capability `train-updates`); `save` decides only where a
+  model is kept, never whether training updates it:
   * `save: "server"`: the trained weights replace the model's, which is (or
-    becomes) stored on the server. `output_model` is the model's name.
-  * `save: "client"` on a `client` model: the model is updated in place.
-  * `save: "client"` on a `server` model: the stored model is left as it
-    was; the result becomes a new `client` model named `NAME.jID` (e.g.
-    `xor.j12`), in `output_model`, also downloadable with `jobs.model`.
+    becomes) stored on the server.
+  * `save: "client"`: the model is updated where it is: a `client` model
+    stays one, a `server` model stays in the store (a plan of stages on it
+    always chains). Before 1.2.0 the result of training a `server` model
+    became a new `client` model `NAME.jID`.
+  * The request's `"output_model": NAME` trains a copy instead: the model is
+    copied to the new model NAME at submission (`conflict` if NAME exists;
+    its storage as `save` says) and the job trains NAME; the model is left
+    as it was. The job's `from_model` names the model copied.
+  * `output_model` in the job is the model trained, also downloadable with
+    `jobs.model`.
   * A cancelled job writes the batches it finished, by the same rules; a
     failed or interrupted job writes nothing.
 
@@ -2166,6 +2211,9 @@ name optional parts; in protocol 1 so far:
 | `storage` | `storage.usage`; `datasets.list` `sha256`; nothing deleted by default (§12.9) |
 | `importance-partial` | `jobs.importance` `sample`; `targets_ci95`; a cancelled job's finished repeats as its result (`stopped`) (§12.4) |
 | `job-metrics` | `checkpoint_every` and a job's `checkpoint`; `val_auc` in `epoch` events; `jobs.status` `history` (§9, §12.4) |
+| `train-updates` | training always updates the model it trains, as a new version, whatever `save` (§14); `jobs.train` `output_model` (a copy trained); a job's `from_model` and `model_gone` (§12.4) |
+| `job-phases` | a running training job's `phase` (`training`, `evaluating`, `validating`, `saving`), `phase_done`, `phase_total` in its `progress` and its `batch` events (§9, §13.3) |
+| `checkpoint-minutes` | `jobs.train` `checkpoint_minutes`: checkpoints by the clock, also within an epoch; the checkpoint's `batch` (§12.4) |
 | `job-queue` | `jobs.pause`, `jobs.resume`, `jobs.move`; a waiting job's `order` and `paused` (§12.4) |
 | `job-tags` | `tags` (at most 4 names) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |

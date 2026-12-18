@@ -5,6 +5,25 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This repository versions the protocol: its MAJOR is the protocol's number
 ([PROTOCOL §16](PROTOCOL.md#16-versions-and-extensions)).
 
+## Unreleased (1.2.0 in development)
+
+### Changed
+
+- Training always updates the model it trains, as a new version, whatever
+  `save` says (capability `train-updates`); `jobs.train` `output_model`
+  trains a copy; a job's `from_model` and `model_gone`.
+- A generation stream ended by ABORT, or failing after some text, ends with
+  its ERROR.
+
+### Added
+
+- `job-phases`: a running training job's phase and its progress.
+- `checkpoint-minutes`: checkpoints by the clock, also within an epoch.
+- `"window"` in generation answers past the context window; ABORT stops
+  `models.generate` at its next step.
+- The C client's `interrupt` flag: a signal handler's flag sends ABORT for
+  the request being waited for.
+
 ## 1.1.0 — 2026-12-13 (with NeuroMZ 2.1.0)
 
 ### Release notes

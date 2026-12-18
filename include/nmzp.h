@@ -9,6 +9,7 @@
 #ifndef NMZP_H
 #define NMZP_H
 
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -387,6 +388,11 @@ typedef struct nmzp_client {
                           either, is a lost connection (default 10000: a link lost during an upload is said in
                           seconds; 0 = never). A server that takes nothing for a while (its disk) sends PING
                           meanwhile (§10), read as it arrives. */
+    /* a flag a signal handler sets (Ctrl-C), or NULL: while a call waits for its request's frames, the flag
+     * turning non-zero sends ABORT for the request once (§7.4) and the call reads on to the request's last
+     * frame, as the server ends it (ERROR cancelled, mostly); waits wake every 100 ms to look. Since 1.2.0 */
+    const volatile sig_atomic_t *interrupt;
+    int interrupted; /* the flag was seen set (nmzp_client_recv returned 2 for it); 0 again when it is cleared */
     /* from the handshake */
     int connected, major, minor;
     char server[64], server_version[32], user[64], session[32];
@@ -427,8 +433,8 @@ uint32_t nmzp_client_id(nmzp_client *c); /* a new request id */
 /* one frame out: 0 = ok */
 int nmzp_client_send(nmzp_client *c, int type, int flags, uint32_t id, const void *p, size_t n);
 /* the next frame in (PING is answered here and not returned): 1 = a frame,
- * 0 = nothing within timeout_ms, -1 = the connection failed (c->err).
- * Free f with nmzp_frame_free. */
+ * 0 = nothing within timeout_ms, -1 = the connection failed (c->err), 2 = c->interrupt was just set (once
+ * each time it is set; a wait, timeout_ms not 0, looks at it). Free f with nmzp_frame_free. */
 int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms);
 void nmzp_frame_init(nmzp_frame *f);
 void nmzp_frame_free(nmzp_frame *f);
@@ -445,8 +451,9 @@ typedef long (*nmzp_read_fn)(void *user, void *buf, size_t max);
 int nmzp_call_upload(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_read_fn read, void *user, nmzp_val **out,
                      nmzp_error *e);
 int nmzp_call_upload_mem(nmzp_client *c, const nmzp_buf *req, const void *data, size_t n, nmzp_val **out, nmzp_error *e);
-/* a download (§8.2): *head = the RESPONSE map; the bytes to write(user, p, n)
- * (non-zero: stop, ABORT); the size and SHA-256 are checked (integrity_error) */
+/* a download (§8.2): *head = the RESPONSE map, set before the first write (a write
+ * callback may read it); the bytes to write(user, p, n) (non-zero: stop, ABORT); the
+ * size and SHA-256 are checked (integrity_error) */
 typedef int (*nmzp_write_fn)(void *user, const void *p, size_t n);
 int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn write, void *user,
                        nmzp_error *e);
