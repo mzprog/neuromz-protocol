@@ -32,6 +32,12 @@ This repository versions the protocol: its MAJOR is the protocol's number
   image,text rows names them `sha256:HEX`; `models.describe` `image`;
   `image` in `models.generate` and `models.generate_stream`; `resize`
   (bool): an image of another size fitted instead of refused.
+- `image-output`: image-output models (`C:out`, loss `l1`): `noise` (sigma
+  on 0..255) and `noise_seed` where their data is read (each image the input
+  with new Gaussian noise, the clean image the target); `models.describe`
+  `image_output`; `psnr` and `val_psnr` in epoch events and a train job's
+  result; `models.test` `psnr` and `input_psnr`; `models.generate` returns
+  the image as PNG bytes (`kind` `image`).
 - `importance-groups`: importance a group at a time; a running job's
   `partial`; a cancelled job keeps its finished groups.
 - `output-accuracy`: `val_output_accuracy` in epoch events, `models.test`

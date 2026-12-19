@@ -782,7 +782,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | event | `seq` | `data` |
 |---|---|---|
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
-| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
+| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
@@ -1370,6 +1370,18 @@ shared by content). An image of another size than `[C, H, W]` is
 data: `models.train`, `models.test`, `models.predict`) scaled to fit, its
 aspect ratio kept, centred, the rest the mean of its edge pixels; `resize`
 for a model without an image is `invalid_argument`.
+An image-output model (capability `image-output`, 1.2.0; its last layer `C:out`,
+loss `l1`; its `models.describe` has `"image": [C, H, W]`, its input, and
+`"image_output": [C, H, W]`) reads a `"csv"` with an `image` column, named
+and uploaded as above (other columns ignored): each image is the input and
+the target. The requests that read its data (`jobs.train`, with its
+validation, and `models.test`) need `noise` (float, 0 < sigma <= 255): every
+time an image is read it gets new Gaussian noise of that sigma on the 0..255
+scale, clipped, as the input; the clean image is the target; `noise_seed`
+(int >= 0, default 0) chooses the draws (a validation dataset draws from its
+own stream), so the same seed gives the same noise here and in the library.
+`noise` without one is `invalid_argument`, and so is `noise` for another model
+or whose output is not the input's shape.
 `labels` names the `idx-labels` dataset that goes with an `idx-images`
 one. The dataset's `sha256` lets a client skip uploading a file the server
 already has.
@@ -1649,7 +1661,11 @@ with 2–100 outputs; else nil — regression, where `accuracy` is nil, has
 none); `perplexity` for text models. With capability `output-accuracy`, a
 model with several bce outputs adds `output_accuracy` (each output's
 accuracy, p >= 0.5; nil for another loss's output; `accuracy` is their
-mean) and has no `confusion` (its outputs decide one by one).
+mean) and has no `confusion` (its outputs decide one by one). An
+image-output model (capability `image-output`, 1.2.0) needs `noise` (§12.3) and
+answers `{"dataset", "samples", "loss" (the l1), "accuracy": nil, "psnr",
+"input_psnr", "device"}`: the PSNR in dB of the model's outputs (clipped to
+0..1) and of the noisy inputs against the clean images.
 
 Class labels (capability `class-match`): a CSV numbers its labels in the
 order they first appear in it; the server matches them by name to the
@@ -1667,7 +1683,10 @@ the ones the model recorded), `device`?, `image` (bin, capability
 `image-text`: an image model's picture, a PNG file's bytes; the text is
 written about it, after a text's start and `prime`, and ends at a text's
 end; `generate_stream` and `chat.turn` take it too; `resize` (bool): one
-of another size fitted, as for data). Line-per-item models
+of another size fitted, as for data). An image-output model (capability
+`image-output`, 1.2.0) takes `image` (required) and `resize` and returns the image it
+gives as a PNG file (8-bit grey or RGB), `{"kind": "image", "image": bin,
+"device": str}`; `seed` is accepted and has no effect. Line-per-item models
 (names) return distinct items:
 
 ```
@@ -2084,7 +2103,8 @@ the GPU budget, ...); `after` (str, 1.2.0) is the id of the earlier job on
 its model a waiting job runs after, when there is one. `progress` is nil until the job starts. A running importance job has
 `partial` once a group is finished (capability `importance-groups`, §12.4). `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
-"accuracy", "val_loss", "val_accuracy" (float or nil), "converged": bool,
+"accuracy", "val_loss", "val_accuracy" (float or nil), "psnr", "val_psnr" (an
+image-output model's, in dB), "converged": bool,
 "stopped": bool, "best_epoch": int, "early_stopped": bool, "target_loss":
 float}`, as the library reports them: `early_stopped` is true only
 when patience ended the run before its epochs (a run that reached them,
@@ -2340,6 +2360,7 @@ name optional parts; in protocol 1 so far:
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |
 | `text-rows` | a text model trains on, and builds its vocabulary from, a `csv` dataset of input,output rows (§12.3) |
 | `image-text` | `images.missing`, `images.upload`; an image model's `csv` of image,text rows, `models.describe` `image`; `image` in `models.generate` (§12.3, §12.5) |
+| `image-output` | image-output models (`C:out`, loss `l1`): `noise` and `noise_seed` where data is read, `models.describe` `image_output`, `psnr`/`val_psnr` in `epoch` events and a train job's result, `models.test` `psnr` and `input_psnr`, `models.generate`'s PNG (§9, §12.3, §12.5) |
 | `large-messages` | a request larger than `max_frame` and an answer larger than `max_frame_out` as a stream of the encoded map; HELLO's `max_message`, WELCOME's `max_message` and `max_message_out` (§5.2, §5.3, §8.3) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
