@@ -1345,6 +1345,8 @@ after row). A layer that does not exist is `bad_request`. The head's
 | `datasets.list` | `limit`?, `cursor`?, `sha256`? | `read` | a page (§7.5) of `[dataset]`, sorted by name; with `sha256`, those holding that file |
 | `datasets.describe` | `name` | `read` | the dataset object (§13.2) |
 | `datasets.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; a registered path is forgotten, the file stays; `conflict` while a queued or running job reads it |
+| `images.missing` | `hashes` | `train` | `{"missing": [str]}` (capability `image-text`): of these images (SHA-256, 64 lowercase hex digits; at most 10 000), those the project does not hold |
+| `images.upload` | `hashes`, `sizes`, `size` + stream (§8.1) | `train` | `{"stored": int}` (capability `image-text`): the stream is the images' PNG files one after another, `sizes` their bytes (one per hash; at most 10 000 files and 256 MiB a call); each is checked against its hash (`integrity_error` otherwise) and kept in the project |
 
 `format`: `"csv"` (numbers, the first columns inputs, the rest targets; a
 text last column is a class label), `"nmzd"` (the binary table of §13.8:
@@ -1357,6 +1359,13 @@ columns named by the job's `inputs` and `targets` (default `"input"` and
 0 with only the output counted in the loss; a row longer than the model's
 context is `invalid_argument` with its row number. Such a csv also builds
 a text model's vocabulary (`--data NAME` in `models.create`).
+An image model (`join( image ... + text ... )`, capability `image-text`;
+its `models.describe` has `"image": [C, H, W]`) trains on a `"csv"` of
+`image` and `text` columns: an `image` value is `sha256:HEX`, an image
+the project holds (`images.upload`); the server reads no path. A client
+uploads the images the server lacks first, then the CSV with each image
+named by its hash. Images stay when a dataset is deleted (they are
+shared by content).
 `labels` names the `idx-labels` dataset that goes with an `idx-images`
 one. The dataset's `sha256` lets a client skip uploading a file the server
 already has.
@@ -1650,8 +1659,11 @@ of its files.
 `length` (int), `temperature` (float), `top_k` (int), `seed` (int ≥ 0),
 `count` (int), `new_only` (bool), `context` (int), `no_cache` (bool),
 `dataset` (str: the items that count as known for `new_only`; default:
-the ones the model recorded), `device`?. Line-per-item models (names)
-return distinct items:
+the ones the model recorded), `device`?, `image` (bin, capability
+`image-text`: an image model's picture, a PNG file's bytes; the text is
+written about it, after a text's start and `prime`, and ends at a text's
+end; `generate_stream` and `chat.turn` take it too). Line-per-item models
+(names) return distinct items:
 
 ```
 {"kind": "items", "items": [{"text": "Marla", "known": false}, {"text": "Anna", "known": true}], "attempts": 12, "device": "cpu"}
@@ -2322,6 +2334,7 @@ name optional parts; in protocol 1 so far:
 | `job-tags` | `tags` (at most 4 names) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |
 | `text-rows` | a text model trains on, and builds its vocabulary from, a `csv` dataset of input,output rows (§12.3) |
+| `image-text` | `images.missing`, `images.upload`; an image model's `csv` of image,text rows, `models.describe` `image`; `image` in `models.generate` (§12.3, §12.5) |
 | `large-messages` | a request larger than `max_frame` and an answer larger than `max_frame_out` as a stream of the encoded map; HELLO's `max_message`, WELCOME's `max_message` and `max_message_out` (§5.2, §5.3, §8.3) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
