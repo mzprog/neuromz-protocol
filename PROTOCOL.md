@@ -1380,8 +1380,9 @@ time an image is read it gets new Gaussian noise of that sigma on the 0..255
 scale, clipped, as the input; the clean image is the target; `noise_seed`
 (int >= 0, default 0) chooses the draws (a validation dataset draws from its
 own stream), so the same seed gives the same noise here and in the library.
-`noise` without one is `invalid_argument`, and so is `noise` for another model
-or whose output is not the input's shape.
+Without `noise` such a request is `invalid_argument` (a `jobs.train` when it
+is submitted). `noise` without one is `invalid_argument`, and so is `noise`
+for another model or whose output is not the input's shape.
 `labels` names the `idx-labels` dataset that goes with an `idx-images`
 one. The dataset's `sha256` lets a client skip uploading a file the server
 already has.

@@ -27,9 +27,9 @@ extern "C" {
 #define NMZP_PROTOCOL_MINOR 1
 /* This library, the repository's version: a -dev suffix until the release;
  * its MAJOR is the protocol's number (docs/DESIGN.md). */
-#define NMZP_VERSION "1.1.0"
+#define NMZP_VERSION "1.2.0-dev"
 #define NMZP_VERSION_MAJOR 1
-#define NMZP_VERSION_MINOR 1
+#define NMZP_VERSION_MINOR 2
 #define NMZP_VERSION_PATCH 0
 /* this library's build: "SHA DATE" (git short SHA, "-dirty" for a modified tree; UTC date) */
 const char *nmzp_build_id(void);

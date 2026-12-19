@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 env:
-  # neuromz-server's pinned commit: a full SHA on its 2.1.0-dev, so a build is reproducible.
+  # neuromz-server's pinned commit: a full SHA on its 2.2.0-dev, so a build is reproducible.
   # Testing is local; this workflow is kept for the badge.
   # The server pins this repository too; a commit that changes only CI or
   # documentation here needs no new pin there.

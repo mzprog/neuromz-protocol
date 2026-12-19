@@ -37,7 +37,8 @@ This repository versions the protocol: its MAJOR is the protocol's number
   with new Gaussian noise, the clean image the target); `models.describe`
   `image_output`; `psnr` and `val_psnr` in epoch events and a train job's
   result; `models.test` `psnr` and `input_psnr`; `models.generate` returns
-  the image as PNG bytes (`kind` `image`).
+  the image as PNG bytes (`kind` `image`). Without `noise` such a request
+  is `invalid_argument` (a `jobs.train` when it is submitted).
 - `importance-groups`: importance a group at a time; a running job's
   `partial`; a cancelled job keeps its finished groups.
 - `output-accuracy`: `val_output_accuracy` in epoch events, `models.test`
