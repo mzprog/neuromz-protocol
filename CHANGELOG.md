@@ -30,7 +30,8 @@ This repository versions the protocol: its MAJOR is the protocol's number
 - `image-text`: image models' data and generation: `images.missing` and
   `images.upload` (a project's PNG images, by SHA-256); a `csv` of
   image,text rows names them `sha256:HEX`; `models.describe` `image`;
-  `image` in `models.generate` and `models.generate_stream`.
+  `image` in `models.generate` and `models.generate_stream`; `resize`
+  (bool): an image of another size fitted instead of refused.
 - `importance-groups`: importance a group at a time; a running job's
   `partial`; a cancelled job keeps its finished groups.
 - `output-accuracy`: `val_output_accuracy` in epoch events, `models.test`

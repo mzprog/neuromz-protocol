@@ -1365,7 +1365,11 @@ its `models.describe` has `"image": [C, H, W]`) trains on a `"csv"` of
 the project holds (`images.upload`); the server reads no path. A client
 uploads the images the server lacks first, then the CSV with each image
 named by its hash. Images stay when a dataset is deleted (they are
-shared by content).
+shared by content). An image of another size than `[C, H, W]` is
+`invalid_argument`, or with `resize` (bool, in the request that reads the
+data: `models.train`, `models.test`, `models.predict`) scaled to fit, its
+aspect ratio kept, centred, the rest the mean of its edge pixels; `resize`
+for a model without an image is `invalid_argument`.
 `labels` names the `idx-labels` dataset that goes with an `idx-images`
 one. The dataset's `sha256` lets a client skip uploading a file the server
 already has.
@@ -1662,7 +1666,8 @@ of its files.
 the ones the model recorded), `device`?, `image` (bin, capability
 `image-text`: an image model's picture, a PNG file's bytes; the text is
 written about it, after a text's start and `prime`, and ends at a text's
-end; `generate_stream` and `chat.turn` take it too). Line-per-item models
+end; `generate_stream` and `chat.turn` take it too; `resize` (bool): one
+of another size fitted, as for data). Line-per-item models
 (names) return distinct items:
 
 ```
