@@ -32,6 +32,11 @@ This repository versions the protocol: its MAJOR is the protocol's number
   image,text rows names them `sha256:HEX`; `models.describe` `image`;
   `image` in `models.generate` and `models.generate_stream`; `resize`
   (bool): an image of another size fitted instead of refused.
+- `diffusion`: text-to-image models (`--diffusion`): `models.describe`
+  `diffusion`; a `csv` of text,image rows, each read with a random step and
+  noise drawn from `noise_seed`; `models.test` the mse of the predicted
+  noise; `models.generate` `prime`, `steps`, `guidance`, `seed` and `count`
+  return `images`, PNG files' bytes (`kind` `images`).
 - `image-output`: image-output models (`C:out`, loss `l1`): `noise` (sigma
   on 0..255) and `noise_seed` where their data is read (each image the input
   with new Gaussian noise, the clean image the target); `models.describe`

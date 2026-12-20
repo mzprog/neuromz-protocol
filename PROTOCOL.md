@@ -1371,7 +1371,7 @@ data: `models.train`, `models.test`, `models.predict`) scaled to fit, its
 aspect ratio kept, centred, the rest the mean of its edge pixels; `resize`
 for a model without an image is `invalid_argument`.
 An image-output model (capability `image-output`, 1.2.0; its last layer `C:out`,
-loss `l1`; its `models.describe` has `"image": [C, H, W]`, its input, and
+loss `l1` or `mse`; its `models.describe` has `"image": [C, H, W]`, its input, and
 `"image_output": [C, H, W]`) reads a `"csv"` with an `image` column, named
 and uploaded as above (other columns ignored): each image is the input and
 the target. The requests that read its data (`jobs.train`, with its
@@ -1383,6 +1383,17 @@ own stream), so the same seed gives the same noise here and in the library.
 Without `noise` such a request is `invalid_argument` (a `jobs.train` when it
 is submitted). `noise` without one is `invalid_argument`, and so is `noise`
 for another model or whose output is not the input's shape.
+A diffusion model (capability `diffusion`, 1.2.0; made with `--diffusion`;
+its `models.describe` has `"image"` and `"image_output"`, both `[C, H, W]`,
+and `"diffusion": {"timesteps": int, "schedule": "cosine", "predicts":
+"noise", "text_drop": float}`) reads a `"csv"` with a `text` and an `image`
+column, the images named and uploaded as above. Every time a row is read it
+gets a random step and Gaussian noise of that step; the model's input is the
+noisy image, the step and the text, its target the noise. `noise_seed` (int
+>= 0, default 0) chooses the draws (a validation dataset draws from its own
+stream; `models.test` the same for the same seed every time), so the same
+seed gives the same draws here and in the library. `noise`, `inputs`,
+`targets` and `window` for such a model are `invalid_argument`.
 `labels` names the `idx-labels` dataset that goes with an `idx-images`
 one. The dataset's `sha256` lets a client skip uploading a file the server
 already has.
@@ -1666,7 +1677,9 @@ mean) and has no `confusion` (its outputs decide one by one). An
 image-output model (capability `image-output`, 1.2.0) needs `noise` (§12.3) and
 answers `{"dataset", "samples", "loss" (the l1), "accuracy": nil, "psnr",
 "input_psnr", "device"}`: the PSNR in dB of the model's outputs (clipped to
-0..1) and of the noisy inputs against the clean images.
+0..1) and of the noisy inputs against the clean images. A diffusion model
+(capability `diffusion`, 1.2.0) answers `{"dataset", "samples", "loss" (the
+mse of the predicted noise), "accuracy": nil, "device"}`.
 
 Class labels (capability `class-match`): a CSV numbers its labels in the
 order they first appear in it; the server matches them by name to the
@@ -1687,7 +1700,14 @@ end; `generate_stream` and `chat.turn` take it too; `resize` (bool): one
 of another size fitted, as for data). An image-output model (capability
 `image-output`, 1.2.0) takes `image` (required) and `resize` and returns the image it
 gives as a PNG file (8-bit grey or RGB), `{"kind": "image", "image": bin,
-"device": str}`; `seed` is accepted and has no effect. Line-per-item models
+"device": str}`; `seed` is accepted and has no effect. A diffusion model
+(capability `diffusion`, 1.2.0) takes `prime` (the text the images show;
+none: no text), `steps` (int 1..its timesteps, default 50), `guidance`
+(float 0..100, default 3; 1: the text's pass alone), `seed` (int >= 0,
+default 1: the same seed, the same images) and `count` (int 1..1024, default
+1; image i of a seed is the same for every count) and returns `{"kind":
+"images", "images": [bin, ...], "seed": int, "device": str}`, each a PNG
+file. Line-per-item models
 (names) return distinct items:
 
 ```
@@ -2361,7 +2381,8 @@ name optional parts; in protocol 1 so far:
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |
 | `text-rows` | a text model trains on, and builds its vocabulary from, a `csv` dataset of input,output rows (§12.3) |
 | `image-text` | `images.missing`, `images.upload`; an image model's `csv` of image,text rows, `models.describe` `image`; `image` in `models.generate` (§12.3, §12.5) |
-| `image-output` | image-output models (`C:out`, loss `l1`): `noise` and `noise_seed` where data is read, `models.describe` `image_output`, `psnr`/`val_psnr` in `epoch` events and a train job's result, `models.test` `psnr` and `input_psnr`, `models.generate`'s PNG (§9, §12.3, §12.5) |
+| `image-output` | image-output models (`C:out`, loss `l1` or `mse`): `noise` and `noise_seed` where data is read, `models.describe` `image_output`, `psnr`/`val_psnr` in `epoch` events and a train job's result, `models.test` `psnr` and `input_psnr`, `models.generate`'s PNG (§9, §12.3, §12.5) |
+| `diffusion` | diffusion models (`--diffusion`, `C:unpatch:k=K`, loss `mse`): `models.describe` `diffusion`, `noise_seed` where their `text,image` csv is read, `models.test`'s mse, `models.generate`'s `steps`, `guidance`, `count` and its PNGs (§12.3, §12.5) |
 | `large-messages` | a request larger than `max_frame` and an answer larger than `max_frame_out` as a stream of the encoded map; HELLO's `max_message`, WELCOME's `max_message` and `max_message_out` (§5.2, §5.3, §8.3) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
