@@ -22,12 +22,12 @@ extern "C" {
  * incompatibly (PROTOCOL §5.4, §16), and this repository's MAJOR with it.
  * The minor counts the additive releases of a major (1.0 with NeuroMZ 2.0,
  * 1.1 with 2.1); two peers speak the smaller of their minors. */
-#define NMZP_PROTOCOL "1.1" /* major.minor: the highest this library speaks */
+#define NMZP_PROTOCOL "1.2" /* major.minor: the highest this library speaks */
 #define NMZP_PROTOCOL_MAJOR 1
-#define NMZP_PROTOCOL_MINOR 1
+#define NMZP_PROTOCOL_MINOR 2
 /* This library, the repository's version: a -dev suffix until the release;
  * its MAJOR is the protocol's number (docs/DESIGN.md). */
-#define NMZP_VERSION "1.2.0-dev"
+#define NMZP_VERSION "1.2.0"
 #define NMZP_VERSION_MAJOR 1
 #define NMZP_VERSION_MINOR 2
 #define NMZP_VERSION_PATCH 0

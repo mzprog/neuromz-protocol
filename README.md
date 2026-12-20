@@ -14,9 +14,9 @@ an HMAC-SHA256 challenge so the token never travels, several requests at
 once, files in chunks with their SHA-256, and training progress pushed on
 the same connection. There is no HTTP.
 
-This is the protocol's 1.1.0, released with NeuroMZ 2.1.0 on 2026-12-13
-(1.0.0 was released with NeuroMZ 2.0.0 on 2026-12-02; development
-continues on the `2.1.0-dev` branch).
+This is the protocol's 1.2.0, released with NeuroMZ 2.2.0 on 2026-12-20
+(1.1.0 was released with NeuroMZ 2.1.0 on 2026-12-13, 1.0.0 with 2.0.0 on
+2026-12-02; development continues on the `2.2.0-dev` branch).
 
 | | |
 |---|---|
@@ -39,7 +39,7 @@ application will reach a server).
 
 ```
 client                                    server            TCP port 6769
-  | <---- GREETING  magic, version 1.1, nonce Ns, auth, max_frame, capabilities
+  | <---- GREETING  magic, version 1.2, nonce Ns, auth, max_frame, capabilities
   | ----> HELLO     magic, version, key id, nonce Nc, proof = HMAC(SHA-256(token), label | Ns | Nc)
   | <---- WELCOME   user, permissions, the server's proof, max_inflight, idle_timeout
   | ----> REQUEST id 1  {"op": "models.create", "name": "xor", "args": ["2", "4", "1"]}
@@ -174,8 +174,9 @@ This is protocol 1 (PROTOCOL [§5.4](PROTOCOL.md#54-versions) and
 when the bytes on the wire change incompatibly, and then it is a new
 major, negotiated in the handshake; additions within protocol 1 come with
 capabilities, and its minor counts those releases (1.0 with NeuroMZ 2.0,
-1.1 with 2.1; two peers speak the smaller). This repository versions the
-protocol: its MAJOR.MINOR is the protocol's version (1.1.0 speaks 1.1);
+1.1 with 2.1, 1.2 with 2.2; two peers speak the smaller). This repository
+versions the protocol: its MAJOR.MINOR is the protocol's version (1.2.0
+speaks 1.2);
 the library, the program and the server move in lockstep at 2.x
 ([DESIGN](docs/DESIGN.md), Versions and repositories). Changes: [`CHANGELOG.md`](CHANGELOG.md).
 

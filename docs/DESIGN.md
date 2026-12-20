@@ -100,12 +100,12 @@ Contents:
   an HTTP client gets an ERROR saying the server does not speak HTTP, and a client that meets a peer
   that never greets says so.
 - **An unauthenticated peer learns only the greeting**: the version, never the build.
-- **This is protocol 1** (major 1; minor 1 since 1.1.0, `"1.1"`): the HTTP interface of early
+- **This is protocol 1** (major 1; minor 2 since 1.2.0, `"1.2"`): the HTTP interface of early
   development was a stage, never a protocol version.
 - **The major is the protocol's number; features are capabilities** (§16.1), announced in the
   greeting and `server.capabilities`; a server without one answers a clear error
   (`unknown_operation`, `invalid_argument`). The minor counts the additive releases of the major
-  (1.0 with NeuroMZ 2.0, 1.1 with 2.1) and gates nothing, because a second way to announce features
+  (1.0 with NeuroMZ 2.0, 1.1 with 2.1, 1.2 with 2.2) and gates nothing, because a second way to announce features
   is one more thing for two peers to disagree on; two peers speak the smaller minor (§5.4), and
   WELCOME, `health`, `server.info` and `server.capabilities` say that version, so a program shows
   the version it actually speaks (until 1.1.0 the minor stayed 0 and a 2.1 pair said "1.0").
@@ -440,7 +440,7 @@ neuromz-server).
   3.0.0 for all three.
 - **neuromz-protocol versions the protocol**: its MAJOR is the handshake's major, which changes only
   when the wire changes incompatibly, and its MINOR is the handshake's minor. `--version` lines name
-  the repositories' versions; the wire carries the protocol's version (`1.1`).
+  the repositories' versions; the wire carries the protocol's version (`1.2`).
 - **Version strings end in `-dev` before a release**; since CMake's `project(VERSION)` holds numbers
   only, the full string sits in a variable beside it and a macro in the code, checked to agree (and
   the MAJOR against the protocol's) when configuring.

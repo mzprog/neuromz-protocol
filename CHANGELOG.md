@@ -5,17 +5,67 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This repository versions the protocol: its MAJOR is the protocol's number
 ([PROTOCOL §16](PROTOCOL.md#16-versions-and-extensions)).
 
-## Unreleased (1.2.0 in development)
+## 1.2.0 — 2026-12-20 (with NeuroMZ 2.2.0)
 
-### Changed
+### Release notes
 
+**New**
+
+- Training plans (`train-plans`): stages, and data too large for one job
+  cut into parts by the server, with one learning-rate schedule over all
+  of them.
+- Gradient accumulation (`train-accumulate`), jobs resumed from their
+  checkpoint after a server stop (`train-resume`), a sample after each
+  epoch (`train-sample`) and checkpoints by the clock
+  (`checkpoint-minutes`).
+- Image models: PNG images uploaded by SHA-256 (`image-text`),
+  text-to-image models (`diffusion`) and image-output models
+  (`image-output`); generation returns PNG files' bytes.
+- `models.copy` (`model-copy`), `models.grow` (`model-grow`), `jobs.prune`
+  (`jobs-prune`) and `models.test` `batch` (`test-batch`).
+- Importance a group at a time, each bce output's accuracy, class labels
+  matched by name, a running job's phase, a waiting job's `after`, ABORT
+  for `models.generate`, and the C client's `interrupt` flag.
+
+**Changed**
+
+- The handshake's minor is 2: this is protocol 1.2.
+- Training always updates the model it trains, as a new version,
+  whatever `save` says (`train-updates`); `output_model` trains a copy.
+- `models.generate` refuses a `count` above the server's limit at once.
+- A generation stream ended by ABORT, or failing after some text, ends
+  with its ERROR.
+
+**Upgrading**
+
+- The protocol is 1.2: 2.2 programs and servers say "1.2" to each other,
+  "1.1" with a 2.1 program or server and "1.0" with a 2.0 one; what 2.2
+  adds is announced as capabilities.
+- A training job updates its model whatever `save` says; a client that
+  wants a copy sends `output_model`.
+- A `models.generate` `count` above the server's
+  `[limits] max_generate_count` (64 by default) is `invalid_argument`.
+
+### Every change
+
+#### Changed
+
+- The handshake's minor is 2: this is protocol 1.2 (`NMZP_PROTOCOL` "1.2"),
+  and WELCOME, `health`, `server.info` and `server.capabilities` say "1.2"
+  between two 2.2 peers. Peers still speak the smaller minor (§5.4): "1.1"
+  with a 2.1 program or server, "1.0" with a 2.0 one. The vectors with a
+  prefix or a "protocol" key were written again (the minor byte and "1.2",
+  nothing else).
+- `models.generate`: a `count` above the server's limit is `invalid_argument`
+  at once, the message giving the limit (neuromz-server's
+  `[limits] max_generate_count`, 64 by default).
 - Training always updates the model it trains, as a new version, whatever
   `save` says (capability `train-updates`); `jobs.train` `output_model`
   trains a copy; a job's `from_model` and `model_gone`.
 - A generation stream ended by ABORT, or failing after some text, ends with
   its ERROR.
 
-### Added
+#### Added
 
 - `train-plans`: `jobs.train` `stages` and `split` make a plan of stages
   (data too large for one job cut into parts by the server), with one
