@@ -12,7 +12,7 @@ payload form described here; the [conformance suite](conformance/) checks
 a live server. The models are those of the
 [NeuroMZ library](https://github.com/mzprog/neuromz).
 
-This is protocol 1.1 (major 1, minor 1 in the handshake). The protocol's
+This is protocol 1.2 (major 1, minor 2 in the handshake). The protocol's
 number is its own, not the version of a program or a repository (§16).
 
 Contents:
@@ -258,7 +258,7 @@ The payload starts with 12 fixed bytes, then a map:
 |---|---|---|
 | 0 | 8 | magic: `4e 4d 5a 50 0d 0a 1a 0a` (`"NMZP\r\n\x1a\n"`) |
 | 8 | 2 | `u16` little-endian: the highest protocol major the server speaks (1) |
-| 10 | 2 | `u16` little-endian: its minor (1) |
+| 10 | 2 | `u16` little-endian: its minor (2) |
 | 12 | … | a map (§4) |
 
 The magic is fixed for every version, so a client can tell a NeuroMZ
@@ -307,7 +307,7 @@ A map:
 
 | key | type | |
 |---|---|---|
-| `"protocol"` | str | the version both now speak, `"MAJOR.MINOR"` (`"1.1"`; `"1.0"` with a 1.0 client) |
+| `"protocol"` | str | the version both now speak, `"MAJOR.MINOR"` (`"1.2"`; `"1.1"` with a 1.1 client, `"1.0"` with a 1.0 one) |
 | `"user"` | str | the user: the token's or the password's (`"anonymous"` without authentication) |
 | `"permissions"` | array of str | the session's scope: `"read"`, `"train"`, `"admin"` (§6.5) |
 | `"proof"` | bin (32) | with `hmac-sha256` or `password`: the server's proof (§6) |
@@ -327,7 +327,7 @@ A map:
 The handshake carries a major and a minor version. The major is the
 protocol's number (1 here), and majors are incompatible with each other.
 The minor counts the additive releases of a major: 0 for 1.0 (NeuroMZ
-2.0), 1 for 1.1 (NeuroMZ 2.1). It gates nothing: additions within a major
+2.0), 1 for 1.1 (NeuroMZ 2.1), 2 for 1.2 (NeuroMZ 2.2). It gates nothing: additions within a major
 come as capabilities and as operations, map keys and error codes that
 older peers ignore (§16), and the minor only says which release both
 peers share. The rules below say what a peer does with a minor it does not
@@ -782,8 +782,9 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | event | `seq` | `data` |
 |---|---|---|
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
-| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
+| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
+| `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
 
 **Collapse warnings** (capability `job-warnings`): a training job
@@ -935,7 +936,7 @@ server ignores it.
 
 | op | arguments | permission | result |
 |---|---|---|---|
-| `health` | — | any | `{"status": "ok", "protocol": "1.1"}` (`protocol`: the version this connection speaks, as WELCOME says it; `server.info` and `server.capabilities` give the same) |
+| `health` | — | any | `{"status": "ok", "protocol": "1.2"}` (`protocol`: the version this connection speaks, as WELCOME says it; `server.info` and `server.capabilities` give the same) |
 | `server.info` | `project`? | any | `{"name", "version", "build", "protocol", "library", "library_build", "protocol_build", "started": int, "uptime_s": int, "session", "mode": str, "user": {"name", "permissions": [str], "auth": str, "token": str\|nil, "project": str, "admin": bool, "role": str, "role_project": str, "usage": int}}` (`mode`: `tokens`, `users`, `both` or `none`; `project`? names the project `role` is for, else the user's default) |
 | `server.capabilities` | — | any | below |
 | `server.release` | — | `admin` | `{"freed_mb": float, "held_mb": float, "context_released": bool}`: the GPU's memory given back now; `conflict` while a job or request computes on it or a chat session holds it, `unavailable` without a usable GPU |
@@ -1026,10 +1027,12 @@ comes from.
 | `models.describe` | `name` | `read` | the model object (§13.1) |
 | `models.delete` | `name`, `latest`? | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it. With `model-delete`: `{"deleted": [str], "restored_from"?: str, "model"?: model}` (below) |
 | `models.rename` | `name`, `new_name`, `save`? | `train` (its owner, the project's owner) or `admin` | `{"renamed": [{"from": str, "to": str}], "model": model}`: the model and every saved version of it under the new name (capability `model-rename`, below) |
+| `models.copy` | `name` (a model or `MODEL@LABEL`), `new_name`, `overwrite`?, `save`? | `train` | `{"copied_from": str, "created": bool, "model": model}`: a new, writable model, its file the source's whole (capability `model-copy`, 1.2.0) |
 | `models.upload` | `name`, `size`, `save`?, `overwrite`? + stream (§8.1) | `train` | `{"model": model, "created": bool}` |
 | `models.download` | `name`, `optimizer`?, `parameters`? | `read` | download (§8.2): `{"name", "version", "size", "storage", "optimizer", "parameters"?}`, then the file |
 | `models.parameters` | `name`, `layers`?, `max_columns`? | `read` | download (§8.2): `{"name", "version", "tensors", "max_columns", "size"}`, then the values (below) |
 | `models.set` | `name`, `settings` (or `options`, `args`), `normalize`?, `length`?, `temperature`?, `end`? | `train` (its owner, the project's owner) or `admin` | `{"model": model, "config": str, "normalize"?, "generate"?}`: the training settings stored with the model, written into its **current version** (no new version). With capability `generate-settings` a text model's generation settings too: `length` (int, 0: none), `temperature` (float, 0: none, generation then uses 0.7), `end` (str, `""`: none); the reply's `generate` is `{"length", "temperature" (the one generation uses), "end"}`. `invalid_argument` for a model that is not a text model. With capability `training-settings`, `settings` is a map of training settings by name, each value a str as the program's `set` takes it (`{"lr": "0.005", "batch": "16", "shuffle": "off", "loss": "huber"}`; the names: optimizer lr schedule batch epochs loss momentum beta1 beta2 eps weight-decay decay-all warmup step-size gamma min-lr lr-steps target-loss shuffle val patience clip seq-len carry), applied after `options`; a bad name or value is `invalid_argument` naming it and changes nothing; the reply's `training` is every setting by name, as `settings` takes them |
+| `models.grow` | `name`, `add` (int 1..1000), `new_name`?, `save`? | `train` (its owner, the project's owner) or `admin` | `{"added": int, "model": model, "line"?: str}`: `add` Transformer blocks after the model's last, each made as it is and passing its input through (the weights that write into the residual stream start at zero), so the outputs stay the same; the old weights keep their optimizer state, the new ones start without. A **new version** of the model (`conflict` while a training job of it is queued or running), or with `new_name` a new model (the source unchanged; `conflict` if the name is taken). `invalid_argument` for a model without blocks; `line` as `models.create`'s (capability `model-grow`, 1.2.0) |
 | `models.reinit` | `name`, `seed`? (int ≥ 0; without it a random one, returned) | `train` (its owner, the project's owner) or `admin` | `{"model": model, "seed": int}`: new random weights, the steps and the optimizer state reset: a **new version** |
 
 **Checkpoints** (capability `job-metrics`): `jobs.train` takes
@@ -1038,7 +1041,87 @@ comes from.
 the read-only version `MODEL@checkpoint`, replacing the one before,
 and the job's object has `"checkpoint": {"model": "MODEL@checkpoint",
 "epoch": int}`. A checkpoint is read like any version while the job
-trains on, and stays after the job ends.
+trains on, and stays after the job ends. With capability
+`checkpoint-minutes` (1.2.0) `jobs.train` also takes `checkpoint_minutes`
+(int 0..100000; default the server's setting `jobs.checkpoint_minutes`,
+30; 0 = none): a checkpoint at least that often by the clock, also
+between an epoch's batches; then the job's `checkpoint` adds `"batch":
+int`, the batches of `epoch` it holds (0: the epoch's end), `epoch` being
+the epoch it is in.
+
+**Resuming** (capability `train-resume`, 1.2.0): a training job that was
+running when the server stopped (a crash, a restart, a stop) goes on from
+its last checkpoint when the server starts again, if
+`jobs.resume_interrupted` allows it: from the epoch and batch the
+checkpoint holds (a whole epoch: the next one), with the checkpoint's
+weights and its place in the learning-rate schedule; the rest of its
+epoch takes the batches it had not trained, in a new order. Its object
+has `"resumed": {"times": int, "epoch": int, "batch": int}` (the epoch it
+went on in, and the batches of it done before). Without a checkpoint it
+runs again from the start, as before. `jobs.retry` always runs a job
+from its start.
+
+**Gradient accumulation** (capability `train-accumulate`, 1.2.0): the
+option `--accumulate N` in `args` makes each update the mean gradient of
+N mini-batches (`--batch` rows each), in the memory of one; the schedules
+count updates. A training job's `result` has `batch_size` and
+`accumulate`.
+
+**Samples** (capability `train-sample`, 1.2.0): `jobs.train` of a text
+model takes `sample` (str, 1 to 4000 bytes) and `sample_length` (int 1 to
+4000 characters; default 200): after each epoch (a plan's stage: at its
+end) the model continues `sample` (temperature and end as the model's
+generation settings, seed 1), and the text is sent as a `sample` event
+`{"epoch", "text"}` and kept with the job: its object has `"sample":
+{"prime", "length", "texts": [{"epoch", "text"}]}`, the last 10.
+`invalid_argument` when the job starts for a model that is not a text
+model.
+
+**Plans** (capability `train-plans`, 1.2.0): `jobs.train` with `"stages":
+true` and/or `"split": true` makes a plan: the model is trained in
+stages, each a training job queued behind the one before on the model
+(so each starts from the weights the one before left), together a
+batch (the request's `batch`, or one of their own). `stages`: a stage for each dataset of `datasets`. `split`: each
+`text` and `csv` dataset larger than the server's `jobs.split_mb` (MiB) or
+with more rows than `jobs.split_rows` (CSV) is cut into parts of about
+equal size, stored as the datasets `NAME.p01`, `NAME.p02` … (text at line
+ends, CSV rows with the header in every part; parts holding the same
+bytes as before are kept), and a stage takes the parts (or whole
+datasets) in a row that fit within those limits; with `stages` too a
+stage never takes from two datasets. `limit` is not taken with `split`.
+Data that fits in one stage is one job, as without a plan. The stages
+share one learning-rate schedule: a stage covers its share of the plan's
+updates, by the size of its data (its `stage`'s `schedule_from` and
+`schedule_span`, fractions), so a warmup happens once at the start of the
+plan and the decay runs to the end of the last stage; `--lr`, `--min-lr`
+and `--warmup` apply to the plan. Each stage saves its result as
+`MODEL@stageN`, N counting on from the model's highest `stageN` (and
+those of its queued jobs): a second plan goes on at 61 after 60.
+`labels` (an array, one per stage) names the stages' versions instead;
+`as` names the last stage's (the plan's result). The answer:
+
+```
+{"plan": {"model": "books", "stages": 12, "batch": "b4", "split_mb": 10, "split_rows": 10000,
+          "datasets": [{"dataset": "books", "bytes": 125829120, "parts": 12}],
+          "items": [{"k": 1, "job": "j31", "label": "stage61", "datasets": ["books.p01"], "bytes": 10485760,
+                     "schedule_from": 0.0, "schedule_span": 0.0833}, ...]},
+ "jobs": [job, ...]}
+```
+
+`rows` in a CSV dataset's and stage's entries; one stage: no `batch`
+of its own, `label` only when given. A stage's job object has `"stage":
+{"k", "n", "schedule_from", "schedule_span"}` (the server's: a request
+does not give it). A plan is made whole or not at all: when a stage
+cannot be submitted, those made are cancelled (and the batch made for
+them deleted).
+
+**Training a copy** (capability `train-updates`, 1.2.0): `jobs.train`
+takes `output_model` (a model name without `@`): the model is copied to
+that new model when the job is submitted (`conflict` if it exists;
+`invalid_argument` for the model's own name), and the job trains the
+copy (its `model`); the job's object has `from_model`, the model copied.
+`as` then names the copy's version. Training always updates the model it
+trains (§14).
 
 **Saved versions** (capability `model-versions`): `jobs.train` takes
 `as`, a name of up to 24 characters; when the job succeeds, the trained
@@ -1054,6 +1137,10 @@ not on its model's queue: a test of `abc@stage1` runs while `abc` trains.
 Saving the same label again replaces that version; `models.delete`
 of `NAME@LABEL` deletes that version. The job's object has `version_saved` (`MODEL@AS`)
 when the job was given `as`. Without the capability, `@` is not in a name.
+A job whose model was deleted, or replaced by `models.create`
+`overwrite`, since it ran has `"model_gone": true` (capability
+`train-updates`): its `model` names another model now (renaming the
+model renames it in its jobs).
 
 **Deleting** (capability `model-delete`): `models.delete` of a
 model's name deletes the model **and every saved version of it**
@@ -1258,6 +1345,8 @@ after row). A layer that does not exist is `bad_request`. The head's
 | `datasets.list` | `limit`?, `cursor`?, `sha256`? | `read` | a page (§7.5) of `[dataset]`, sorted by name; with `sha256`, those holding that file |
 | `datasets.describe` | `name` | `read` | the dataset object (§13.2) |
 | `datasets.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; a registered path is forgotten, the file stays; `conflict` while a queued or running job reads it |
+| `images.missing` | `hashes` | `train` | `{"missing": [str]}` (capability `image-text`): of these images (SHA-256, 64 lowercase hex digits; at most 10 000), those the project does not hold |
+| `images.upload` | `hashes`, `sizes`, `size` + stream (§8.1) | `train` | `{"stored": int}` (capability `image-text`): the stream is the images' PNG files one after another, `sizes` their bytes (one per hash; at most 10 000 files and 256 MiB a call); each is checked against its hash (`integrity_error` otherwise) and kept in the project |
 
 `format`: `"csv"` (numbers, the first columns inputs, the rest targets; a
 text last column is a class label), `"nmzd"` (the binary table of §13.8:
@@ -1270,6 +1359,41 @@ columns named by the job's `inputs` and `targets` (default `"input"` and
 0 with only the output counted in the loss; a row longer than the model's
 context is `invalid_argument` with its row number. Such a csv also builds
 a text model's vocabulary (`--data NAME` in `models.create`).
+An image model (`join( image ... + text ... )`, capability `image-text`;
+its `models.describe` has `"image": [C, H, W]`) trains on a `"csv"` of
+`image` and `text` columns: an `image` value is `sha256:HEX`, an image
+the project holds (`images.upload`); the server reads no path. A client
+uploads the images the server lacks first, then the CSV with each image
+named by its hash. Images stay when a dataset is deleted (they are
+shared by content). An image of another size than `[C, H, W]` is
+`invalid_argument`, or with `resize` (bool, in the request that reads the
+data: `models.train`, `models.test`, `models.predict`) scaled to fit, its
+aspect ratio kept, centred, the rest the mean of its edge pixels; `resize`
+for a model without an image is `invalid_argument`.
+An image-output model (capability `image-output`, 1.2.0; its last layer `C:out`,
+loss `l1` or `mse`; its `models.describe` has `"image": [C, H, W]`, its input, and
+`"image_output": [C, H, W]`) reads a `"csv"` with an `image` column, named
+and uploaded as above (other columns ignored): each image is the input and
+the target. The requests that read its data (`jobs.train`, with its
+validation, and `models.test`) need `noise` (float, 0 < sigma <= 255): every
+time an image is read it gets new Gaussian noise of that sigma on the 0..255
+scale, clipped, as the input; the clean image is the target; `noise_seed`
+(int >= 0, default 0) chooses the draws (a validation dataset draws from its
+own stream), so the same seed gives the same noise here and in the library.
+Without `noise` such a request is `invalid_argument` (a `jobs.train` when it
+is submitted). `noise` without one is `invalid_argument`, and so is `noise`
+for another model or whose output is not the input's shape.
+A diffusion model (capability `diffusion`, 1.2.0; made with `--diffusion`;
+its `models.describe` has `"image"` and `"image_output"`, both `[C, H, W]`,
+and `"diffusion": {"timesteps": int, "schedule": "cosine", "predicts":
+"noise", "text_drop": float}`) reads a `"csv"` with a `text` and an `image`
+column, the images named and uploaded as above. Every time a row is read it
+gets a random step and Gaussian noise of that step; the model's input is the
+noisy image, the step and the text, its target the noise. `noise_seed` (int
+>= 0, default 0) chooses the draws (a validation dataset draws from its own
+stream; `models.test` the same for the same seed every time), so the same
+seed gives the same draws here and in the library. `noise`, `inputs`,
+`targets` and `window` for such a model are `invalid_argument`.
 `labels` names the `idx-labels` dataset that goes with an `idx-images`
 one. The dataset's `sha256` lets a client skip uploading a file the server
 already has.
@@ -1338,6 +1462,7 @@ the allowed roots, with `/` between its parts (no `..`, nothing absolute:
 | `jobs.status` | `id`, `history`? (bool, capability `job-metrics`) | `read` | the job object; with `history`, also `"history": [epoch event data]`, every epoch's `epoch` event (§9) in order |
 | `jobs.cancel` | `id` | `train` (its owner, the project's owner) or `admin` | the job object; `conflict` if it finished |
 | `jobs.delete` | `id` | `train` and at least trainer of its project (its owner, the project's owner) or `admin` | `{"deleted": id}`: a finished job is forgotten (capability `jobs-delete`); `conflict` while it is queued, preparing or running |
+| `jobs.prune` | `project`?, `all_projects`?, `model`?, `tag`?, `state`? (`succeeded`, `failed` or `cancelled`), `older_than`? (int, seconds since it finished), `dry_run`? | `train`; the jobs the caller may delete | `{"dry_run": bool, "deleted": [id], "batches": [id], "followed": int}`: now, what `keep_finished_hours` deletes later (capability `jobs-prune`): the succeeded, failed and cancelled jobs the filters let through, and each batch whose last job goes with them; queued, running and interrupted jobs stay, and so does a job being followed (`followed` counts them); `dry_run` lists only |
 | `jobs.retry` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, queued again (`attempt` + 1); `conflict` unless it `failed`, was `cancelled` or `interrupted` |
 | `jobs.pause` | `id` | `train` (its owner, the project's owner) or `admin` | the job object, `paused` true: a waiting job does not start until `jobs.resume` (capability `job-queue`); `conflict` unless it is `queued` or `held` |
 | `jobs.resume` | `id` | as `jobs.pause` | the job object, `paused` false; `conflict` unless it is paused |
@@ -1433,7 +1558,9 @@ job counts in `attempt`.
 (bool, default false: the dataset's targets beside the predictions, and
 `loss` and `accuracy` in the result: the program's `test --out`); `limit`,
 `header`, `inputs`, `targets`, `window` (§12.3), `device`, `keep_alive`,
-`batch`. The dataset may hold inputs only. Its result is
+`batch`. The dataset may hold inputs only; without `targets` (and
+without `with_targets`) the columns that are not `inputs` are ignored
+(before 2.2 they were taken as targets and had to fit the model). Its result is
 `{"rows": int, "outputs": int, "with_targets": bool, "size": int, "loss"?,
 "accuracy"?}`; `jobs.output` downloads its rows: a header line
 (`out0`, `out1`, ...; `p_CLASS` for a classifier; `mean0`, ..., `sd0`, ...
@@ -1463,7 +1590,12 @@ that many rows drawn at random from `seed`, instead of all of them);
 per group `targets_ci95` (each target's 95% half-width, nil with one
 repeat); and a cancelled job keeps the repeats it finished: it ends
 `cancelled` with a result that has `"stopped": true` and `repeats` = the
-finished ones (none finished: no result, as before).
+finished ones (none finished: no result, as before). With capability
+`importance-groups` the groups run one after the other, each with all its
+repeats: a running job's object (§13.3) has `partial`, the result's fields
+for the groups finished so far (each final) with `groups_total`; a
+cancelled job's result holds those groups, with `"stopped": true` and
+`groups_total` (none finished: no result).
 
 Predict and importance jobs read the model and never write it: they wait
 in the same queue, within the same limits and devices, and hold no
@@ -1526,7 +1658,10 @@ reference program does), or uploads them as a dataset for `jobs.predict`;
 a sample, or its answer, larger than a frame travels as a stream (§8.3).
 
 **`models.test`** (`read`): `name`, `dataset` (required), `limit` (int),
-`header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?.
+`header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?,
+`batch`? (int 1..1000000, capability `test-batch`: the rows, or
+sequences, evaluated in a pass; the memory a pass takes grows with it;
+default the library's).
 
 ```
 {"dataset": "iris", "samples": 150, "loss": 0.105, "accuracy": 0.973, "perplexity": nil,
@@ -1535,14 +1670,46 @@ a sample, or its answer, larger than a frame travels as a stream (§8.3).
 
 `confusion[t][p]`: samples of true class `t` predicted as `p` (classifiers
 with 2–100 outputs; else nil — regression, where `accuracy` is nil, has
-none); `perplexity` for text models.
+none); `perplexity` for text models. With capability `output-accuracy`, a
+model with several bce outputs adds `output_accuracy` (each output's
+accuracy, p >= 0.5; nil for another loss's output; `accuracy` is their
+mean) and has no `confusion` (its outputs decide one by one). An
+image-output model (capability `image-output`, 1.2.0) needs `noise` (§12.3) and
+answers `{"dataset", "samples", "loss" (the l1), "accuracy": nil, "psnr",
+"input_psnr", "device"}`: the PSNR in dB of the model's outputs (clipped to
+0..1) and of the noisy inputs against the clean images. A diffusion model
+(capability `diffusion`, 1.2.0) answers `{"dataset", "samples", "loss" (the
+mse of the predicted noise), "accuracy": nil, "device"}`.
+
+Class labels (capability `class-match`): a CSV numbers its labels in the
+order they first appear in it; the server matches them by name to the
+model's classes, for training, validation, `models.test`, `jobs.predict`
+and `jobs.importance` alike. A label the model does not know fails the
+request or job (`invalid_argument`, naming it); training data gives a model
+with fewer classes than outputs (a new one) its next classes, in the order
+of its files.
 
 **`models.generate`** (`read`): the program's `generate` — `prime` (str),
 `length` (int), `temperature` (float), `top_k` (int), `seed` (int ≥ 0),
-`count` (int), `new_only` (bool), `context` (int), `no_cache` (bool),
+`count` (int: at most the server's limit, `invalid_argument` at once above
+it, with the limit in the message; 1.2.0), `new_only` (bool), `context` (int), `no_cache` (bool),
 `dataset` (str: the items that count as known for `new_only`; default:
-the ones the model recorded), `device`?. Line-per-item models (names)
-return distinct items:
+the ones the model recorded), `device`?, `image` (bin, capability
+`image-text`: an image model's picture, a PNG file's bytes; the text is
+written about it, after a text's start and `prime`, and ends at a text's
+end; `generate_stream` and `chat.turn` take it too; `resize` (bool): one
+of another size fitted, as for data). An image-output model (capability
+`image-output`, 1.2.0) takes `image` (required) and `resize` and returns the image it
+gives as a PNG file (8-bit grey or RGB), `{"kind": "image", "image": bin,
+"device": str}`; `seed` is accepted and has no effect. A diffusion model
+(capability `diffusion`, 1.2.0) takes `prime` (the text the images show;
+none: no text), `steps` (int 1..its timesteps, default 50), `guidance`
+(float 0..100, default 3; 1: the text's pass alone), `seed` (int >= 0,
+default 1: the same seed, the same images) and `count` (int 1..1024 and at most
+the server's limit, default 1; image i of a seed is the same for every count) and returns `{"kind":
+"images", "images": [bin, ...], "seed": int, "device": str}`, each a PNG
+file. Line-per-item models
+(names) return distinct items:
 
 ```
 {"kind": "items", "items": [{"text": "Marla", "known": false}, {"text": "Anna", "known": true}], "attempts": 12, "device": "cpu"}
@@ -1586,7 +1753,18 @@ S: END             {"size": 20, "sha256": <32 bytes>}
 
 The DATA frames carry the generated text only (not the prime), in UTF-8
 pieces whose concatenation is the text (a piece may end inside a
-character); a stop text never appears. ABORT ends the generation.
+character); a stop text never appears. ABORT ends the generation at its
+next step, and the stream ends with ERROR `cancelled` (§7.4); a
+generation that fails after some text ends with its ERROR too (1.2.0:
+before, such a stream had no last frame).
+
+**Past the context window** (1.2.0): when the prime's tokens and `length`
+together are longer than the window (`context`, else the model's), the
+answer of `models.generate` and the head of `models.generate_stream` add
+`"window": int`, the window: past it the model sees only the newest half
+of the window (the window slides), which a client says before the text.
+ABORT of `models.generate` also ends the generation at its next step
+(answered `cancelled`).
 
 **Chat sessions** (capability `chat`): a conversation with a text
 model whose turns reuse what the model already read. `chat.open`
@@ -1915,9 +2093,17 @@ path). `sha256` is lowercase hexadecimal.
  "config": "sgd lr 0.5, momentum 0.9, batch 4, max epochs 200, target loss 0.001, shuffle on",
  "progress": {"epoch": 41, "epochs": 200, "batch": 1, "batches": 1, "loss": 0.21,
               "accuracy": 0.75, "val_loss": nil, "val_accuracy": nil,
-              "learning_rate": 0.5, "elapsed_s": 0.03},
+              "learning_rate": 0.5, "elapsed_s": 0.03, "phase": "training"},
  "result": nil, "error": nil, "output_model": nil, "gpu_memory_peak_mb": nil}
 ```
+
+A running training job's `progress` has `phase` (capability
+`job-phases`, 1.2.0): `training` (its mini-batches), `evaluating` (the
+pass over the training data that measures an epoch), `validating` (the
+validation set's) or `saving` (the result); while evaluating or
+validating, `phase_done` of `phase_total` samples. `batch` events carry
+the same `phase` fields (a measuring pass sends them a few times a
+second).
 
 `type`: `train`, `predict` or `importance`. A multi-dataset run has
 `datasets` (the names, in order) beside `dataset` (the first). A predict or
@@ -1935,9 +2121,12 @@ counts from `running`. `done` and `total` count `unit`s: `batches` (the
 mini-batches of a training job; `total` 0 until known), `rows` (a predict
 job) or `passes` (an importance job: 1 + groups × repeats); `waiting`
 (str) says why a queued job does not run yet (another job of the user's,
-the GPU budget, ...). `progress` is nil until the job starts. `result` (when it succeeded, or
+the GPU budget, ...); `after` (str, 1.2.0) is the id of the earlier job on
+its model a waiting job runs after, when there is one. `progress` is nil until the job starts. A running importance job has
+`partial` once a group is finished (capability `importance-groups`, §12.4). `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
-"accuracy", "val_loss", "val_accuracy" (float or nil), "converged": bool,
+"accuracy", "val_loss", "val_accuracy" (float or nil), "psnr", "val_psnr" (an
+image-output model's, in dB), "converged": bool,
 "stopped": bool, "best_epoch": int, "early_stopped": bool, "target_loss":
 float}`, as the library reports them: `early_stopped` is true only
 when patience ended the run before its epochs (a run that reached them,
@@ -2033,13 +2222,21 @@ Operations that create or change a model take `"save": "server"` or
 or both (`server.capabilities` → `save`); others get `save_not_allowed`.
 
 * **Creating, uploading**: the new model gets that storage.
-* **Training** (`jobs.train`):
+* **Training** (`jobs.train`) always updates the model it trains, as a new
+  version (1.2.0; capability `train-updates`); `save` decides only where a
+  model is kept, never whether training updates it:
   * `save: "server"`: the trained weights replace the model's, which is (or
-    becomes) stored on the server. `output_model` is the model's name.
-  * `save: "client"` on a `client` model: the model is updated in place.
-  * `save: "client"` on a `server` model: the stored model is left as it
-    was; the result becomes a new `client` model named `NAME.jID` (e.g.
-    `xor.j12`), in `output_model`, also downloadable with `jobs.model`.
+    becomes) stored on the server.
+  * `save: "client"`: the model is updated where it is: a `client` model
+    stays one, a `server` model stays in the store (a plan of stages on it
+    always chains). Before 1.2.0 the result of training a `server` model
+    became a new `client` model `NAME.jID`.
+  * The request's `"output_model": NAME` trains a copy instead: the model is
+    copied to the new model NAME at submission (`conflict` if NAME exists;
+    its storage as `save` says) and the job trains NAME; the model is left
+    as it was. The job's `from_model` names the model copied.
+  * `output_model` in the job is the model trained, also downloadable with
+    `jobs.model`.
   * A cancelled job writes the batches it finished, by the same rules; a
     failed or interrupted job writes nothing.
 
@@ -2056,7 +2253,7 @@ deletes — separated by commas:
 Nothing in use goes: a model a job holds, a dataset a job will read. The
 reference server applies retention once a minute; its default is `keep`
 for every kind (datasets, stored and client models), and jobs are kept
-until `jobs.delete` (`keep_finished_hours` 0).
+until `jobs.delete` or `jobs.prune` (`keep_finished_hours` 0).
 
 ## 15. Limits
 
@@ -2093,7 +2290,7 @@ until `jobs.delete` (`keep_finished_hours` 0).
 
 ## 16. Versions and extensions
 
-This is protocol **1** (major 1, minor 1 in the handshake: 1.1). The number is
+This is protocol **1** (major 1, minor 2 in the handshake: 1.2). The number is
 the protocol's own: it is not the version of neuromz-server, of the
 program or of this repository, and it changes only when the bytes on the
 wire change incompatibly — then it is a new major, negotiated in the
@@ -2163,13 +2360,30 @@ name optional parts; in protocol 1 so far:
 | `hold-limits` | `batches.create` `jobs` (refused whole when they do not fit); a batch's `expected`; a user's held jobs limited and counted against `max_queued_jobs` outside a batch (§12.10) |
 | `model-delete` | `models.delete` of a model deletes its saved versions too; `latest`; the reply's `deleted`, `restored_from` (§12.2) |
 | `model-rename` | `models.rename`: a model and its saved versions under a new name, kept where `save` says (§12.2) |
+| `model-copy` | `models.copy`: a model or a saved version as a new, writable model (none of the source's versions); `overwrite` replaces a model of the new name (§12.2) |
+| `model-grow` | `models.grow`: Transformer blocks added after the last, the model's outputs unchanged; a new version or a new model (§12.2) |
 | `storage` | `storage.usage`; `datasets.list` `sha256`; nothing deleted by default (§12.9) |
 | `importance-partial` | `jobs.importance` `sample`; `targets_ci95`; a cancelled job's finished repeats as its result (`stopped`) (§12.4) |
 | `job-metrics` | `checkpoint_every` and a job's `checkpoint`; `val_auc` in `epoch` events; `jobs.status` `history` (§9, §12.4) |
+| `train-updates` | training always updates the model it trains, as a new version, whatever `save` (§14); `jobs.train` `output_model` (a copy trained); a job's `from_model` and `model_gone` (§12.4) |
+| `job-phases` | a running training job's `phase` (`training`, `evaluating`, `validating`, `saving`), `phase_done`, `phase_total` in its `progress` and its `batch` events (§9, §13.3) |
+| `checkpoint-minutes` | `jobs.train` `checkpoint_minutes`: checkpoints by the clock, also within an epoch; the checkpoint's `batch` (§12.4) |
+| `train-plans` | `jobs.train` `stages`, `split`, `labels`: a plan of stages with one learning-rate schedule, stage numbers counting on; a job's `stage` (§12.4) |
+| `train-accumulate` | `--accumulate N` in `jobs.train` `args`; a training result's `batch_size` and `accumulate` (§12.4) |
+| `train-resume` | a training job running when the server stopped resumes from its checkpoint; a job's `resumed` (§12.4) |
+| `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
+| `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
+| `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |
+| `importance-groups` | importance groups one at a time with all their repeats; a running job's `partial`; a cancelled job's finished groups and `groups_total` (§12.4, §13.3) |
+| `output-accuracy` | `val_output_accuracy` in `epoch` events, `models.test` `output_accuracy` (§9, §12.4) |
+| `class-match` | class labels matched by name to the model's classes for every job and `models.test`; an unknown label fails it (§12.4) |
 | `job-queue` | `jobs.pause`, `jobs.resume`, `jobs.move`; a waiting job's `order` and `paused` (§12.4) |
 | `job-tags` | `tags` (at most 4 names) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |
 | `text-rows` | a text model trains on, and builds its vocabulary from, a `csv` dataset of input,output rows (§12.3) |
+| `image-text` | `images.missing`, `images.upload`; an image model's `csv` of image,text rows, `models.describe` `image`; `image` in `models.generate` (§12.3, §12.5) |
+| `image-output` | image-output models (`C:out`, loss `l1` or `mse`): `noise` and `noise_seed` where data is read, `models.describe` `image_output`, `psnr`/`val_psnr` in `epoch` events and a train job's result, `models.test` `psnr` and `input_psnr`, `models.generate`'s PNG (§9, §12.3, §12.5) |
+| `diffusion` | diffusion models (`--diffusion`, `C:unpatch:k=K`, loss `mse`): `models.describe` `diffusion`, `noise_seed` where their `text,image` csv is read, `models.test`'s mse, `models.generate`'s `steps`, `guidance`, `count` and its PNGs (§12.3, §12.5) |
 | `large-messages` | a request larger than `max_frame` and an answer larger than `max_frame_out` as a stream of the encoded map; HELLO's `max_message`, WELCOME's `max_message` and `max_message_out` (§5.2, §5.3, §8.3) |
 | `users` | password logins (§6.2) and `users.*` (§12.7) |
 | `projects` | projects beyond `"default"`, `projects.*` (§12.8) |
@@ -2241,7 +2455,7 @@ The server's GREETING — header, the fixed 12 bytes, the map
 
 ```
 ba 00 00 00 01 00 00 00 00 00 00 00   header: length 186, type 0x01, flags 0, reserved 0, request id 0
-4e 4d 5a 50 0d 0a 1a 0a 01 00 01 00   magic "NMZP\r\n\x1a\n", major 1, minor 1
+4e 4d 5a 50 0d 0a 1a 0a 01 00 02 00   magic "NMZP\r\n\x1a\n", major 1, minor 2
 88 a6 73 65 72 76 65 72 ae 6e 65 75 72 6f 6d 7a
 2d 73 65 72 76 65 72 a7 76 65 72 73 69 6f 6e a9
 32 2e 30 2e 30 2d 64 65 76 a9 6d 69 6e 5f 6d 61
@@ -2267,7 +2481,7 @@ the `auth.json` values for the test token and these nonces:
 
 ```
 a4 00 00 00 02 00 00 00 00 00 00 00   header: length 164, type 0x02, flags 0, reserved 0, request id 0
-4e 4d 5a 50 0d 0a 1a 0a 01 00 01 00   magic "NMZP\r\n\x1a\n", major 1, minor 1
+4e 4d 5a 50 0d 0a 1a 0a 01 00 02 00   magic "NMZP\r\n\x1a\n", major 1, minor 2
 86 a6 63 6c 69 65 6e 74 ab 6e 65 75 72 6f 6d 7a
 2d 63 6c 69 a7 76 65 72 73 69 6f 6e a9 32 2e 30
 2e 30 2d 64 65 76 a4 61 75 74 68 ab 68 6d 61 63
@@ -2284,7 +2498,7 @@ The server's WELCOME (`frame-welcome.bin`):
 
 ```
 a4 00 00 00 03 00 00 00 00 00 00 00   header: length 164, type 0x03, flags 0, reserved 0, request id 0
-89 a8 70 72 6f 74 6f 63 6f 6c a3 31 2e 31 a4 75
+89 a8 70 72 6f 74 6f 63 6f 6c a3 31 2e 32 a4 75
 73 65 72 a5 61 6c 69 63 65 ab 70 65 72 6d 69 73
 73 69 6f 6e 73 92 a4 72 65 61 64 a5 74 72 61 69
 6e a5 70 72 6f 6f 66 c4 20 79 36 18 65 56 d3 1d
@@ -2305,5 +2519,5 @@ The request `{"op": "health"}` with id 1 and its answer:
 
 18 00 00 00 11 00 00 00 01 00 00 00   header: length 24, type 0x11, flags 0, reserved 0, request id 1
 82 a6 73 74 61 74 75 73 a2 6f 6b a8 70 72 6f 74
-6f 63 6f 6c a3 31 2e 31
+6f 63 6f 6c a3 31 2e 32
 ```

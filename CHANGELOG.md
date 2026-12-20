@@ -5,6 +5,113 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This repository versions the protocol: its MAJOR is the protocol's number
 ([PROTOCOL §16](PROTOCOL.md#16-versions-and-extensions)).
 
+## 1.2.0 — 2026-12-20 (with NeuroMZ 2.2.0)
+
+### Release notes
+
+**New**
+
+- Training plans (`train-plans`): stages, and data too large for one job
+  cut into parts by the server, with one learning-rate schedule over all
+  of them.
+- Gradient accumulation (`train-accumulate`), jobs resumed from their
+  checkpoint after a server stop (`train-resume`), a sample after each
+  epoch (`train-sample`) and checkpoints by the clock
+  (`checkpoint-minutes`).
+- Image models: PNG images uploaded by SHA-256 (`image-text`),
+  text-to-image models (`diffusion`) and image-output models
+  (`image-output`); generation returns PNG files' bytes.
+- `models.copy` (`model-copy`), `models.grow` (`model-grow`), `jobs.prune`
+  (`jobs-prune`) and `models.test` `batch` (`test-batch`).
+- Importance a group at a time, each bce output's accuracy, class labels
+  matched by name, a running job's phase, a waiting job's `after`, ABORT
+  for `models.generate`, and the C client's `interrupt` flag.
+
+**Changed**
+
+- The handshake's minor is 2: this is protocol 1.2.
+- Training always updates the model it trains, as a new version,
+  whatever `save` says (`train-updates`); `output_model` trains a copy.
+- `models.generate` refuses a `count` above the server's limit at once.
+- A generation stream ended by ABORT, or failing after some text, ends
+  with its ERROR.
+
+**Upgrading**
+
+- The protocol is 1.2: 2.2 programs and servers say "1.2" to each other,
+  "1.1" with a 2.1 program or server and "1.0" with a 2.0 one; what 2.2
+  adds is announced as capabilities.
+- A training job updates its model whatever `save` says; a client that
+  wants a copy sends `output_model`.
+- A `models.generate` `count` above the server's
+  `[limits] max_generate_count` (64 by default) is `invalid_argument`.
+
+### Every change
+
+#### Changed
+
+- The handshake's minor is 2: this is protocol 1.2 (`NMZP_PROTOCOL` "1.2"),
+  and WELCOME, `health`, `server.info` and `server.capabilities` say "1.2"
+  between two 2.2 peers. Peers still speak the smaller minor (§5.4): "1.1"
+  with a 2.1 program or server, "1.0" with a 2.0 one. The vectors with a
+  prefix or a "protocol" key were written again (the minor byte and "1.2",
+  nothing else).
+- `models.generate`: a `count` above the server's limit is `invalid_argument`
+  at once, the message giving the limit (neuromz-server's
+  `[limits] max_generate_count`, 64 by default).
+- Training always updates the model it trains, as a new version, whatever
+  `save` says (capability `train-updates`); `jobs.train` `output_model`
+  trains a copy; a job's `from_model` and `model_gone`.
+- A generation stream ended by ABORT, or failing after some text, ends with
+  its ERROR.
+
+#### Added
+
+- `train-plans`: `jobs.train` `stages` and `split` make a plan of stages
+  (data too large for one job cut into parts by the server), with one
+  learning-rate schedule over all of them; stage numbers count on.
+- `train-accumulate`: gradient accumulation (`--accumulate N`); a result's
+  `batch_size` and `accumulate`.
+- `train-resume`: a job running when the server stopped resumes from its
+  checkpoint; a job's `resumed`.
+- `train-sample`: `jobs.train` `sample`; `sample` events; a job's `sample`.
+- `test-batch`: `models.test` `batch`.
+- `jobs-prune`: `jobs.prune`, finished jobs deleted now.
+- `image-text`: image models' data and generation: `images.missing` and
+  `images.upload` (a project's PNG images, by SHA-256); a `csv` of
+  image,text rows names them `sha256:HEX`; `models.describe` `image`;
+  `image` in `models.generate` and `models.generate_stream`; `resize`
+  (bool): an image of another size fitted instead of refused.
+- `diffusion`: text-to-image models (`--diffusion`): `models.describe`
+  `diffusion`; a `csv` of text,image rows, each read with a random step and
+  noise drawn from `noise_seed`; `models.test` the mse of the predicted
+  noise; `models.generate` `prime`, `steps`, `guidance`, `seed` and `count`
+  return `images`, PNG files' bytes (`kind` `images`).
+- `image-output`: image-output models (`C:out`, loss `l1`): `noise` (sigma
+  on 0..255) and `noise_seed` where their data is read (each image the input
+  with new Gaussian noise, the clean image the target); `models.describe`
+  `image_output`; `psnr` and `val_psnr` in epoch events and a train job's
+  result; `models.test` `psnr` and `input_psnr`; `models.generate` returns
+  the image as PNG bytes (`kind` `image`). Without `noise` such a request
+  is `invalid_argument` (a `jobs.train` when it is submitted).
+- `importance-groups`: importance a group at a time; a running job's
+  `partial`; a cancelled job keeps its finished groups.
+- `output-accuracy`: `val_output_accuracy` in epoch events, `models.test`
+  `output_accuracy`.
+- `class-match`: class labels matched by name to the model's classes.
+- `jobs.predict` without `targets` ignores the columns that are not
+  inputs.
+- `job-phases`: a running training job's phase and its progress.
+- `checkpoint-minutes`: checkpoints by the clock, also within an epoch.
+- A waiting job's `after`: the id of the earlier job on its model.
+- `model-copy`: `models.copy`, a model or a saved version as a new model.
+- `model-grow`: `models.grow`, Transformer blocks added to a model, its
+  outputs unchanged.
+- `"window"` in generation answers past the context window; ABORT stops
+  `models.generate` at its next step.
+- The C client's `interrupt` flag: a signal handler's flag sends ABORT for
+  the request being waited for.
+
 ## 1.1.0 — 2026-12-13 (with NeuroMZ 2.1.0)
 
 ### Release notes

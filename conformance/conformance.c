@@ -1119,6 +1119,9 @@ static void wait_state(const char *id, const char *want, double seconds, char *g
     }
 }
 
+static int submit_req(req *r, char *jid, size_t n, reply *rp);
+static int has_cap(const char *cap);
+
 static int submit(const char *model, const char *dataset, const char *save, long long epochs, int batch1, char *id,
                   size_t idn, reply *rp) {
     req r;
@@ -1334,13 +1337,61 @@ static void t_save_policy(void) {
     EXPECT(!strcmp(state, "succeeded"), "the save=client job: %s", state);
     EXPECT(simple("jobs.status", "id", jid, &rp) == 0, "the job");
     out = nmzp_get_str(rp.v, "output_model");
-    EXPECT(out && strcmp(out, nm("xor")), "save=client on a server model must not overwrite it (output_model %s)",
-           out ? out : "nil");
+    if (has_cap("train-updates")) /* 1.2.0: training updates the model it trains, whatever save says */
+        EXPECT(out && !strcmp(out, nm("xor")), "save=client training of a server model must update it (output_model %s)",
+               out ? out : "nil");
+    else
+        EXPECT(out && strcmp(out, nm("xor")), "save=client on a server model must not overwrite it (output_model %s)",
+               out ? out : "nil");
     reply_free(&rp);
     EXPECT(simple("models.describe", "name", nm("xor"), &rp) == 0, "the xor model again");
     nmzp_get_int(rp.v, "version", &v1);
-    EXPECT(v1 == v0, "the stored model changed (version %lld -> %lld)", v0, v1);
+    if (has_cap("train-updates")) {
+        const char *storage = nmzp_get_str(rp.v, "storage");
+        EXPECT(v1 == v0 + 1, "the trained model is not a new version (version %lld -> %lld)", v0, v1);
+        EXPECT(!storage || !strcmp(storage, "server"), "save=client moved a stored model out of the store (%s)", storage);
+    } else {
+        EXPECT(v1 == v0, "the stored model changed (version %lld -> %lld)", v0, v1);
+    }
     reply_free(&rp);
+    if (has_cap("train-updates")) { /* output_model: a copy trained, the model left as it was */
+        long long v2 = 0;
+        char cjid[32];
+        req_begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", nm("xor"));
+        nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+        nmzp_mw_kstr(&r.w, "save", "client");
+        nmzp_mw_kstr(&r.w, "output_model", nm("xcopy"));
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 3);
+        nmzp_mw_end_map(&r.w);
+        EXPECT(submit_req(&r, cjid, sizeof cjid, &rp) == 0, "output_model: %s", rp.e.message);
+        reply_free(&rp);
+        wait_state(cjid, "succeeded", 60, state, sizeof state);
+        EXPECT(!strcmp(state, "succeeded"), "the output_model job: %s", state);
+        EXPECT(simple("jobs.status", "id", cjid, &rp) == 0, "the output_model job");
+        EXPECT(nmzp_get_str(rp.v, "model") && !strcmp(nmzp_get_str(rp.v, "model"), nm("xcopy")),
+               "the job trains %s, not the copy", nmzp_get_str(rp.v, "model") ? nmzp_get_str(rp.v, "model") : "nil");
+        EXPECT(nmzp_get_str(rp.v, "from_model") && !strcmp(nmzp_get_str(rp.v, "from_model"), nm("xor")),
+               "the job's from_model is not the model copied");
+        reply_free(&rp);
+        EXPECT(simple("models.describe", "name", nm("xor"), &rp) == 0, "the xor model after the copy trained");
+        nmzp_get_int(rp.v, "version", &v2);
+        EXPECT(v2 == v1, "training the copy changed the model (version %lld -> %lld)", v1, v2);
+        reply_free(&rp);
+        EXPECT(simple("models.describe", "name", nm("xcopy"), &rp) == 0, "the copy %s: %s", nm("xcopy"), rp.e.message);
+        reply_free(&rp);
+        req_begin(&r, "jobs.train"); /* the name is taken now */
+        nmzp_mw_kstr(&r.w, "model", nm("xor"));
+        nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+        nmzp_mw_kstr(&r.w, "output_model", nm("xcopy"));
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "conflict"), "output_model of an existing model: not conflict (%s)", g_why);
+        reply_free(&rp);
+        simple("models.delete", "name", nm("xcopy"), &rp);
+        reply_free(&rp);
+    }
     {
         nmzp_buf file;
         nmzp_error e;
@@ -2076,6 +2127,103 @@ static void make_text_model(const char *name, const char *block) {
     reply_free(&rp);
 }
 
+/* 1.2.0: jobs of a model deleted since, checkpoints by the clock, generation past the window, ABORT of a
+ * generation (a stream's, a computation's) */
+static int stop_at_once(void *user, const void *p, size_t n) {
+    (void)user;
+    (void)p;
+    return n > 0; /* the first piece: enough (ABORT) */
+}
+
+static void t_updates(void) {
+    static volatile sig_atomic_t interrupt;
+    req r;
+    reply rp;
+    char jid[32], state[32];
+    const char *save = g_allow_server ? "server" : "client";
+    long long window = 0;
+    int gone = 0, st;
+    double t0;
+    nmzp_buf text;
+    nmzp_error e;
+    if (!has_cap("train-updates")) {
+        skip();
+        return;
+    }
+    /* a job of a model deleted and made again is not the new model's */
+    create_xor(&r, nm("gone"), save);
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", nm("gone"), rp.e.message);
+    reply_free(&rp);
+    EXPECT(submit(nm("gone"), nm("xor"), save, 1, 0, jid, sizeof jid, &rp) == 0, "jobs.train: %s", rp.e.message);
+    reply_free(&rp);
+    wait_state(jid, "succeeded", 60, state, sizeof state);
+    EXPECT(!strcmp(state, "succeeded"), "the job: %s", state);
+    EXPECT(simple("models.delete", "name", nm("gone"), &rp) == 0, "models.delete: %s", rp.e.message);
+    reply_free(&rp);
+    create_xor(&r, nm("gone"), save);
+    EXPECT(call(&r, &rp) == 0, "models.create %s again: %s", nm("gone"), rp.e.message);
+    reply_free(&rp);
+    EXPECT(simple("jobs.status", "id", jid, &rp) == 0 && nmzp_get_bool(rp.v, "model_gone", &gone) && gone,
+           "a job of the deleted model has no model_gone");
+    reply_free(&rp);
+    simple("models.delete", "name", nm("gone"), &rp);
+    reply_free(&rp);
+    if (has_cap("checkpoint-minutes")) {
+        req_begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", nm("xor"));
+        nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+        nmzp_mw_kint(&r.w, "checkpoint_minutes", -1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "bad_request"), "checkpoint_minutes -1: %s", g_why);
+        reply_free(&rp);
+    }
+    /* past the window (32 positions): said; within it: not */
+    make_text_model(nm("win"), "8:heads=2");
+    req_begin(&r, "models.generate");
+    nmzp_mw_kstr(&r.w, "name", nm("win"));
+    nmzp_mw_kstr(&r.w, "prime", "ab");
+    nmzp_mw_kint(&r.w, "length", 40);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_int(rp.v, "window", &window) && window == 32,
+           "generation past the window: no window 32 (%s)", rp.status ? rp.e.message : "");
+    reply_free(&rp);
+    req_begin(&r, "models.generate");
+    nmzp_mw_kstr(&r.w, "name", nm("win"));
+    nmzp_mw_kstr(&r.w, "prime", "ab");
+    nmzp_mw_kint(&r.w, "length", 10);
+    EXPECT(call(&r, &rp) == 0 && !nmzp_get(rp.v, "window"), "generation within the window: a window");
+    reply_free(&rp);
+    /* ABORT of a stream: it ends with ERROR cancelled, and the connection goes on */
+    if (has_cap("generate-stream")) {
+        req_begin(&r, "models.generate_stream");
+        nmzp_mw_kstr(&r.w, "name", nm("win"));
+        nmzp_mw_kint(&r.w, "length", 1000000);
+        nmzp_buf_init(&text);
+        t0 = nmzp_clock();
+        st = nmzp_call_download(&g_c, req_end(&r), NULL, stop_at_once, NULL, &e);
+        nmzp_buf_free(&r.b);
+        nmzp_buf_free(&text);
+        EXPECT(st == 1 && e.code == NMZP_E_CANCELLED && nmzp_clock() - t0 < 20,
+               "an aborted stream: %d %s after %.1f s", st, e.name, nmzp_clock() - t0);
+    }
+    /* the client's interrupt flag: ABORT of a computation, which ends at its next step */
+    req_begin(&r, "models.generate");
+    nmzp_mw_kstr(&r.w, "name", nm("win"));
+    nmzp_mw_kint(&r.w, "count", 4);
+    nmzp_mw_kint(&r.w, "length", 1000000);
+    interrupt = 1;
+    g_c.interrupt = &interrupt;
+    t0 = nmzp_clock();
+    call(&r, &rp);
+    g_c.interrupt = NULL;
+    EXPECT(is_error(&rp, "cancelled") && nmzp_clock() - t0 < 20, "an interrupted generation: %s after %.1f s", g_why,
+           nmzp_clock() - t0);
+    reply_free(&rp);
+    EXPECT(simple("models.describe", "name", nm("win"), &rp) == 0, "the connection after ABORT: %s", rp.e.message);
+    reply_free(&rp);
+    simple("models.delete", "name", nm("win"), &rp);
+    reply_free(&rp);
+}
+
 static void t_inspect(void) {
     req r;
     reply rp;
@@ -2744,6 +2892,112 @@ static void t_model_rename(void) {
     simple("models.delete", "name", to, &rp);
     reply_free(&rp);
     simple("models.delete", "name", other, &rp);
+    reply_free(&rp);
+}
+
+/* models.grow (model-grow): Transformer blocks added, a new version or a new model; add 0, a model without blocks,
+ * a taken name refused */
+static long long grow_call(const char *name, long long add, const char *to, reply *rp) {
+    req r;
+    long long v = 0;
+    req_begin(&r, "models.grow");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kint(&r.w, "add", add);
+    if (to) nmzp_mw_kstr(&r.w, "new_name", to);
+    if (call(&r, rp) == 0) nmzp_get_int(nmzp_get(rp->v, "model"), "version", &v);
+    return v;
+}
+
+static void t_model_grow(void) {
+    reply rp;
+    req r;
+    char model[80], to[80], xor[80];
+    long long p0 = 0, p1 = 0, p2 = 0, v;
+    if (!nmzp_client_has(&g_c, "model-grow")) return;
+    snprintf(model, sizeof model, "%s", nm("gr"));
+    snprintf(to, sizeof to, "%s", nm("gr2"));
+    snprintf(xor, sizeof xor, "%s", nm("gr-xor"));
+    make_text_model(model, "8");
+    simple("models.describe", "name", model, &rp);
+    nmzp_get_int(rp.v, "params", &p0);
+    reply_free(&rp);
+    v = grow_call(model, 2, NULL, &rp);
+    nmzp_get_int(nmzp_get(rp.v, "model"), "params", &p1);
+    EXPECT(v == 2 && p1 > p0 && nmzp_get_str(rp.v, "line") && strstr(nmzp_get_str(rp.v, "line"), "block 8 x3"),
+           "models.grow %s by 2: version 2, more parameters, three blocks: %s", model, rp.e.message);
+    reply_free(&rp);
+    v = grow_call(model, 1, to, &rp);
+    nmzp_get_int(nmzp_get(rp.v, "model"), "params", &p2);
+    EXPECT(v == 1 && p2 - p1 == (p1 - p0) / 2, "models.grow %s by 1 as %s: a new model: %s", model, to, rp.e.message);
+    reply_free(&rp);
+    simple("models.describe", "name", model, &rp);
+    EXPECT(rp.v && nmzp_get_int(rp.v, "version", &v) && v == 2, "the source stays at version 2: %s", rp.e.message);
+    reply_free(&rp);
+    grow_call(model, 1, to, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.grow onto an existing model: %s", g_why);
+    reply_free(&rp);
+    grow_call(model, 0, NULL, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "models.grow add 0: %s", g_why);
+    reply_free(&rp);
+    create_xor(&r, xor, g_allow_server ? "server" : "client");
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", xor, rp.e.message);
+    reply_free(&rp);
+    grow_call(xor, 1, NULL, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.grow of a model without blocks: %s", g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", xor, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", to, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", model, &rp);
+    reply_free(&rp);
+}
+
+/* models.copy (model-copy): a saved version as a new, writable model; a taken name and a version refused */
+static void t_model_copy(void) {
+    req r;
+    reply rp;
+    char model[80], v1[96], to[80], bad[96];
+    if (!nmzp_client_has(&g_c, "model-copy")) return;
+    snprintf(model, sizeof model, "%s", nm("cp"));
+    snprintf(to, sizeof to, "%s", nm("cp2"));
+    snprintf(v1, sizeof v1, "%s@v1", model);
+    snprintf(bad, sizeof bad, "%s@x", to);
+    create_xor(&r, model, g_allow_server ? "server" : "client");
+    EXPECT(call(&r, &rp) == 0, "models.create %s: %s", model, rp.e.message);
+    reply_free(&rp);
+    EXPECT(train_as(model, "v1") == 0, "a version saved (v1)");
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", v1);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    EXPECT(call(&r, &rp) == 0 && nmzp_get_str(rp.v, "copied_from") && !strcmp(nmzp_get_str(rp.v, "copied_from"), v1) &&
+               nmzp_get_str(nmzp_get(rp.v, "model"), "name") && !strcmp(nmzp_get_str(nmzp_get(rp.v, "model"), "name"), to),
+           "models.copy %s %s: the new model's object: %s", v1, to, rp.e.message);
+    reply_free(&rp);
+    simple("models.describe", "name", v1, &rp);
+    EXPECT(rp.v && !rp.e.message[0], "the version stays: %s", rp.e.message);
+    reply_free(&rp);
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kstr(&r.w, "new_name", to);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "conflict"), "models.copy onto an existing model: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kstr(&r.w, "new_name", bad);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "models.copy as a version: %s", g_why);
+    reply_free(&rp);
+    req_begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", nm("cp-none"));
+    nmzp_mw_kstr(&r.w, "new_name", nm("cp3"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "models.copy of no model: %s", g_why);
+    reply_free(&rp);
+    simple("models.delete", "name", to, &rp);
+    reply_free(&rp);
+    simple("models.delete", "name", model, &rp);
     reply_free(&rp);
 }
 
@@ -3615,12 +3869,15 @@ int main(int argc, char **argv) {
     run("saved versions", t_model_versions);
     run("deleting models and versions", t_model_delete);
     run("renaming models with their versions", t_model_rename);
+    run("copying a model or a version", t_model_copy);
+    run("growing a model by blocks", t_model_grow);
     run("several validation datasets", t_train_validations);
     run("hold limits, batches refused whole", t_hold_limits);
     run("collapse warnings of training jobs", t_job_warnings);
     run("datasets derived with columns added or replaced", t_derive);
     run("chat sessions", t_chat);
     run("a text model's gates and attention, computed by the server", t_inspect);
+    run("training updates its model; jobs of a model gone; generation past its window and stopped", t_updates);
     run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
     run("requests and answers larger than a frame, as streams", t_large_messages);
     run("imports", t_import);

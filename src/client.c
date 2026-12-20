@@ -189,12 +189,17 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
                 if (nmzp_client_send(c, NMZP_PING, 0, 0, HEARTBEAT, sizeof HEARTBEAT - 1)) return -1;
                 c->last_ping = now;
             }
+            if (c->interrupt && timeout_ms != 0) { /* Ctrl-C: said once each time the flag is set (to a wait, not a poll) */
+                if (!*c->interrupt) c->interrupted = 0;
+                else if (!c->interrupted) return c->interrupted = 1, 2;
+            }
             /* timeout 0 still looks once at the socket (a poll) */
             wait = timeout_ms < 0 ? 3600000 : left > 0 ? (int)(left * 1000) + 1 : 0;
             if (beat && wait > c->ping_ms / 2) wait = c->ping_ms / 2 > 0 ? c->ping_ms / 2 : 1; /* wake up to beat */
+            if (c->interrupt && wait > 100) wait = 100; /* wake up to look at the flag */
             k = nmzp_recv(c->sock, tmp, sizeof tmp, wait);
             if (k == -2) {
-                if (timeout_ms < 0 || (beat && nmzp_clock() < deadline)) continue;
+                if (timeout_ms < 0 || nmzp_clock() < deadline) continue;
                 return 0;
             }
             c->last_rx = nmzp_clock();
@@ -299,12 +304,12 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     nmzp_buf_init(&hello);
     /* the greeting */
     r = nmzp_client_recv(c, &f, c->timeout_ms);
-    if (r <= 0) {
+    if (r != 1) {
         if (r == 0)
             snprintf(msg, sizeof msg,
                      "%s:%d sent no greeting within %d s: it is not a NeuroMZ server",
                      c->host, c->port, c->timeout_ms / 1000);
-        else snprintf(msg, sizeof msg, "%s", c->err);
+        else snprintf(msg, sizeof msg, "%s", r == 2 ? "interrupted" : c->err);
         goto fail;
     }
     if (f.h.type == NMZP_ERROR && f.h.id == 0) {
@@ -415,8 +420,8 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         nmzp_buf pb;
         nmzp_mw pw;
         r = nmzp_client_recv(c, &f, c->timeout_ms);
-        if (r <= 0) {
-            snprintf(msg, sizeof msg, "%s", r == 0 ? "no answer to the hello in time" : c->err);
+        if (r != 1) {
+            snprintf(msg, sizeof msg, "%s", r == 2 ? "interrupted" : r == 0 ? "no answer to the hello in time" : c->err);
             goto fail;
         }
         if (f.h.type == NMZP_ERROR) goto refused;
@@ -457,8 +462,8 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     }
     /* the welcome */
     r = nmzp_client_recv(c, &f, c->timeout_ms);
-    if (r <= 0) {
-        snprintf(msg, sizeof msg, "%s", r == 0 ? "no answer to the hello in time" : c->err);
+    if (r != 1) {
+        snprintf(msg, sizeof msg, "%s", r == 2 ? "interrupted" : r == 0 ? "no answer to the hello in time" : c->err);
         goto fail;
     }
     if (f.h.type == NMZP_ERROR) {
@@ -541,6 +546,10 @@ static int ready(nmzp_client *c, nmzp_error *e) {
 static int next_of(nmzp_client *c, uint32_t id, nmzp_frame *f, int timeout_ms, nmzp_error *e) {
     for (;;) {
         int r = nmzp_client_recv(c, f, timeout_ms);
+        if (r == 2) { /* c->interrupt: the request is stopped; its last frame still ends it */
+            if (nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0)) return broken(c, e, c->err);
+            continue;
+        }
         if (r == 0) return broken(c, e, "the server did not answer in time");
         if (r < 0) return broken(c, e, c->err);
         if (f->h.type == NMZP_ERROR && f->h.id == 0) { /* about the connection: it closes */
