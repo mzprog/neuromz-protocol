@@ -28,7 +28,7 @@ env:
   # Testing is local; this workflow is kept for the badge.
   # The server pins this repository too; a commit that changes only CI or
   # documentation here needs no new pin there.
-  NMZ_SERVER_REF: ${{ inputs.server_ref != '' && inputs.server_ref || 'fe42a0420e4bb987c53458950aab7883ea32d05a' }}
+  NMZ_SERVER_REF: ${{ inputs.server_ref != '' && inputs.server_ref || '033d3223d81acea2373174ce113762bfb827caef' }}
 
 jobs:
   linux:
