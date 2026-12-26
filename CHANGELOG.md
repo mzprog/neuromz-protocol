@@ -13,6 +13,21 @@ This repository versions the protocol: its MAJOR is the protocol's number
   (§13.3): a job of one epoch measures its loss and accuracy as it trains,
   with no pass over the training data after it. An older server never sends
   it: its jobs always made that pass.
+- `checkpoint-batches` (§12.4): `jobs.train` `checkpoint_batches`, a
+  checkpoint every N mini-batches. A checkpoint now holds its job and its
+  place with the weights, and a job resumed from it after a stop ends as
+  the run that never stopped; a job whose result was saved before the stop
+  ends with it, without training again.
+- `plan-pause-failed` (§12.4): a training job that fails while training
+  jobs of its model wait after it is paused with the failure as its reason
+  (`waiting`: `paused: it failed (CODE): MESSAGE`); `jobs.resume` runs it
+  again, `jobs.cancel` cancels it and the jobs after it.
+
+### Fixed
+
+- After a server restart, a job queued after a job that had been stopped
+  in the middle (a clean stop) could fail with "model … is being trained
+  by job …": it waits for it now (§12.4, a server fix).
 
 ## 1.2.0 — 2026-12-21 (with NeuroMZ 2.2.0)
 

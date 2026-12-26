@@ -1047,7 +1047,15 @@ trains on, and stays after the job ends. With capability
 30; 0 = none): a checkpoint at least that often by the clock, also
 between an epoch's batches; then the job's `checkpoint` adds `"batch":
 int`, the batches of `epoch` it holds (0: the epoch's end), `epoch` being
-the epoch it is in.
+the epoch it is in. With capability `checkpoint-batches` (1.3.0)
+`jobs.train` also takes `checkpoint_batches` (int 0..1000000000; default
+the server's setting `jobs.checkpoint_batches`, 0 = none): a checkpoint
+every that many mini-batches. With that capability a checkpoint inside an
+epoch is exact: the file holds its job and its place with the weights,
+and a job resumed from it ends with the model, the loss and the accuracy
+of a run that never stopped. A checkpoint by the clock or by the
+mini-batches is not made after a job's last epoch, where its own save
+follows (`checkpoint_every` still makes one there).
 
 **Resuming** (capability `train-resume`, 1.2.0): a training job that was
 running when the server stopped (a crash, a restart, a stop) goes on from
@@ -1055,7 +1063,13 @@ its last checkpoint when the server starts again, if
 `jobs.resume_interrupted` allows it: from the epoch and batch the
 checkpoint holds (a whole epoch: the next one), with the checkpoint's
 weights and its place in the learning-rate schedule; the rest of its
-epoch takes the batches it had not trained, in a new order. Its object
+epoch takes the batches it had not trained, in a new order (in the order
+it would have had, with `checkpoint-batches`: see above). A stop after
+the job saved its result but before it ended (`checkpoint-batches`
+servers) ends it `succeeded` with that result at the restart, without
+training again. A job queued after a stopped one on its model waits for
+it after the restart (a 1.2.0 server could fail it with "model … is being
+trained by job …"). Its object
 has `"resumed": {"times": int, "epoch": int, "batch": int}` (the epoch it
 went on in, and the batches of it done before). Without a checkpoint it
 runs again from the start, as before. `jobs.retry` always runs a job
@@ -1494,6 +1508,16 @@ for it, and are not cancelled, as they would be if it failed. `jobs.resume`
 lets it start again; `jobs.cancel` cancels it and them. A job with no such
 jobs after it fails with `out_of_memory` (§15), as before. Clients show
 the `waiting` of a paused job when it starts `paused: `.
+
+With capability `plan-pause-failed` (1.3.0) the same holds for any failure
+of a training job while training jobs of its model wait after it (the rest
+of a plan): it goes back to `queued`, `paused` true, its `waiting` starting
+`paused: it failed (CODE): MESSAGE`, with CODE and MESSAGE those of the
+error it would have failed with (§15), and the later jobs wait for it.
+`jobs.resume` runs it again, from its last checkpoint when it has one (or
+ends it `succeeded` with its result, when that was saved before it
+failed); `jobs.cancel` cancels it and them. A job being cancelled, or with
+no such jobs after it, fails as before.
 
 **`jobs.train`**: `model`, `dataset` (str, required) **or** `datasets`
 (array of 1–10000 dataset names, capability `train-datasets`: one run
@@ -2389,6 +2413,8 @@ name optional parts; in protocol 1 so far:
 | `train-plans` | `jobs.train` `stages`, `split`, `labels`: a plan of stages with one learning-rate schedule, stage numbers counting on; a job's `stage` (§12.4) |
 | `train-accumulate` | `--accumulate N` in `jobs.train` `args`; a training result's `batch_size` and `accumulate` (§12.4) |
 | `train-resume` | a training job running when the server stopped resumes from its checkpoint; a job's `resumed` (§12.4) |
+| `checkpoint-batches` | `jobs.train` `checkpoint_batches`; a checkpoint holds its job's place, and a resume from it is exact (§12.4) (1.3.0) |
+| `plan-pause-failed` | a training job that fails while training jobs of its model wait after it is paused with its reason, not failed (§12.4) (1.3.0) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |
