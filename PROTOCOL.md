@@ -1483,6 +1483,18 @@ of its model changes which of the two trains first. A paused job keeps
 its place and holds back the later jobs of its model (its `waiting` says
 so) but no other job; a server restart keeps both.
 
+A server may pause a training job itself (since 2.3.0): one that does not
+fit in its device's memory, checked before it trains (or that runs out of
+memory while it trains), while training jobs of its model wait after it.
+It goes back to `queued` with `paused` true and a `waiting` that starts
+`paused: ` and says what it needs and what is available, such as
+`paused: it needs 1234.5 MiB of the GPU's memory and 1000.0 MiB is
+available (…)`; the later jobs of its model stay as they were, waiting
+for it, and are not cancelled, as they would be if it failed. `jobs.resume`
+lets it start again; `jobs.cancel` cancels it and them. A job with no such
+jobs after it fails with `out_of_memory` (§15), as before. Clients show
+the `waiting` of a paused job when it starts `paused: `.
+
 **`jobs.train`**: `model`, `dataset` (str, required) **or** `datasets`
 (array of 1–10000 dataset names, capability `train-datasets`: one run
 over all of them; both together are `bad_request`); `validation` (str: a
