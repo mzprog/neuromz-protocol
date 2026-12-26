@@ -5,6 +5,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This repository versions the protocol: its MAJOR is the protocol's number
 ([PROTOCOL §16](PROTOCOL.md#16-versions-and-extensions)).
 
+## 1.3.0 — unreleased (with NeuroMZ 2.3.0)
+
+### Added
+
+- A training job's `result` and its `epoch` events say `measured_in_training`
+  (§13.3): a job of one epoch measures its loss and accuracy as it trains,
+  with no pass over the training data after it. An older server never sends
+  it: its jobs always made that pass.
+
 ## 1.2.0 — 2026-12-21 (with NeuroMZ 2.2.0)
 
 ### Release notes

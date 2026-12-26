@@ -782,7 +782,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | event | `seq` | `data` |
 |---|---|---|
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
-| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below) |
+| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below); `measured_in_training`: true (1.3.0) when loss and accuracy were measured as the epoch trained (a job of one epoch; see `result`, §13.3) |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
@@ -2128,9 +2128,15 @@ was cancelled after at least one batch): `{"epochs": int, "loss",
 "accuracy", "val_loss", "val_accuracy" (float or nil), "psnr", "val_psnr" (an
 image-output model's, in dB), "converged": bool,
 "stopped": bool, "best_epoch": int, "early_stopped": bool, "target_loss":
-float}`, as the library reports them: `early_stopped` is true only
+float, "measured_in_training": bool}`, as the library reports them: `early_stopped` is true only
 when patience ended the run before its epochs (a run that reached them,
-having kept an earlier best epoch, is false).
+having kept an earlier best epoch, is false). `measured_in_training` (1.3.0)
+is true when `loss` and `accuracy` were measured as the job's one epoch
+trained (its mini-batches' losses and right answers) instead of by a pass
+over the training data after it: a job of one epoch does no such pass (nor
+keeps a copy of its weights as the best epoch's: they are). The validation is
+the same either way. A server before 1.3.0 does not send it: its jobs always
+made the pass.
 `error`: `{"code": int, "name": str, "message": str}` (§11); an
 interrupted job's is `shutting_down`. `output_model`: where the trained
 model went (§14). Finished jobs are kept for `keep_finished_hours`, across
