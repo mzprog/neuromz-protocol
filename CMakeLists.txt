@@ -10,7 +10,7 @@
 # checkout): they link nmzp::nmzp; the tests and the conformance program are
 # built only when this is the top project or NMZP_BUILD_CONFORMANCE is on.
 cmake_minimum_required(VERSION 3.21)
-project(neuromz_protocol VERSION 1.2.0 DESCRIPTION "The NeuroMZ protocol: spec, C wire library, test vectors, conformance suite"
+project(neuromz_protocol VERSION 1.3.0 DESCRIPTION "The NeuroMZ protocol: spec, C wire library, test vectors, conformance suite"
         LANGUAGES C)
 
 # The version string: CMake's VERSION holds numbers only, so the whole string
@@ -18,7 +18,7 @@ project(neuromz_protocol VERSION 1.2.0 DESCRIPTION "The NeuroMZ protocol: spec, 
 # include/nmzp.h (NMZP_VERSION, NMZP_VERSION_MAJOR/MINOR/PATCH); they must
 # agree with each other and with the VERSION above, and the MAJOR is the
 # protocol's number (NMZP_PROTOCOL_MAJOR, 1).
-set(NMZP_VERSION_STRING "1.2.0")
+set(NMZP_VERSION_STRING "1.3.0-dev")
 file(STRINGS "${PROJECT_SOURCE_DIR}/include/nmzp.h" _nmzp_h REGEX "^#define NMZP_VERSION(_MAJOR|_MINOR|_PATCH)? ")
 if(NOT _nmzp_h STREQUAL "#define NMZP_VERSION \"${NMZP_VERSION_STRING}\";#define NMZP_VERSION_MAJOR ${PROJECT_VERSION_MAJOR};#define NMZP_VERSION_MINOR ${PROJECT_VERSION_MINOR};#define NMZP_VERSION_PATCH ${PROJECT_VERSION_PATCH}"
    OR NOT NMZP_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")
