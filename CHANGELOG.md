@@ -28,6 +28,11 @@ This repository versions the protocol: its MAJOR is the protocol's number
 - After a server restart, a job queued after a job that had been stopped
   in the middle (a clean stop) could fail with "model … is being trained
   by job …": it waits for it now (§12.4, a server fix).
+- §12.4: a training job that fails or is cancelled cancels the same
+  owner's later training jobs on its model; other users' jobs run on the
+  model as it is (it cancelled them too, a server fix).
+- `models.grow`'s `add` is any int of 1 or more (it was 1 .. 1000): the
+  memory the new blocks take is the only bound.
 
 ## 1.2.0 — 2026-12-21 (with NeuroMZ 2.2.0)
 

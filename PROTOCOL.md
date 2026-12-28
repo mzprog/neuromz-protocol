@@ -1032,7 +1032,7 @@ comes from.
 | `models.download` | `name`, `optimizer`?, `parameters`? | `read` | download (§8.2): `{"name", "version", "size", "storage", "optimizer", "parameters"?}`, then the file |
 | `models.parameters` | `name`, `layers`?, `max_columns`? | `read` | download (§8.2): `{"name", "version", "tensors", "max_columns", "size"}`, then the values (below) |
 | `models.set` | `name`, `settings` (or `options`, `args`), `normalize`?, `length`?, `temperature`?, `end`? | `train` (its owner, the project's owner) or `admin` | `{"model": model, "config": str, "normalize"?, "generate"?}`: the training settings stored with the model, written into its **current version** (no new version). With capability `generate-settings` a text model's generation settings too: `length` (int, 0: none), `temperature` (float, 0: none, generation then uses 0.7), `end` (str, `""`: none); the reply's `generate` is `{"length", "temperature" (the one generation uses), "end"}`. `invalid_argument` for a model that is not a text model. With capability `training-settings`, `settings` is a map of training settings by name, each value a str as the program's `set` takes it (`{"lr": "0.005", "batch": "16", "shuffle": "off", "loss": "huber"}`; the names: optimizer lr schedule batch epochs loss momentum beta1 beta2 eps weight-decay decay-all warmup step-size gamma min-lr lr-steps target-loss shuffle val patience clip seq-len carry), applied after `options`; a bad name or value is `invalid_argument` naming it and changes nothing; the reply's `training` is every setting by name, as `settings` takes them |
-| `models.grow` | `name`, `add` (int 1..1000), `new_name`?, `save`? | `train` (its owner, the project's owner) or `admin` | `{"added": int, "model": model, "line"?: str}`: `add` Transformer blocks after the model's last, each made as it is and passing its input through (the weights that write into the residual stream start at zero), so the outputs stay the same; the old weights keep their optimizer state, the new ones start without. A **new version** of the model (`conflict` while a training job of it is queued or running), or with `new_name` a new model (the source unchanged; `conflict` if the name is taken). `invalid_argument` for a model without blocks; `line` as `models.create`'s (capability `model-grow`, 1.2.0) |
+| `models.grow` | `name`, `add` (int ≥ 1; the memory the new blocks take is the only bound), `new_name`?, `save`? | `train` (its owner, the project's owner) or `admin` | `{"added": int, "model": model, "line"?: str}`: `add` Transformer blocks after the model's last, each made as it is and passing its input through (the weights that write into the residual stream start at zero), so the outputs stay the same; the old weights keep their optimizer state, the new ones start without. A **new version** of the model (`conflict` while a training job of it is queued or running), or with `new_name` a new model (the source unchanged; `conflict` if the name is taken). `invalid_argument` for a model without blocks; `line` as `models.create`'s (capability `model-grow`, 1.2.0) |
 | `models.reinit` | `name`, `seed`? (int ≥ 0; without it a random one, returned) | `train` (its owner, the project's owner) or `admin` | `{"model": model, "seed": int}`: new random weights, the steps and the optimizer state reset: a **new version** |
 
 **Checkpoints** (capability `job-metrics`): `jobs.train` takes
@@ -1564,9 +1564,12 @@ or running (deleting or replacing the model is `conflict` meanwhile).
 waits (`waiting`: "for jN (an earlier job on model M)") until every earlier
 job on that model has ended, while other models' jobs are scheduled around
 it; the hold passes from one writing job straight to the next. When an
-earlier job fails or is cancelled, the model's later queued jobs are
+earlier training job fails or is cancelled, the model's later queued
+training jobs of the same owner (the rest of a plan, a curriculum) are
 cancelled, their `error` naming it ("job jN, ahead of it on model M,
-failed: ..."). An older server answers the second job with `conflict`.
+failed: ..."); predict, test and importance jobs behind it, and other
+users' training jobs, run on the model as it is. An older server answers
+the second job with `conflict`.
 
 **A batch is accepted whole** (capability `queue-hold`): a job
 submitted with `batch` past the queue's limits (`queue_size`,
