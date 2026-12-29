@@ -206,6 +206,99 @@ static void test_mpack_write(void) {
     nmzp_buf_free(&b);
 }
 
+/* Sizes past 2^31 and 2^32 (round 5b, PROTOCOL §4.5): ints carry them whole both ways, the writer never cuts a
+ * length or a count to 32 bits (a str, bin, array or map past the format's u32 makes the payload bad), and a count
+ * past what is there is refused. Nothing of that size is allocated: the oversized calls are refused before they read
+ * their argument's bytes. */
+static void test_wide_payloads(void) {
+    static const long long ints[] = {2147483647LL, 2147483648LL, 4294967295LL, 4294967296LL, 4294967297LL,
+                                     -2147483648LL, -2147483649LL, 9007199254740993LL, INT64_MAX, INT64_MIN};
+    char err[200];
+    nmzp_buf b;
+    nmzp_mw w;
+    nmzp_val *v;
+    long long i;
+    size_t k;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    for (k = 0; k < sizeof ints / sizeof *ints; k++) {
+        char key[8];
+        snprintf(key, sizeof key, "k%u", (unsigned)k);
+        nmzp_mw_kint(&w, key, ints[k]);
+    }
+    nmzp_mw_kfloat(&w, "f", 8589934592.0); /* 2^33 as a whole float: an int (§4.3) */
+    nmzp_mw_end_map(&w);
+    CHECK(nmzp_mw_done(&w) == 0);
+    v = nmzp_decode(b.data, b.len, err, sizeof err);
+    CHECK(v != NULL);
+    for (k = 0; v && k < sizeof ints / sizeof *ints; k++) {
+        char key[8];
+        snprintf(key, sizeof key, "k%u", (unsigned)k);
+        CHECK(nmzp_get_int(v, key, &i) && i == ints[k]);
+    }
+    CHECK(nmzp_get_int(v, "f", &i) && i == 8589934592LL);
+    nmzp_val_free(v);
+    /* the shortest forms past 32 bits (§4.3) */
+    nmzp_buf_clear(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_arr(&w);
+    nmzp_mw_int(&w, 2147483648LL);
+    nmzp_mw_int(&w, 4294967296LL);
+    nmzp_mw_int(&w, -2147483649LL);
+    nmzp_mw_end_arr(&w);
+    CHECK(hex_is(&b, "93ce80000000cf0000000100000000d3ffffffff7fffffff"));
+    if (sizeof(size_t) > 4) { /* a length or a count past the format's u32: bad, never cut */
+        static const char one = 0;
+        const size_t past = (size_t)1 << 32; /* (never read: refused before) */
+        size_t at;
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_arr(&w);
+        at = b.len;
+        nmzp_mw_bin(&w, &one, past);
+        CHECK(nmzp_mw_done(&w) != 0 && b.len == at);
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_arr(&w);
+        at = b.len;
+        nmzp_mw_strn(&w, &one, past);
+        CHECK(nmzp_mw_done(&w) != 0 && b.len == at);
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_arr(&w);
+        at = b.len;
+        nmzp_mw_f32(&w, (const float *)NULL, past / 4); /* 2^32 bytes */
+        nmzp_mw_f64(&w, (const double *)NULL, SIZE_MAX / 4); /* a byte size that overflows */
+        nmzp_mw_i32(&w, (const int32_t *)NULL, (SIZE_MAX / 4) + 1);
+        CHECK(nmzp_mw_done(&w) != 0 && b.len == at);
+        nmzp_buf_clear(&b); /* 2^32-1 members is the most an array 32 holds: one more is bad */
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_arr(&w);
+        w.count[1] = 0xfffffffeu;
+        nmzp_mw_int(&w, 1);
+        CHECK(!w.bad && w.count[1] == 0xffffffffu);
+        nmzp_mw_int(&w, 2);
+        CHECK(w.bad && w.count[1] == 0xffffffffu);
+        nmzp_buf_clear(&b); /* ... and of a map's pairs, members added whole */
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        w.count[1] = 0xfffffff0u;
+        nmzp_mw_members(&w, "\xdf\x00\x00\x00\x10", 5);
+        CHECK(w.bad);
+    }
+    /* counts and lengths of 2^32-1 claimed by a few bytes: cut short, nothing allocated (§4.2) */
+    v = nmzp_decode_value("\xdd\xff\xff\xff\xff\x01", 6, err, sizeof err);
+    CHECK(v == NULL && strstr(err, "more values than the payload holds"));
+    v = nmzp_decode_value("\xdf\xff\xff\xff\xff\xa1k\x01", 8, err, sizeof err);
+    CHECK(v == NULL && strstr(err, "more pairs than the payload holds"));
+    v = nmzp_decode_value("\xc6\xff\xff\xff\xff\x01", 6, err, sizeof err);
+    CHECK(v == NULL && strstr(err, "ends inside a value"));
+    v = nmzp_decode_value("\xdb\xff\xff\xff\xff\x61", 6, err, sizeof err);
+    CHECK(v == NULL && strstr(err, "ends inside a value"));
+    nmzp_buf_free(&b);
+}
+
 static void test_mpack_read(void) {
     unsigned char doc[64];
     size_t dn = unhex("83a26f70a66865616c7468a16ed1ff00a17892cb3ff8000000000000c40107", doc);
@@ -652,6 +745,285 @@ static void test_long_texts(void) {
 }
 #endif
 
+#ifndef _WIN32
+/* a fake server's side of a connection: frames in, whole */
+typedef struct fake {
+    nmzp_socket s;
+    nmzp_buf rx;
+} fake;
+
+static int fake_frame(fake *f, nmzp_frame_head *h, nmzp_buf *p) {
+    for (;;) {
+        const unsigned char *pl;
+        size_t used;
+        int code, k = nmzp_frame_next(f->rx.data ? f->rx.data : "", f->rx.len, 0xffffffffu, h, &pl, &used, &code);
+        char tmp[65536];
+        long got;
+        if (k == 1) {
+            nmzp_buf_clear(p);
+            nmzp_buf_add(p, pl, h->length);
+            nmzp_buf_consume(&f->rx, used);
+            return 1;
+        }
+        if (k < 0) return 0;
+        got = nmzp_recv(f->s, tmp, sizeof tmp, 5000);
+        if (got <= 0) return 0;
+        nmzp_buf_add(&f->rx, tmp, (size_t)got);
+    }
+}
+
+static int fake_send(fake *f, int type, int flags, uint32_t id, const nmzp_buf *b) {
+    return nmzp_frame_send(f->s, type, flags, id, b ? b->data : NULL, b ? b->len : 0);
+}
+
+#define BIG (4294967296ULL + 10) /* 2^32 + 10: 10 when cut to 32 bits */
+
+/* One connection of the fake server: a greeting (with wide-sizes or not), the client's HELLO, a WELCOME with
+ * max_message 2^33, then requests: "hello?" answers what the HELLO said of wide_sizes; "big" an answer as a stream
+ * whose response_size is 2^32 + 10 with 10 bytes; "download" a download whose END says 2^32 + 10 bytes for 10; an
+ * upload is refused after its first DATA frame. 0 = the connection went as it should. */
+static int fake_conn(nmzp_socket ls, int wide) {
+    static const char ten[10] = "0123456789";
+    char peer[64];
+    int to = 0, said = 0, r = 0;
+    unsigned char pre[NMZP_PREFIX], digest[32];
+    fake f;
+    nmzp_frame_head h;
+    nmzp_buf out, p;
+    nmzp_mw w;
+    nmzp_val *v;
+    f.s = nmzp_accept(ls, 10000, &to, peer, sizeof peer);
+    if (f.s == NMZP_NO_SOCKET) return 1;
+    nmzp_buf_init(&f.rx);
+    nmzp_buf_init(&out);
+    nmzp_buf_init(&p);
+    nmzp_sha256_of(ten, sizeof ten, digest);
+    nmzp_prefix_put(pre, NMZP_PROTOCOL_MAJOR, NMZP_PROTOCOL_MINOR);
+    nmzp_buf_add(&out, pre, sizeof pre);
+    nmzp_mw_init(&w, &out);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "server", "fake-wide");
+    nmzp_mw_kstr(&w, "version", "0");
+    nmzp_mw_kint(&w, "min_major", NMZP_PROTOCOL_MAJOR);
+    nmzp_mw_kstr(&w, "auth", "none");
+    nmzp_mw_key(&w, "auth_methods");
+    nmzp_mw_arr(&w);
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_kint(&w, "max_frame", 65536);
+    nmzp_mw_key(&w, "capabilities");
+    nmzp_mw_arr(&w);
+    nmzp_mw_str(&w, "large-messages");
+    if (wide) nmzp_mw_str(&w, "wide-sizes");
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_kstr(&w, "status", "ok");
+    nmzp_mw_end_map(&w);
+    if (nmzp_mw_done(&w) || fake_send(&f, NMZP_GREETING, 0, 0, &out)) r = 2;
+    if (!r && (!fake_frame(&f, &h, &p) || h.type != NMZP_HELLO || p.len < NMZP_PREFIX)) r = 3;
+    if (!r) {
+        v = nmzp_decode(p.data + NMZP_PREFIX, p.len - NMZP_PREFIX, NULL, 0);
+        if (!v) r = 4;
+        if (v && nmzp_get(v, "wide_sizes") && !nmzp_get_bool(v, "wide_sizes", &said)) r = 5; /* a bool, if there */
+        nmzp_val_free(v);
+    }
+    if (!r) {
+        nmzp_buf_clear(&out);
+        nmzp_mw_init(&w, &out);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "protocol", NMZP_PROTOCOL);
+        nmzp_mw_kstr(&w, "user", "anonymous");
+        nmzp_mw_kstr(&w, "auth", "none");
+        nmzp_mw_kint(&w, "max_frame", 65536);
+        nmzp_mw_kint(&w, "max_frame_out", 65536);
+        nmzp_mw_kint(&w, "max_message", 1LL << 33);
+        nmzp_mw_kint(&w, "max_message_out", 1LL << 33);
+        nmzp_mw_kint(&w, "max_inflight", 4);
+        nmzp_mw_end_map(&w);
+        if (nmzp_mw_done(&w) || fake_send(&f, NMZP_WELCOME, 0, 0, &out)) r = 6;
+    }
+    while (!r && fake_frame(&f, &h, &p)) {
+        const char *op;
+        uint32_t id = h.id;
+        if (h.type != NMZP_REQUEST) continue; /* the DATA of a refused upload, PING, ABORT */
+        v = nmzp_decode(p.data, p.len, NULL, 0);
+        op = nmzp_get_str(v, "op") ? nmzp_get_str(v, "op") : "";
+        nmzp_buf_clear(&out);
+        nmzp_mw_init(&w, &out);
+        nmzp_mw_map(&w);
+        if (!strcmp(op, "hello?")) {
+            nmzp_mw_kbool(&w, "wide_sizes", said);
+            nmzp_mw_end_map(&w);
+            if (fake_send(&f, NMZP_RESPONSE, 0, id, &out)) r = 7;
+        } else if (!strcmp(op, "big") || !strcmp(op, "download")) {
+            int big = !strcmp(op, "big");
+            nmzp_buf data, end;
+            nmzp_mw ew;
+            nmzp_mw_kint(&w, big ? "response_size" : "size", (long long)BIG);
+            nmzp_mw_end_map(&w);
+            nmzp_buf_init(&data);
+            nmzp_buf_add(&data, ten, sizeof ten);
+            nmzp_buf_init(&end);
+            nmzp_mw_init(&ew, &end);
+            nmzp_mw_map(&ew);
+            nmzp_mw_kint(&ew, "size", big ? (long long)sizeof ten : (long long)BIG);
+            nmzp_mw_kbin(&ew, "sha256", digest, 32);
+            nmzp_mw_end_map(&ew);
+            if (fake_send(&f, NMZP_RESPONSE, NMZP_MORE, id, &out) || fake_send(&f, NMZP_DATA, NMZP_MORE, id, &data) ||
+                fake_send(&f, NMZP_END, 0, id, &end))
+                r = 8;
+            nmzp_buf_free(&data);
+            nmzp_buf_free(&end);
+        } else if (!strcmp(op, "upload")) { /* its first DATA, then a refusal */
+            while (fake_frame(&f, &h, &p) && !(h.type == NMZP_DATA && h.id == id)) {
+            }
+            nmzp_buf_clear(&out);
+            if (nmzp_error_payload(&out, NMZP_E_QUOTA_EXCEEDED, "too large", NULL, 0) ||
+                fake_send(&f, NMZP_ERROR, 0, id, &out))
+                r = 9;
+        } else {
+            r = 10;
+        }
+        nmzp_val_free(v);
+    }
+    nmzp_close(f.s);
+    nmzp_buf_free(&f.rx);
+    nmzp_buf_free(&out);
+    nmzp_buf_free(&p);
+    return r;
+}
+
+typedef struct zero_src {
+    uint64_t asked;
+    size_t first, most;
+} zero_src;
+
+/* an upload's source of zeros: what it is asked for, it gives */
+static long zero_read(void *user, void *buf, size_t max) {
+    zero_src *z = (zero_src *)user;
+    if (!z->first) z->first = max;
+    if (max > z->most) z->most = max;
+    z->asked += max;
+    memset(buf, 0, max);
+    return (long)max;
+}
+
+static void op_req(nmzp_buf *b, const char *op, long long size) {
+    nmzp_mw w;
+    nmzp_buf_init(b);
+    nmzp_mw_init(&w, b);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "op", op);
+    if (size >= 0) nmzp_mw_kint(&w, "size", size);
+    nmzp_mw_end_map(&w);
+}
+
+static int said_wide(nmzp_client *c) {
+    nmzp_buf q;
+    nmzp_val *out = NULL;
+    nmzp_error e = {0};
+    int b = -1;
+    op_req(&q, "hello?", -1);
+    if (nmzp_call(c, &q, &out, &e) == 0 && !nmzp_get_bool(out, "wide_sizes", &b)) b = -1;
+    nmzp_val_free(out);
+    nmzp_buf_free(&q);
+    nmzp_error_clear(&e);
+    return b;
+}
+
+static nmzp_client *fake_client(nmzp_client *c, int port, int wide_in) {
+    nmzp_client_init(c, "127.0.0.1", port, NULL);
+    c->ping_ms = 0;
+    c->wide_sizes_in = wide_in;
+    c->max_message_in = 1ULL << 33;
+    return c;
+}
+
+/* Round 5b (PROTOCOL §4.5): the HELLO's wide_sizes goes to a server that announces wide-sizes (and not to one that
+ * does not, nor from a program that clears wide_sizes_in); nmzp_client_size_fits refuses a size past 2^31-1 for a
+ * server without it; and the sizes of streams past 2^31 and 2^32 are carried whole: an upload's chunks, a download's
+ * END, an answer's response_size. Gigabytes are announced, never sent. A child process is the server. */
+static void test_wide_client(void) {
+    char err[600];
+    int port = 0, k;
+    nmzp_socket ls = nmzp_listen("127.0.0.1", 0, 4, &port, err, sizeof err);
+    pid_t child;
+    CHECK(ls != NMZP_NO_SOCKET);
+    if (ls == NMZP_NO_SOCKET) return;
+    fflush(stdout);
+    fflush(stderr);
+    child = fork();
+    if (child == 0) { /* three connections: without wide-sizes, with it, with it to a client that says nothing */
+        int r = fake_conn(ls, 0);
+        if (!r) r = fake_conn(ls, 1);
+        if (!r) r = fake_conn(ls, 1);
+        _exit(r ? 10 + r : 0);
+    }
+    CHECK(child > 0);
+    if (child > 0) {
+        nmzp_client c;
+        nmzp_error e = {0};
+        nmzp_buf q, got;
+        nmzp_val *out = NULL, *head = NULL;
+        int status = 0;
+        /* 1: a server without wide-sizes (an older one): nothing past 2^31-1 goes to it */
+        CHECK(nmzp_client_connect(fake_client(&c, port, 1), &e) == 0);
+        CHECK(c.wide_sizes == 0 && said_wide(&c) == 0);
+        CHECK(nmzp_client_size_fits(&c, "a dimension", NMZP_NARROW_MAX, &e) == 1);
+        CHECK(nmzp_client_size_fits(&c, "an index", -NMZP_NARROW_MAX - 1, &e) == 1);
+        CHECK(nmzp_client_size_fits(&c, "a dimension", 2147483648LL, &e) == 0 && e.code == NMZP_E_PAYLOAD_TOO_LARGE &&
+              !strcmp(e.name, "payload_too_large") && strstr(nmzp_error_message(&e), "a dimension of 2147483648") &&
+              strstr(nmzp_error_message(&e), "fake-wide 0") && strstr(nmzp_error_message(&e), "newer NeuroMZ") &&
+              strstr(c.err, "2147483648"));
+        CHECK(nmzp_client_size_fits(&c, "rows", 4294967297LL, NULL) == 0 && strstr(c.err, "rows of 4294967297"));
+        CHECK(nmzp_client_size_fits(&c, "an offset", -2147483649LL, &e) == 0);
+        nmzp_error_clear(&e);
+        nmzp_client_free(&c);
+        /* 2: a server with wide-sizes: the client says it, and sizes of any width go */
+        CHECK(nmzp_client_connect(fake_client(&c, port, 1), &e) == 0);
+        CHECK(c.wide_sizes == 1 && said_wide(&c) == 1);
+        CHECK(nmzp_client_size_fits(&c, "a dimension", 4294967297LL, &e) == 1 &&
+              nmzp_client_size_fits(&c, "a count", INT64_MAX, &e) == 1);
+        CHECK(c.max_message == (1ULL << 33) && c.max_message_out == (1ULL << 33));
+        op_req(&q, "big", -1); /* response_size 2^32 + 10, 10 bytes: not read as 10 */
+        CHECK(nmzp_call(&c, &q, &out, &e) == 1 && e.code == NMZP_E_INTEGRITY &&
+              strstr(nmzp_error_message(&e), "response_size (4294967306 bytes)") && out == NULL);
+        nmzp_buf_free(&q);
+        op_req(&q, "download", -1); /* END's size 2^32 + 10 for 10 bytes: not read as 10 */
+        nmzp_buf_init(&got);
+        CHECK(nmzp_call_download(&c, &q, &head, nmzp_write_to_buf, &got, &e) == 1 && e.code == NMZP_E_INTEGRITY &&
+              strstr(nmzp_error_message(&e), "10 bytes received, 4294967306 announced") && got.len == 10 && !head);
+        nmzp_buf_free(&got);
+        nmzp_buf_free(&q);
+        for (k = 0; k < 2; k++) { /* uploads of 2^31 + 5 and 2^32 + 5 bytes: chunks of a frame, not of 5 bytes */
+            const uint64_t size = (k ? 4294967296ULL : 2147483648ULL) + 5;
+            zero_src z = {0, 0, 0};
+            op_req(&q, "upload", (long long)size);
+            CHECK(nmzp_call_upload(&c, &q, size, zero_read, &z, &out, &e) == 1 && e.code == NMZP_E_QUOTA_EXCEEDED &&
+                  out == NULL);
+            CHECK(z.first == 65536 && z.most == 65536 && z.asked >= 65536 && z.asked < size);
+            nmzp_buf_free(&q);
+        }
+        nmzp_client_free(&c);
+        /* 3: the same server to a program that cut sizes (wide_sizes_in 0): its HELLO says nothing */
+        CHECK(nmzp_client_connect(fake_client(&c, port, 0), &e) == 0);
+        CHECK(c.wide_sizes == 1 && said_wide(&c) == 0);
+        nmzp_client_free(&c);
+        /* an upload larger than an int says: refused before it connects */
+        fake_client(&c, 1, 1);
+        op_req(&q, "upload", -1);
+        CHECK(nmzp_call_upload(&c, &q, (uint64_t)INT64_MAX + 1, zero_read, NULL, &out, &e) == 1 &&
+              e.code == NMZP_E_PAYLOAD_TOO_LARGE && strstr(nmzp_error_message(&e), "9223372036854775808 bytes") &&
+              c.sock == NMZP_NO_SOCKET);
+        nmzp_buf_free(&q);
+        nmzp_client_free(&c);
+        nmzp_error_clear(&e);
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        if (WIFEXITED(status) && WEXITSTATUS(status))
+            fprintf(stderr, "the fake server ended with %d\n", WEXITSTATUS(status));
+    }
+    nmzp_close(ls);
+}
+#endif
+
 /* a peer that takes nothing more (a lost link): sending fails within
  * the send timeout instead of waiting for the system's retransmissions */
 static void test_send_stall(void) {
@@ -809,6 +1181,7 @@ int main(void) {
     test_send_some();
     test_mpack_write();
     test_mpack_read();
+    test_wide_payloads();
     test_utf8();
     test_frames();
     test_hmac_auth();
@@ -819,6 +1192,7 @@ int main(void) {
     test_zstd();
 #ifndef _WIN32
     test_long_texts();
+    test_wide_client();
 #endif
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

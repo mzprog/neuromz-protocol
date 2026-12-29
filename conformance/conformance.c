@@ -1033,8 +1033,8 @@ static void t_model_files(void) {
                "models.download without the optimizer: %s", nmzp_error_message(&e));
         nmzp_buf_free(&r.b);
         EXPECT(slim.len > 16 && !memcmp(slim.data + 1, "NMZ", 3) && slim.len <= file.len,
-               "without the optimizer: %lu bytes, not a model file no larger than %lu", (unsigned long)slim.len,
-               (unsigned long)file.len);
+               "without the optimizer: %llu bytes, not a model file no larger than %llu", (unsigned long long)slim.len,
+               (unsigned long long)file.len);
         EXPECT(nmzp_get_bool(head, "optimizer", &has) && !has, "the head does not say \"optimizer\": false");
         nmzp_val_free(head);
         nmzp_buf_free(&slim);
@@ -2483,6 +2483,82 @@ static void t_trace_views(void) {
     reply_free(&rp);
 }
 
+/* §4.5 (capability wide-sizes): the server reads sizes of data past 2^31-1 whole, says so in the greeting and in
+ * server.capabilities, and serves a client that says it reads them (HELLO's wide_sizes) and one that does not. A
+ * shape past 2^31 and past 2^32 is refused as the shape it is: a server that cut it to 32 bits would read [1, 2] and
+ * answer. */
+static void t_wide_sizes(void) {
+    static const float x[2] = {1, 0}, t[1] = {1};
+    static const long long dims[2] = {2147483650LL, 4294967298LL}; /* 2^31 + 2 and 2^32 + 2 (2 when cut to 32 bits) */
+    static const int ts[2] = {1, 1};
+    nmzp_client c;
+    req r;
+    reply rp;
+    const nmzp_val *caps;
+    size_t i;
+    int listed = 0, k;
+    if (!nmzp_client_has(&g_c, "wide-sizes")) {
+        skip();
+        return;
+    }
+    EXPECT(g_c.wide_sizes, "the greeting names wide-sizes, but the client did not see it");
+    EXPECT(simple("server.capabilities", NULL, NULL, &rp) == 0, "server.capabilities: %s", nmzp_error_message(&rp.e));
+    caps = nmzp_get(rp.v, "capabilities");
+    for (i = 0; caps && i < caps->n; i++)
+        if (nmzp_str(caps->items[i]) && !strcmp(nmzp_str(caps->items[i]), "wide-sizes")) listed = 1;
+    reply_free(&rp);
+    EXPECT(listed, "server.capabilities does not list wide-sizes, which the greeting names");
+    for (k = 0; k < 2; k++) { /* HELLO without wide_sizes (an older client), then with it */
+        nmzp_client_init(&c, g_host, g_port, g_token);
+        snprintf(c.name, sizeof c.name, "nmz-conformance");
+        c.allow_no_auth = 1;
+        c.wide_sizes_in = k;
+        if (nmzp_client_connect(&c, NULL)) {
+            failf("a HELLO %s wide_sizes: connect: %s", k ? "with" : "without", c.err);
+            nmzp_client_free(&c);
+            return;
+        }
+        req_begin(&r, "health");
+        call_on(&c, &r, &rp);
+        nmzp_client_free(&c);
+        EXPECT(rp.status == 0, "health after a HELLO %s wide_sizes: %s", k ? "with" : "without",
+               nmzp_error_message(&rp.e));
+        reply_free(&rp);
+    }
+    if (!nmzp_client_has(&g_c, "trace-views")) return;
+    for (k = 0; k < 2; k++) {
+        nmzp_val *head = NULL;
+        OWN_ERROR nmzp_error e = {0};
+        nmzp_buf text;
+        int st;
+        req_begin(&r, "models.trace");
+        nmzp_mw_kstr(&r.w, "name", nm("xor"));
+        nmzp_mw_key(&r.w, "view");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_end_map(&r.w);
+        nmzp_mw_key(&r.w, "x");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_key(&r.w, "shape");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_int(&r.w, dims[k]);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_key(&r.w, "data");
+        nmzp_mw_f32(&r.w, x, 2);
+        nmzp_mw_end_map(&r.w);
+        tensor_arg(&r.w, "t", ts, 2, t, 1);
+        nmzp_buf_init(&text);
+        st = nmzp_call_download(&g_c, req_end(&r), &head, nmzp_write_to_buf, &text, &e);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        nmzp_buf_free(&text);
+        EXPECT(st == 1 && e.code >= 200 && e.code < 600,
+               "x of shape [1, %lld] with 2 values: %s (a shape cut to 32 bits is [1, 2])", dims[k],
+               st == 0 ? "answered" : nmzp_error_message(&e));
+    }
+    EXPECT(alive(), "the server does not answer after shapes past 2^31");
+}
+
 /* xor's predictions of k samples (the four inputs in turn), checked: 1 = right */
 static int xor_right(const reply *rp, int k) {
     size_t n = 0;
@@ -3902,6 +3978,7 @@ int main(int argc, char **argv) {
     run("training updates its model; jobs of a model gone; generation past its window and stopped", t_updates);
     run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
     run("requests and answers larger than a frame, as streams", t_large_messages);
+    run("sizes past 2^31-1 (wide-sizes)", t_wide_sizes);
     run("imports", t_import);
     run("queue: pause, resume, move", t_job_queue);
     run("metrics: checkpoints, history", t_job_metrics);

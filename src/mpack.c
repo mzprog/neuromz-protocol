@@ -91,12 +91,12 @@ typedef struct dec {
     const unsigned char *p, *end, *start;
     char *err;
     size_t errn;
-    unsigned long values; /* decoded so far: at most NMZP_MAX_VALUES */
+    size_t values; /* decoded so far: at most NMZP_MAX_VALUES */
 } dec;
 
 static int failf(dec *d, const char *what) {
     if (d->err && d->errn && !d->err[0])
-        snprintf(d->err, d->errn, "%s at byte %lu", what, (unsigned long)(d->p - d->start));
+        snprintf(d->err, d->errn, "%s at byte %llu", what, (unsigned long long)(d->p - d->start));
     return -1;
 }
 
@@ -218,7 +218,7 @@ static nmzp_val *container(dec *d, nmzp_val *v, uint64_t count, int depth) {
                 failf(d, why);
                 goto fail;
             }
-            add_key(slots, nslots, kv->s, kv->len, (uint32_t)v->n);
+            add_key(slots, nslots, kv->s, kv->len, (uint32_t)v->n); /* (v->n < count <= NMZP_MAX_VALUES) */
             key = kv->s;
             kv->s = NULL;
             nmzp_val_free(kv);
@@ -407,17 +407,26 @@ void nmzp_mw_init(nmzp_mw *w, nmzp_buf *b) {
     w->b = b;
 }
 
+/* the largest count or length the format's headers hold (map 32, array 32, str 32, bin 32) */
+#define U32_MAX 0xffffffffu
+
+/* one more member of the container at depth d: past U32_MAX the payload is bad, never a header cut to 32 bits */
+static void count_one(nmzp_mw *w, int d) {
+    if (w->count[d] >= U32_MAX) w->bad = 1;
+    else w->count[d]++;
+}
+
 /* a value is about to be written at the current depth */
 static void before(nmzp_mw *w, int is_key) {
     int d = w->depth;
     if (d == 0) return;
     if (w->map[d]) {
         if (is_key == w->expect_value[d]) w->bad = 1; /* a key where a value belongs, or the other way round */
-        if (is_key) w->count[d]++;
+        if (is_key) count_one(w, d);
         w->expect_value[d] = (unsigned char)is_key;
     } else {
         if (is_key) w->bad = 1;
-        w->count[d]++;
+        count_one(w, d);
     }
 }
 
@@ -439,7 +448,7 @@ static void open_(nmzp_mw *w, int is_map) {
 static void close_(nmzp_mw *w, int is_map) {
     unsigned char h[5];
     size_t hn, start, body;
-    unsigned long n;
+    uint64_t n;
     if (w->depth == 0 || w->map[w->depth] != is_map || w->b->oom) {
         w->bad = 1;
         return;
@@ -447,6 +456,7 @@ static void close_(nmzp_mw *w, int is_map) {
     if (is_map && w->expect_value[w->depth]) w->bad = 1; /* a key without its value */
     n = w->count[w->depth];
     start = w->start[w->depth];
+    if (n > U32_MAX) w->bad = 1, n = U32_MAX; /* (count_one and nmzp_mw_members never let it come here) */
     if (n <= 15) {
         h[0] = (unsigned char)((is_map ? 0x80 : 0x90) | n);
         hn = 1;
@@ -478,6 +488,7 @@ void nmzp_mw_end_map(nmzp_mw *w) { close_(w, 1); }
 void nmzp_mw_arr(nmzp_mw *w) { open_(w, 0); }
 void nmzp_mw_end_arr(nmzp_mw *w) { close_(w, 0); }
 
+/* a str of n bytes (at most U32_MAX: the caller checks) */
 static void put_str(nmzp_buf *b, const char *s, size_t n) {
     if (n <= 31) put_be(b, (int)(0xa0 | n), 0, 0);
     else if (n <= 0xff) put_be(b, 0xd9, n, 1);
@@ -486,12 +497,22 @@ static void put_str(nmzp_buf *b, const char *s, size_t n) {
     nmzp_buf_add(b, s, n);
 }
 
+/* a str or bin longer than its u32 length holds: the payload is bad (nothing written) */
+static int too_long(nmzp_mw *w, size_t n) {
+    if ((uint64_t)n <= U32_MAX) return 0;
+    w->bad = 1;
+    return 1;
+}
+
 void nmzp_mw_key(nmzp_mw *w, const char *k) {
+    size_t n = strlen(k);
+    if (too_long(w, n)) return;
     before(w, 1);
-    put_str(w->b, k, strlen(k));
+    put_str(w->b, k, n);
 }
 
 void nmzp_mw_strn(nmzp_mw *w, const char *s, size_t n) {
+    if (too_long(w, n)) return;
     before(w, 0);
     put_str(w->b, s, n);
 }
@@ -549,6 +570,7 @@ void nmzp_mw_nil(nmzp_mw *w) {
     put_be(w->b, 0xc0, 0, 0);
 }
 
+/* a bin's header for n bytes (at most U32_MAX: the caller checks) */
 static void bin_head(nmzp_buf *b, size_t n) {
     if (n <= 0xff) put_be(b, 0xc4, n, 1);
     else if (n <= 0xffff) put_be(b, 0xc5, n, 2);
@@ -556,6 +578,7 @@ static void bin_head(nmzp_buf *b, size_t n) {
 }
 
 void nmzp_mw_bin(nmzp_mw *w, const void *p, size_t n) {
+    if (too_long(w, n)) return;
     before(w, 0);
     bin_head(w->b, n);
     nmzp_buf_add(w->b, p, n);
@@ -628,34 +651,38 @@ void nmzp_f64_read(const void *bin, size_t n, double *out) {
     }
 }
 
-/* a bin of n bytes, zeroed: where its bytes start in the buffer (unless out of memory) */
-static size_t bin_room(nmzp_mw *w, size_t n) {
+/* a bin of count values of `each` bytes, zeroed: where its bytes start in the buffer; (size_t)-1 when there is no
+ * room (out of memory) or the bin would be longer than its u32 length holds (the payload is bad) */
+static size_t bin_room(nmzp_mw *w, size_t count, size_t each) {
     static const unsigned char zero[256] = {0};
-    size_t at;
+    size_t at, n;
+    if (count > SIZE_MAX / each) return w->bad = 1, (size_t)-1;
+    n = count * each;
+    if (too_long(w, n)) return (size_t)-1;
     before(w, 0);
     bin_head(w->b, n);
     at = w->b->len;
     while (n) {
         size_t k = n < sizeof zero ? n : sizeof zero;
-        nmzp_buf_add(w->b, zero, k);
+        if (nmzp_buf_add(w->b, zero, k)) return (size_t)-1;
         n -= k;
     }
-    return at;
+    return w->b->oom ? (size_t)-1 : at;
 }
 
 void nmzp_mw_f32(nmzp_mw *w, const float *v, size_t n) {
-    size_t at = bin_room(w, n * 4);
-    if (!w->b->oom) nmzp_f32_write(v, n, w->b->data + at);
+    size_t at = bin_room(w, n, 4);
+    if (at != (size_t)-1) nmzp_f32_write(v, n, w->b->data + at);
 }
 
 void nmzp_mw_f64(nmzp_mw *w, const double *v, size_t n) {
-    size_t at = bin_room(w, n * 8);
-    if (!w->b->oom) nmzp_f64_write(v, n, w->b->data + at);
+    size_t at = bin_room(w, n, 8);
+    if (at != (size_t)-1) nmzp_f64_write(v, n, w->b->data + at);
 }
 
 void nmzp_mw_i32(nmzp_mw *w, const int32_t *v, size_t n) {
-    size_t at = bin_room(w, n * 4);
-    if (!w->b->oom) nmzp_i32_write(v, n, w->b->data + at);
+    size_t at = bin_room(w, n, 4);
+    if (at != (size_t)-1) nmzp_i32_write(v, n, w->b->data + at);
 }
 
 void nmzp_mw_raw(nmzp_mw *w, const void *encoded, size_t n) {
@@ -690,7 +717,7 @@ void nmzp_mw_kbin(nmzp_mw *w, const char *k, const void *p, size_t n) {
 
 void nmzp_mw_members(nmzp_mw *w, const void *encoded_map, size_t n) {
     const unsigned char *p = (const unsigned char *)encoded_map;
-    unsigned long count;
+    uint64_t count;
     size_t h;
     int d = w->depth;
     if (!n) return;
@@ -699,10 +726,13 @@ void nmzp_mw_members(nmzp_mw *w, const void *encoded_map, size_t n) {
         return;
     }
     if (p[0] >= 0x80 && p[0] <= 0x8f) count = p[0] & 0x0f, h = 1;
-    else if (p[0] == 0xde && n >= 3) count = (unsigned long)p[1] << 8 | p[2], h = 3;
-    else if (p[0] == 0xdf && n >= 5)
-        count = (unsigned long)p[1] << 24 | (unsigned long)p[2] << 16 | (unsigned long)p[3] << 8 | p[4], h = 5;
+    else if (p[0] == 0xde && n >= 3) count = be(p + 1, 2), h = 3;
+    else if (p[0] == 0xdf && n >= 5) count = be(p + 1, 4), h = 5;
     else {
+        w->bad = 1;
+        return;
+    }
+    if (count > U32_MAX - w->count[d]) { /* more pairs than a map 32 holds */
         w->bad = 1;
         return;
     }

@@ -121,6 +121,7 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     c->lost_ms = 10000;
     c->send_stall_ms = 10000;
     c->max_message_in = NMZP_MAX_MESSAGE;
+    c->wide_sizes_in = 1; /* nmzp reads every int whole (long long); a program that cuts sizes clears it */
     c->sock = NMZP_NO_SOCKET;
     nmzp_buf_init(&c->rx);
 }
@@ -357,6 +358,17 @@ static int has_word(const char *list, const char *word) {
 
 int nmzp_client_has(const nmzp_client *c, const char *capability) { return has_word(c->capabilities, capability); }
 
+int nmzp_client_size_fits(nmzp_client *c, const char *what, long long v, nmzp_error *e) {
+    if (c->wide_sizes || (v <= NMZP_NARROW_MAX && v >= -NMZP_NARROW_MAX - 1)) return 1;
+    client_err(c,
+               "%s of %lld is past 2^31-1 (2147483647), which the server at %s:%d (%s %s) cannot read: it needs a "
+               "newer NeuroMZ server (2.3 or later)",
+               what && what[0] ? what : "a size", v, c->host, c->port, c->server[0] ? c->server : "?",
+               c->server_version[0] ? c->server_version : "?");
+    if (e) nmzp_error_set(e, NMZP_E_PAYLOAD_TOO_LARGE, "payload_too_large", "%s", c->err);
+    return 0;
+}
+
 void nmzp_client_login(nmzp_client *c, const char *user, const char *password) {
     snprintf(c->login, sizeof c->login, "%s", user ? user : "");
     text_of(&c->password, password);
@@ -444,6 +456,7 @@ static int nmzp_client_connect_in(nmzp_client *c, nmzp_error *e) {
     text_of(&c->server, nmzp_get_str(g, "server") ? nmzp_get_str(g, "server") : "?");
     text_of(&c->server_version, nmzp_get_str(g, "version") ? nmzp_get_str(g, "version") : "?");
     join_strs(nmzp_get(g, "capabilities"), &c->capabilities);
+    c->wide_sizes = nmzp_client_has(c, "wide-sizes"); /* §4.5: it reads sizes of data past 2^31-1 whole */
     if (!nmzp_get_int(g, "max_frame", &mf) || mf < (long long)NMZP_MIN_FRAME || mf > 0xffffffffLL) mf = NMZP_MIN_FRAME;
     c->max_frame = (uint32_t)mf;
     auth = nmzp_get_str(g, "auth");
@@ -509,6 +522,7 @@ static int nmzp_client_connect_in(nmzp_client *c, nmzp_error *e) {
     if (c->max_frame_in >= (int)NMZP_MIN_FRAME) nmzp_mw_kint(&w, "max_frame", c->max_frame_in);
     if (c->max_message_in > 0 && c->max_message_in <= INT64_MAX && nmzp_client_has(c, "large-messages"))
         nmzp_mw_kint(&w, "max_message", (long long)c->max_message_in);
+    if (c->wide_sizes_in && c->wide_sizes) nmzp_mw_kbool(&w, "wide_sizes", 1); /* §4.5: so may its answers */
     nmzp_mw_end_map(&w);
     if (nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_HELLO, 0, 0, hello.data, hello.len)) {
         say(&msg, "%s", c->err[0] ? c->err : "cannot send the hello");
@@ -694,7 +708,7 @@ static long mem_read(void *user, void *buf, size_t max) {
     memcpy(buf, m->p, k);
     m->p += k;
     m->left -= k;
-    return (long)k;
+    return (long)k; /* (k <= max: a chunk, at most 256 KiB) */
 }
 
 /* a stream out (§8): `size` bytes from rd(user) in DATA frames of at most max_frame, then END with their size and
@@ -902,8 +916,8 @@ static int send_request(nmzp_client *c, const nmzp_buf *req, int flags, uint32_t
         return 0;
     }
     if (flags || req->len > c->max_message) { /* an upload's head is a frame (§8.1) */
-        snprintf(msg, sizeof msg, "the request (%lu bytes) is larger than the server takes (%s %llu bytes)",
-                 (unsigned long)req->len, flags || !c->max_message ? "max_frame" : "max_message",
+        snprintf(msg, sizeof msg, "the request (%llu bytes) is larger than the server takes (%s %llu bytes)",
+                 (unsigned long long)req->len, flags || !c->max_message ? "max_frame" : "max_message",
                  (unsigned long long)(flags || !c->max_message ? c->max_frame : c->max_message));
         return too_large(c, e, msg);
     }
@@ -970,6 +984,12 @@ static int nmzp_call_upload_in(nmzp_client *c, const nmzp_buf *req, uint64_t siz
     int r;
     nmzp_error_clear(e);
     if (out) *out = NULL;
+    if (size > (uint64_t)INT64_MAX) { /* END's size is an int (§4.2) */
+        char msg[160];
+        snprintf(msg, sizeof msg, "an upload of %llu bytes is larger than the protocol carries (2^63-1)",
+                 (unsigned long long)size);
+        return too_large(c, e, msg);
+    }
     if ((r = send_request(c, req, NMZP_MORE, &id, e)) != 0) return r;
     nmzp_frame_init(&f);
     r = send_stream(c, id, size, rd, user, &f, e);

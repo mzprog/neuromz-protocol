@@ -116,9 +116,9 @@ typedef struct nmzp_mw {
     nmzp_buf *b;
     int depth;
     size_t start[NMZP_MAX_DEPTH + 1];
-    unsigned long count[NMZP_MAX_DEPTH + 1];
+    uint64_t count[NMZP_MAX_DEPTH + 1]; /* members so far (a map's pairs): at most 2^32-1, the format's (§4.1) */
     unsigned char map[NMZP_MAX_DEPTH + 1], expect_value[NMZP_MAX_DEPTH + 1];
-    int bad; /* nested too deep, or a map key that is not a str */
+    int bad; /* nested too deep, a map key that is not a str, or a length or a count past the format's u32 */
 } nmzp_mw;
 
 void nmzp_mw_init(nmzp_mw *w, nmzp_buf *b);
@@ -147,7 +147,8 @@ void nmzp_mw_knil(nmzp_mw *w, const char *k);
 void nmzp_mw_kbin(nmzp_mw *w, const char *k, const void *p, size_t n);
 /* the members of an encoded map, added to the map being written */
 void nmzp_mw_members(nmzp_mw *w, const void *encoded_map, size_t n);
-/* 0 = the payload is complete and well formed */
+/* 0 = the payload is complete and well formed (not so when a str or bin is longer, or a map or array has more
+ * members, than the format's u32 holds: 2^32-1) */
 int nmzp_mw_done(const nmzp_mw *w);
 /* a decoded value written again (canonical form) */
 void nmzp_mw_val(nmzp_mw *w, const nmzp_val *v);
@@ -170,6 +171,9 @@ int nmzp_utf8_valid(const char *s, size_t n);
 #define NMZP_HANDSHAKE_MAX 65536u /* frame payloads before WELCOME */
 #define NMZP_MIN_FRAME 65536u     /* the smallest max_frame a peer may announce */
 #define NMZP_MAX_MESSAGE (1ull << 30) /* the reference client's limit for an answer as a stream (§8.3): 1 GiB */
+/* The largest size of data (a dimension, a count of rows, elements or parameters, an index) a peer that did not say
+ * it reads wider ones takes: 2^31-1 (PROTOCOL §4.5, capability wide-sizes). Since 1.3.0 */
+#define NMZP_NARROW_MAX 2147483647LL
 #define NMZP_MORE 0x01
 
 enum {
@@ -443,6 +447,11 @@ typedef struct nmzp_client {
     unsigned long pw_iterations;
     nmzp_pw_key pw_key;
     double last_rx, last_ping; /* when the last bytes arrived, the last PING went (the heartbeat's clock) */
+    /* Since 1.3.0: sizes of data past 2^31-1 (PROTOCOL §4.5, capability wide-sizes) */
+    int wide_sizes_in; /* set before connecting: this program reads such sizes whole, so its HELLO says
+                          "wide_sizes": true to a server that announces wide-sizes (nmzp_client_init sets 1) */
+    int wide_sizes;    /* from the greeting: the server announced wide-sizes, so it reads them whole; without it a
+                          request must not carry one (nmzp_client_size_fits) */
 } nmzp_client;
 
 void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *token);
@@ -450,6 +459,10 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
 void nmzp_client_login(nmzp_client *c, const char *user, const char *password);
 /* 1 = the greeting (or server.capabilities) named this capability */
 int nmzp_client_has(const nmzp_client *c, const char *capability);
+/* A size of data (what: its name in the message, e.g. "a dimension") for a request (PROTOCOL §4.5): 1 = it may go to
+ * this server (it is at most NMZP_NARROW_MAX, or the server has wide-sizes); 0 = it may not, and e (if given) and
+ * c->err say so: payload_too_large, the server needs a newer NeuroMZ. Since 1.3.0 */
+int nmzp_client_size_fits(nmzp_client *c, const char *what, long long v, nmzp_error *e);
 /* connect and do the handshake: 0 = ok; -1 = failed (c->err; e, if given, gets the server's ERROR) */
 int nmzp_client_connect(nmzp_client *c, nmzp_error *e);
 /* close the connection; c keeps the login and what the server said, and the next call connects again */
@@ -474,7 +487,8 @@ void nmzp_frame_free(nmzp_frame *f);
  * reconnects. Frames of other requests that arrive meanwhile are dropped. */
 int nmzp_call(nmzp_client *c, const nmzp_buf *req, nmzp_val **out, nmzp_error *e);
 /* an upload (§8.1): req gets "size"; the bytes come from read(user, buf,
- * max) (> 0 bytes, 0 at the end, < 0 to give up) */
+ * max) (> 0 bytes, 0 at the end, < 0 to give up). max is at most 256 KiB (a DATA frame's chunk), so the long it
+ * returns holds it on every platform; size is any up to 2^63-1 */
 typedef long (*nmzp_read_fn)(void *user, void *buf, size_t max);
 int nmzp_call_upload(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_read_fn read, void *user, nmzp_val **out,
                      nmzp_error *e);

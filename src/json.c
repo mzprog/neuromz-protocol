@@ -21,7 +21,7 @@ typedef struct parser {
 
 static int failp(parser *ps, const char *what) {
     if (ps->err && ps->errn && !ps->err[0])
-        snprintf(ps->err, ps->errn, "%s at byte %lu", what, (unsigned long)(ps->p - ps->start));
+        snprintf(ps->err, ps->errn, "%s at byte %llu", what, (unsigned long long)(ps->p - ps->start));
     return -1;
 }
 

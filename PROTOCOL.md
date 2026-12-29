@@ -248,6 +248,46 @@ way (1.1): `bin (f64)`, IEEE 754 binary64 values (8 bytes each; PHP
 `bin (i32)`, two's-complement 32-bit integers (4 bytes each), for the ids
 of tokens and classes.
 
+### 4.5 Sizes past 2³¹ − 1 (1.3)
+
+Every `int` is 64-bit (§4.2), and so is every size on the wire. Programs
+before NeuroMZ 2.3 kept some sizes of data in 32 bits, though: a
+dimension or a shape, a count of rows, samples, elements, values,
+parameters or tokens, and an index or offset counted in those. Read by
+such a program, a value past 2³¹ − 1 (2 147 483 647) is cut, and one past
+2³² can come out as a small number that looks right. So each side says
+whether it reads them whole (capability `wide-sizes`):
+
+* A server that announces `wide-sizes` (greeting and
+  `server.capabilities`) reads every size of data in a request whole.
+* A client says `"wide_sizes": true` in its HELLO (§5.2) to such a server
+  when it reads every size of data in answers and events whole.
+* Neither side sends a size of data past 2³¹ − 1 (or below −2³¹) to a peer
+  that did not say it reads them: a client not to a server without
+  `wide-sizes`, a server not to a client whose HELLO had no
+  `wide_sizes`. The newer side refuses that one request instead, with
+  `payload_too_large` (§11), whose message says which size is too large
+  and that the other side needs a newer NeuroMZ (2.3 or later): a client
+  before it sends the request (the server never sees it), a server as the
+  request's ERROR (a stream or a subscription that would carry one ends
+  with it). The connection stays open, and everything within 32 bits works
+  as before.
+* Byte sizes of streams and files — an upload's or a download's `size`
+  and `offset`, `request_size`, `response_size`, END's `size`,
+  `max_message` (§8) — and times are not sizes of data in this sense:
+  every 2.x reads them in 64 bits, and they need neither side's word.
+* The two answers whose bytes hold sizes of data in 32 bits —
+  `models.parameters`' stream (§12.2) and `models.survival`'s `n_keep`
+  (§12.6) — keep that layout whenever every number in them fits it. Only
+  when one does not do they carry 64-bit numbers instead, and the answer's
+  map says `"wide": true`; that goes only to a client that said
+  `wide_sizes`, and another one gets `payload_too_large` as above. A client
+  reads 64-bit numbers there exactly when `"wide"` is true.
+
+Older peers ignore the capability and the HELLO key (§1, §16), so a 2.3
+peer and an older one keep to 32 bits between them and say so when
+something does not fit.
+
 ## 5. The handshake
 
 ### 5.1 GREETING (server → client)
@@ -300,6 +340,7 @@ client will speak), then a map:
 | `"user"` | str | with `password`: the user name (the rules of names, §1) |
 | `"max_frame"` | int | optional: the largest frame payload the client accepts (≥ 65 536); the server's frames stay within it and its own `max_frame` |
 | `"max_message"` | int | optional (1.1): the largest answer the client takes as a stream when it does not fit a frame (§8.3); sent to a server that announces `large-messages` |
+| `"wide_sizes"` | bool | optional (1.3): `true` = the client reads sizes of data past 2³¹ − 1 whole, so the server may send them (§4.5); sent to a server that announces `wide-sizes`. Without it the server sends none |
 
 ### 5.3 WELCOME (server → client)
 
@@ -894,7 +935,7 @@ connection stays open.
 | 201 | `unknown_operation` | `op` names no operation |
 | 202 | `invalid_name` | a model or dataset name breaks §1 |
 | 203 | `invalid_argument` | well-formed but refused: a layer spec, an option, data that does not fit the model |
-| 204 | `payload_too_large` | an upload or answer over a limit (§15) |
+| 204 | `payload_too_large` | an upload or answer over a limit (§15), or a size of data past 2³¹ − 1 for a peer that does not read them (§4.5) |
 | 205 | `integrity_error` | an upload whose size or SHA-256 does not match its END |
 | 206 | `too_many_requests` | more than `max_inflight` requests at once |
 | 207 | `cancelled` | the request was ended by ABORT |
@@ -1346,7 +1387,13 @@ tensor's last dimension). The bytes, little-endian, for every parameter of
 every chosen layer in order: u32 layer, u32 parameter index, u32 rank,
 rank × u32 shape, u32 columns kept, then rows × columns kept float32 (row
 after row). A layer that does not exist is `bad_request`. The head's
-`tensors` counts them.
+`tensors` counts them. (1.3) When a dimension is 2³² or more, the head
+also says `"wide": true`, and rank, every shape number and columns kept
+are u64 instead (layer and parameter index stay u32; the floats are the
+same): only to a client whose HELLO said `wide_sizes`, and to another one
+the request is `payload_too_large` (§4.5), as it is for any dimension
+past 2³¹ − 1. Without `"wide"` the layout is the one above, whatever the
+client said.
 
 ### 12.3 Datasets
 
@@ -1932,7 +1979,10 @@ default 1) → `{"kind": "rnn"|"lstm"|"gru"|"gpt", "layer", "steps",
 "units", "loss", "h", "c", "gate_prod", "x": bin (f64) or nil, "n_keep":
 bin (i32) or nil, "device"}`, one number per step in each: how much of the
 last prediction's loss gradient reaches each step (`nmz_net_survival`),
-the numbers the program's `compare` prints.
+the numbers the program's `compare` prints. (1.3) When a step keeps more
+than 2³¹ − 1 units, `n_keep` is a bin of int64 (little-endian) and the
+answer adds `"wide": true`, only for a client that said `wide_sizes`
+(§4.5); without `"wide"` it is int32 as before.
 Both need `[trace] enabled`.
 
 **`models.gates`** and **`models.attention`** (`read`; capability
@@ -2231,15 +2281,22 @@ program's `pack` writes and `datasets.upload` takes with `format`
 | offset | bytes | field |
 |---|---|---|
 | 0 | 8 | magic `89 4E 4D 5A 44 0D 0A 1A` (`\x89NMZD\r\n\x1a`) |
-| 8 | 4 | u32 version = 1, or 2 when a column is float64 |
+| 8 | 4 | u32 version = 1, or 2 when a column is float64, or 3 when a size needs it (1.3, below) |
 | 12 | 4 | u32 flags: bit 0 = the first row is a CSV's first row not yet decided (a header or data); other bits 0 |
-| 16 | 8 | u64 rows (1 .. 2^31 − 1) |
-| 24 | 4 | u32 columns (1 .. 1 000 000) |
-| 28 | 4 | u32 dtype = 1 (float32; version 1) or 3 (one per column; version 2) |
+| 16 | 8 | u64 rows (1 .. 2^31 − 1; 1.3: 1 .. 2^63 − 1) |
+| 24 | 4 | u32 columns (version 3: u64) |
+| 28 | 4 | u32 dtype = 1 (float32; version 1) or 3 (one per column; versions 2 and 3) |
 | 32 | … | per column: string name, [version 2: u32 dtype, 1 = float32 or 2 = float64], u32 class count C (0 = numbers, at most 10 000; none for a float64 column), C × string class name |
 | … | 4 | u32 section count S (at most 64), then S × (string tag, u32 length, bytes): unknown tags are skipped |
 | … | rows × row width | the values, row after row, each column IEEE-754 binary32 (or binary64 for a float64 column of version 2: finite, within ±3·10^38); a column with classes holds class ids 0 .. C − 1 |
 | end | 4 | u32 CRC-32 (IEEE, reflected 0xEDB88320) of every byte before |
+
+(1.3) Version 3 is version 2 with its sizes 64-bit: the column count, every string's and section's
+length and the line numbers in `csv_lines` and `csv_bad` are u64; the class counts, the section count and
+the dtypes stay u32. It is written only when a size needs it: more than 2^31 − 1 rows or columns, a line
+number past 2^31 − 1, or a string or a section of 4 GiB or more; every other table is written as version
+1 or 2, byte for byte as before. A server that reads only versions 1 and 2 refuses a version-3 upload with
+`invalid_argument` and its library's words, which name the version; the client shows them as written.
 
 The sections a server's own cache writes (flag bit 0) keep what deciding
 the header later needs: `row0` (a string per column: the first row's
@@ -2312,6 +2369,10 @@ until `jobs.delete` or `jobs.prune` (`keep_finished_hours` 0).
   (capability `large-messages`, §8.3); a larger one, or one to a peer
   without the capability, is `payload_too_large` — ask for less. Many
   rows go in several requests or as a dataset (§12.5).
+* A size of data past 2³¹ − 1 (a dimension, a count of rows or elements,
+  an index) goes only between peers that both read them whole
+  (`wide-sizes`, HELLO's `wide_sizes`, §4.5); otherwise that request is
+  `payload_too_large`, saying that the other side needs a newer NeuroMZ.
 * The storage quota is the only limit on what is stored (§12.9
   `quota_mb`, a user's and a project's): an upload (its `size`, or what a
   resumed one still sends) that does not fit is `quota_exceeded` before
@@ -2418,6 +2479,7 @@ name optional parts; in protocol 1 so far:
 | `train-resume` | a training job running when the server stopped resumes from its checkpoint; a job's `resumed` (§12.4) |
 | `checkpoint-batches` | `jobs.train` `checkpoint_batches`; a checkpoint holds its job's place, and a resume from it is exact (§12.4) (1.3.0) |
 | `plan-pause-failed` | a training job that fails while training jobs of its model wait after it is paused with its reason, not failed (§12.4) (1.3.0) |
+| `wide-sizes` | sizes of data past 2³¹ − 1 (dimensions, counts of rows, elements or parameters, indexes) read whole, and sent whole to a client whose HELLO says `wide_sizes`; without both, such a size is `payload_too_large` (§4.5, §5.2) (1.3.0) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |

@@ -22,6 +22,33 @@ This repository versions the protocol: its MAJOR is the protocol's number
   jobs of its model wait after it is paused with the failure as its reason
   (`waiting`: `paused: it failed (CODE): MESSAGE`); `jobs.resume` runs it
   again, `jobs.cancel` cancels it and the jobs after it.
+- `.nmzd` version 3 (§13.8): version 2 with 64-bit column counts, string and
+  section lengths and line numbers, written only when a size needs it (more
+  than 2^31-1 rows or columns, a line past it, a string or section of 4 GiB
+  or more); every other table is version 1 or 2 as before, and a server that
+  reads only those refuses version 3 with its library's words.
+- `wide-sizes` (§4.5): sizes of data past 2^31-1 (a dimension, a count of
+  rows, elements or parameters, an index) go only between peers that both
+  read them whole. A server announces the capability; a client that reads
+  them says `"wide_sizes": true` in its HELLO (§5.2). To a peer that did
+  not say it (a program before 2.3 cuts such a size to 32 bits, and one
+  past 2^32 comes out as a small number that looks right), the newer side
+  refuses that one request with `payload_too_large`, saying the other side
+  needs a newer NeuroMZ; everything within 32 bits works as before, and
+  older peers ignore the capability and the key. Byte sizes of streams and
+  files were 64-bit already and are not affected. The handshake's minor
+  gates nothing (§5.4) and does not change for it.
+- The C client sends `wide_sizes` to a server with the capability
+  (`nmzp_client.wide_sizes_in`, 1 by default; a program that still cuts
+  sizes clears it), says whether the server has it
+  (`nmzp_client.wide_sizes`), and checks a size before a request carries
+  it: `nmzp_client_size_fits` (0 with `payload_too_large` and the message
+  for a server without it); `NMZP_NARROW_MAX` is 2^31-1. The new fields
+  are at the end of `nmzp_client`. nmz-conformance checks a server that
+  announces `wide-sizes` (and skips one that does not): the capability in
+  `server.capabilities`, a HELLO with and without the key, and a shape
+  past 2^31 and past 2^32 refused as the shape it is, not cut to [1, 2].
+- `models.parameters` and `models.survival` (§4.5): 64-bit sizes and `"wide": true` only when one does not fit 32 bits.
 
 ### Fixed
 
@@ -58,6 +85,26 @@ This repository versions the protocol: its MAJOR is the protocol's number
   word (`name`, §11's words), a job id, the host (a DNS name), the token
   (`nmz_` and 48 hex digits), `NMZP_MAX_VALUES`/the depth of a payload,
   and a list's page of 1..1000.
+
+### Changed (the C library: every size 64-bit, round 5b)
+
+- The payload writer never cuts a length or a count to 32 bits: a str or
+  bin longer than 2^32-1 bytes, an array or map of more than 2^32-1
+  members (what the format's u32 holds), or a `nmzp_mw_f32`/`f64`/`i32`
+  whose byte size overflows makes the payload bad (`nmzp_mw_done` says
+  so) instead of writing a header that names fewer bytes than follow.
+  `nmzp_mw`'s member counts are `uint64_t` (they were `unsigned long`,
+  32-bit on Windows; the same layout on Linux and macOS).
+- Byte offsets in decoding errors (MessagePack and JSON) and the size in
+  "the request is larger than the server takes" are printed whole past
+  4 GiB (they were cast to `unsigned long`).
+- An upload of more than 2^63-1 bytes is refused (`payload_too_large`)
+  before anything is sent, since END's size is an int.
+- Kept, as the format: a frame's length is a u32 (§3; larger messages
+  are streams, whose sizes are 64-bit), as are a str's, a bin's, an
+  array's and a map's (§4.1). The `long` that `nmzp_read_fn`,
+  `nmzp_recv` and `nmzp_send_some` return holds at most a chunk (256 KiB
+  and 1 MiB), so it is enough on every platform.
 
 ## 1.2.0 — 2026-12-21 (with NeuroMZ 2.2.0)
 

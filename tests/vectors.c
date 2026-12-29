@@ -219,27 +219,23 @@ static int write_file(const char *path, const void *p, size_t n) {
     return 0;
 }
 
+/* the whole file, read to its end (no ftell: a long is 32-bit on Windows) */
 static char *read_file(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
-    char *b;
-    long len;
+    nmzp_buf b;
+    char tmp[65536];
+    size_t k;
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (len < 0 || !(b = malloc((size_t)len + 1))) {
+    nmzp_buf_init(&b);
+    while ((k = fread(tmp, 1, sizeof tmp, f)) > 0) nmzp_buf_add(&b, tmp, k);
+    if (ferror(f) || b.oom || nmzp_buf_add(&b, "", 0)) { /* (the empty add makes data, NUL-terminated) */
         fclose(f);
-        return NULL;
-    }
-    if (fread(b, 1, (size_t)len, f) != (size_t)len) {
-        fclose(f);
-        free(b);
+        nmzp_buf_free(&b);
         return NULL;
     }
     fclose(f);
-    b[len] = '\0';
-    *n = (size_t)len;
-    return b;
+    *n = b.len;
+    return b.data;
 }
 
 static void index_add(const char *name, const char *group) {

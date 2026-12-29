@@ -111,6 +111,15 @@ Contents:
   the version it actually speaks (until 1.1.0 the minor stayed 0 and a 2.1 pair said "1.0").
 - **An answer of a new shape is a new operation, not a flag**, so an older server says
   `unknown_operation` rather than answering in an unexpected shape.
+- **Sizes past 2^31-1 need both sides' word** (§4.5, 1.3.0): the wire's ints were always 64-bit, but
+  programs before 2.3 cut some sizes of data (dimensions, rows, element and parameter counts) to 32
+  bits, and a value past 2^32 cut that way looks like a small, valid one. So the server announces
+  `wide-sizes` and the client answers with HELLO's `wide_sizes` (the server must know too, since it
+  sends such sizes in answers and events); the minor stays out of it, as it gates nothing. The newer
+  side refuses the one request that would carry such a size to a peer that did not say it, with
+  `payload_too_large`, a code every 2.x knows and shows with its message ("needs a newer NeuroMZ"),
+  rather than a new code an older client would only know by its range. Byte sizes of streams and
+  files were 64-bit everywhere already and need no word.
 
 ## Authentication
 
