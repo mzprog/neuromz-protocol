@@ -481,20 +481,18 @@ long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms) {
 void nmzp_close_graceful(nmzp_socket s, int ms) {
     char buf[4096];
     double end = nmzp_clock() + ms / 1000.0;
-    size_t total = 0;
     if (s == NMZP_NO_SOCKET) return;
 #if defined(_WIN32)
     shutdown(sys(s), SD_SEND);
 #else
     shutdown(sys(s), SHUT_WR);
 #endif
-    while (total < (8u << 20)) {
+    for (;;) { /* (what the peer still sends is thrown away until it closes, or the time is up) */
         double left = end - nmzp_clock();
         long k;
         if (left <= 0) break;
         k = nmzp_recv(s, buf, sizeof buf, (int)(left * 1000) + 1);
         if (k <= 0) break;
-        total += (size_t)k;
     }
     CLOSE(sys(s));
 }

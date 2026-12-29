@@ -355,11 +355,31 @@ const char *nmzp_sock_error(char *buf, size_t n); /* the last socket error, as t
  * connection (code -1, the message says why). */
 typedef struct nmzp_error {
     int code;
-    char name[40];
-    char message[1024];
-    char job[24];       /* details.job: the job the error is about ("" = none) */
+    char name[40];      /* one of §11's stable words (the longest is 20 bytes); a client knows a code by its range */
+    char *text;         /* the message, whole, as the server wrote it: read it with nmzp_error_message; NULL = none.
+                           Since 2.3.0 it has its own memory (it was message[1024], cut to fit): start each nmzp_error
+                           as {0}, and free it with nmzp_error_clear. A call that fills it frees what it had. */
+    char job[24];       /* details.job: the job the error is about ("" = none): "j" and a number, as servers make them */
     long retry_after_s; /* details.retry_after_s (too_many_failures): 0 = not given */
 } nmzp_error;
+
+/* e's message ("" = none) */
+const char *nmzp_error_message(const nmzp_error *e);
+/* free e's message, and make e as {0} again */
+void nmzp_error_clear(nmzp_error *e);
+/* fill e: the code, the name and the message (printf's format; an argument may be e's message), freeing what it had;
+ * without memory for the message it is "out of memory" */
+void nmzp_error_set(nmzp_error *e, int code, const char *name, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 4, 5)))
+#endif
+    ;
+/* only e's message (the same, the code, the name and the job as they are) */
+void nmzp_error_say(nmzp_error *e, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
 
 typedef struct nmzp_frame {
     nmzp_frame_head h;
@@ -370,12 +390,13 @@ typedef struct nmzp_client {
     /* set before connecting (nmzp_client_init sets defaults) */
     char host[256];
     int port;
-    char token[512];   /* "" = no token */
+    char token[512];   /* "" = no token. A token is the server's: "nmz_" and 48 hex digits (§6) */
     char login[65];    /* password login (§5.5): the user name; "" = none */
-    char password[512]; /* ... and its password (kept for reconnecting; nmzp_client_close keeps it) */
+    char *password;    /* ... and its password, of any length (nmzp_client_login; kept for reconnecting until
+                          nmzp_client_free). Since 2.3.0 a pointer (it was password[512], cut to fit) */
     char project[65];  /* "project" for nmzp_req_* requests; "" = the user's default */
-    char name[64];     /* the client program, for the server's log */
-    char version[32];
+    char name[65];     /* the client program, for the server's log: at most 64 bytes (§5.3) */
+    char version[33];  /* ... and its version, at most 32 bytes */
     int timeout_ms;    /* connect, the handshake, and each wait for a frame (default 30000) */
     int connect_timeout_ms; /* making the TCP connection (default 10000; 0 = timeout_ms) */
     int allow_no_auth; /* accept a server without authentication though a token is set */
@@ -395,10 +416,13 @@ typedef struct nmzp_client {
     int interrupted; /* the flag was seen set (nmzp_client_recv returned 2 for it); 0 again when it is cleared */
     /* from the handshake */
     int connected, major, minor;
-    char server[64], server_version[32], user[64], session[32];
-    char permissions[64];   /* "read,train" */
-    char capabilities[1024]; /* "events,generate,..." */
-    char auth_methods[64];  /* the greeting's: "hmac-sha256,password" */
+    /* Since 2.3.0 the server's words are whole, in memory of their own ("" before connecting; it was fixed arrays that
+     * cut them: capabilities[1024], ...), freed by nmzp_client_free. */
+    char *server, *server_version, *session;
+    char user[65];
+    char *permissions;      /* "read,train" */
+    char *capabilities;     /* "events,generate,..." */
+    char *auth_methods;     /* the greeting's: "hmac-sha256,password" */
     char auth_used[16];     /* "hmac-sha256", "password", "none" */
     char default_project[65]; /* WELCOME's "project" */
     int heartbeat_s;        /* WELCOME's "heartbeat_s" (0: the server did not say) */
@@ -412,7 +436,7 @@ typedef struct nmzp_client {
     nmzp_socket sock;
     uint32_t next_id;
     nmzp_buf rx;
-    char err[600]; /* why the last call failed (also in its nmzp_error) */
+    char *err; /* why the last call failed (also in its nmzp_error), whole ("" = nothing); since 2.3.0 a pointer */
     /* password keys of the last login (salt, iterations), so reconnecting does not run PBKDF2 again */
     unsigned char pw_salt[NMZP_PW_SALT_MAX];
     size_t pw_salt_n;
@@ -428,7 +452,11 @@ void nmzp_client_login(nmzp_client *c, const char *user, const char *password);
 int nmzp_client_has(const nmzp_client *c, const char *capability);
 /* connect and do the handshake: 0 = ok; -1 = failed (c->err; e, if given, gets the server's ERROR) */
 int nmzp_client_connect(nmzp_client *c, nmzp_error *e);
+/* close the connection; c keeps the login and what the server said, and the next call connects again */
 void nmzp_client_close(nmzp_client *c);
+/* close it and free what c keeps (the password and the server's words, text of their own since 2.3.0), when it is
+ * not used any more or before nmzp_client_init makes it new again: a client that is not freed keeps that memory */
+void nmzp_client_free(nmzp_client *c);
 uint32_t nmzp_client_id(nmzp_client *c); /* a new request id */
 /* one frame out: 0 = ok */
 int nmzp_client_send(nmzp_client *c, int type, int flags, uint32_t id, const void *p, size_t n);

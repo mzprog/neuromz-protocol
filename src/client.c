@@ -5,6 +5,8 @@
  * other requests are dropped. PING is answered as frames are read. */
 #include "nmzp.h"
 
+#include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,11 +21,98 @@ void nmzp_frame_init(nmzp_frame *f) {
 
 void nmzp_frame_free(nmzp_frame *f) { nmzp_buf_free(&f->payload); }
 
+/* ------------------------------------------------- texts of any length */
+
+static char empty[1]; /* what a text without memory of its own points to ("") */
+
+/* the formatted text in memory of its own (NULL without it); an argument may be the text it replaces */
+static char *format_text(const char *fmt, va_list ap) {
+    va_list again;
+    char *t;
+    int n;
+    va_copy(again, ap);
+    n = vsnprintf(NULL, 0, fmt, again);
+    va_end(again);
+    if (n < 0 || !(t = malloc((size_t)n + 1))) return NULL;
+    vsnprintf(t, (size_t)n + 1, fmt, ap);
+    return t;
+}
+
+/* *at = t, freeing what it was ("" for NULL: no memory) */
+static void put_text(char **at, char *t) {
+    if (*at && *at != empty) free(*at);
+    *at = t ? t : empty;
+}
+
+static void text_of(char **at, const char *s) {
+    size_t n = strlen(s ? s : "");
+    char *t = malloc(n + 1);
+    if (t) memcpy(t, s ? s : "", n + 1);
+    put_text(at, t);
+}
+
+const char *nmzp_error_message(const nmzp_error *e) { return e && e->text ? e->text : ""; }
+
+void nmzp_error_clear(nmzp_error *e) {
+    if (!e) return;
+    if (e->text && e->text != empty) free(e->text);
+    memset(e, 0, sizeof *e);
+}
+
+static void error_v(nmzp_error *e, int code, const char *name, const char *fmt, va_list ap) {
+    char *t = format_text(fmt, ap);
+    if (e->text && e->text != empty) free(e->text);
+    e->text = t ? t : NULL;
+    if (!t) text_of(&e->text, "out of memory");
+    e->code = code;
+    snprintf(e->name, sizeof e->name, "%s", name);
+    e->job[0] = '\0';
+    e->retry_after_s = 0;
+}
+
+void nmzp_error_say(nmzp_error *e, const char *fmt, ...) {
+    va_list ap;
+    char *t;
+    if (!e) return;
+    va_start(ap, fmt);
+    t = format_text(fmt, ap);
+    va_end(ap);
+    if (e->text && e->text != empty) free(e->text);
+    e->text = t;
+    if (!t) text_of(&e->text, "out of memory");
+}
+
+void nmzp_error_set(nmzp_error *e, int code, const char *name, const char *fmt, ...) {
+    va_list ap;
+    if (!e) return;
+    va_start(ap, fmt);
+    error_v(e, code, name, fmt, ap);
+    va_end(ap);
+}
+
+/* why the call failed, in c->err */
+static void client_err(nmzp_client *c, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+static void client_err(nmzp_client *c, const char *fmt, ...) {
+    va_list ap;
+    char *t;
+    va_start(ap, fmt);
+    t = format_text(fmt, ap);
+    va_end(ap);
+    if (t) put_text(&c->err, t);
+    else text_of(&c->err, "out of memory");
+}
+
 void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *token) {
     memset(c, 0, sizeof *c);
     snprintf(c->host, sizeof c->host, "%s", host ? host : "127.0.0.1");
     c->port = port > 0 ? port : NMZP_DEFAULT_PORT;
     snprintf(c->token, sizeof c->token, "%s", token ? token : "");
+    c->password = c->server = c->server_version = c->session = empty;
+    c->permissions = c->capabilities = c->auth_methods = c->err = empty;
     snprintf(c->name, sizeof c->name, "nmzp");
     snprintf(c->version, sizeof c->version, "%s", NMZP_VERSION);
     c->timeout_ms = 30000;
@@ -36,11 +125,23 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     nmzp_buf_init(&c->rx);
 }
 
-void nmzp_client_close(nmzp_client *c) {
+/* the connection is no more (what c knows stays, for reconnecting) */
+static void drop(nmzp_client *c) {
     if (c->sock != NMZP_NO_SOCKET) nmzp_close(c->sock);
     c->sock = NMZP_NO_SOCKET;
     c->connected = 0;
     nmzp_buf_free(&c->rx);
+}
+
+void nmzp_client_close(nmzp_client *c) { drop(c); }
+
+void nmzp_client_free(nmzp_client *c) {
+    char **all[] = {&c->password, &c->server, &c->server_version, &c->session,
+                    &c->permissions, &c->capabilities, &c->auth_methods, &c->err};
+    size_t i;
+    drop(c);
+    for (i = 0; i < sizeof all / sizeof *all; i++) put_text(all[i], NULL);
+    c->login[0] = '\0';
 }
 
 uint32_t nmzp_client_id(nmzp_client *c) {
@@ -48,31 +149,15 @@ uint32_t nmzp_client_id(nmzp_client *c) {
     return c->next_id;
 }
 
-/* text into dst[n], cut to fit at a UTF-8 character boundary; src may
- * overlap dst (snprintf's may not: broken(c, e, c->err) passes c->err) */
-static void copy_text(char *dst, size_t n, const char *src) {
-    size_t len = strlen(src);
-    if (len >= n) {
-        len = n - 1;
-        while (len > 0 && ((unsigned char)src[len] & 0xC0) == 0x80) len--; /* not inside a character */
-    }
-    memmove(dst, src, len);
-    dst[len] = '\0';
-}
-
 static void set_err(nmzp_client *c, nmzp_error *e, const char *msg) {
-    if (e) { /* first, while msg is intact: msg may be c->err */
-        e->code = -1;
-        snprintf(e->name, sizeof e->name, "connection");
-        copy_text(e->message, sizeof e->message, msg);
-    }
-    copy_text(c->err, sizeof c->err, msg);
+    if (e) nmzp_error_set(e, -1, "connection", "%s", msg); /* (first: msg may be c->err) */
+    client_err(c, "%s", msg);
 }
 
 /* the connection failed: close it (the next call reconnects) */
 static int broken(nmzp_client *c, nmzp_error *e, const char *msg) {
     set_err(c, e, msg);
-    nmzp_client_close(c);
+    drop(c);
     return -1;
 }
 
@@ -122,14 +207,14 @@ int nmzp_client_send(nmzp_client *c, int type, int flags, uint32_t id, const voi
         if (r == 0) r = send_out(c, p, n);
     }
     if (r == -2) {
-        snprintf(c->err, sizeof c->err,
+        client_err(c,
                  "sending to %s:%d stalled: nothing went out and nothing came in for %d s, so the connection is lost "
                  "(the network, or the server)",
                  c->host, c->port, (c->send_stall_ms + 999) / 1000);
         return -1;
     }
     if (r) {
-        snprintf(c->err, sizeof c->err, "sending to %s:%d failed: the connection is gone", c->host, c->port);
+        client_err(c, "sending to %s:%d failed: the connection is gone", c->host, c->port);
         return -1;
     }
     return 0;
@@ -139,7 +224,7 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
     double entered = nmzp_clock(), deadline = entered + timeout_ms / 1000.0;
     uint32_t max = c->connected ? (c->max_frame_out > NMZP_MIN_FRAME ? c->max_frame_out : NMZP_MIN_FRAME) : NMZP_HANDSHAKE_MAX;
     if (c->sock == NMZP_NO_SOCKET) {
-        snprintf(c->err, sizeof c->err, "not connected");
+        client_err(c, "not connected");
         return -1;
     }
     for (;;) {
@@ -148,7 +233,7 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
         size_t used;
         int code = 0, r = nmzp_frame_next(c->rx.data ? c->rx.data : "", c->rx.len, max, &h, &payload, &used, &code);
         if (r < 0) {
-            snprintf(c->err, sizeof c->err, "%s:%d sent a bad frame (%s)", c->host, c->port,
+            client_err(c, "%s:%d sent a bad frame (%s)", c->host, c->port,
                      nmzp_error_name(code) ? nmzp_error_name(code) : "?");
             return -1;
         }
@@ -156,7 +241,7 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
             f->h = h;
             nmzp_buf_clear(&f->payload);
             if (nmzp_buf_add(&f->payload, payload, h.length)) {
-                snprintf(c->err, sizeof c->err, "out of memory");
+                client_err(c, "out of memory");
                 return -1;
             }
             nmzp_buf_consume(&c->rx, used);
@@ -179,7 +264,7 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
              * (a server, however busy, answers PING at once) */
             int beat = c->connected && c->ping_ms > 0 && timeout_ms != 0;
             if (beat && quiet * 1000 >= c->lost_ms) {
-                snprintf(c->err, sizeof c->err,
+                client_err(c,
                          "the connection to %s:%d was lost: nothing arrived for %.0f s, not even an answer to PING (the "
                          "network, or the server's machine, is down)",
                          c->host, c->port, quiet);
@@ -204,12 +289,12 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
             }
             c->last_rx = nmzp_clock();
             if (k <= 0) {
-                snprintf(c->err, sizeof c->err, "%s:%d closed the connection%s", c->host, c->port,
+                client_err(c, "%s:%d closed the connection%s", c->host, c->port,
                          c->rx.len ? " in the middle of a frame" : "");
                 return -1;
             }
             if (nmzp_buf_add(&c->rx, tmp, (size_t)k)) {
-                snprintf(c->err, sizeof c->err, "out of memory");
+                client_err(c, "out of memory");
                 return -1;
             }
         }
@@ -220,12 +305,9 @@ int nmzp_client_recv(nmzp_client *c, nmzp_frame *f, int timeout_ms) {
 static void read_error(const nmzp_buf *payload, nmzp_error *e) {
     nmzp_val *v = nmzp_decode(payload->data, payload->len, NULL, 0);
     long long code = 0;
-    memset(e, 0, sizeof *e);
-    if (v && nmzp_get_int(v, "code", &code)) e->code = (int)code;
-    else e->code = NMZP_E_INTERNAL;
-    snprintf(e->name, sizeof e->name, "%s",
-             nmzp_get_str(v, "name") ? nmzp_get_str(v, "name") : nmzp_error_name(e->code) ? nmzp_error_name(e->code) : "?");
-    snprintf(e->message, sizeof e->message, "%s", nmzp_get_str(v, "message") ? nmzp_get_str(v, "message") : "");
+    int c = v && nmzp_get_int(v, "code", &code) ? (int)code : NMZP_E_INTERNAL;
+    nmzp_error_set(e, c, nmzp_get_str(v, "name") ? nmzp_get_str(v, "name") : nmzp_error_name(c) ? nmzp_error_name(c) : "?",
+                   "%s", nmzp_get_str(v, "message") ? nmzp_get_str(v, "message") : "");
     { /* details the protocol defines (§11): the job it is about, when to try again */
         const nmzp_val *d = nmzp_get(v, "details");
         long long ra = 0;
@@ -237,18 +319,26 @@ static void read_error(const nmzp_buf *payload, nmzp_error *e) {
 
 /* ------------------------------------------------------- the handshake */
 
-static int join_strs(const nmzp_val *arr, char *out, size_t n) {
-    size_t i, w = 0;
-    out[0] = '\0';
+/* the array's words, "a,b,c", in *out (whole; "" without memory) */
+static int join_strs(const nmzp_val *arr, char **out) {
+    size_t i, n = 1, w = 0;
+    char *t;
+    put_text(out, NULL);
     if (!arr || arr->type != NMZP_ARRAY) return 0;
+    for (i = 0; i < arr->n; i++)
+        if (nmzp_str(arr->items[i])) n += strlen(nmzp_str(arr->items[i])) + 1;
+    if (!(t = malloc(n))) return 1;
+    t[0] = '\0';
     for (i = 0; i < arr->n; i++) {
         const char *s = nmzp_str(arr->items[i]);
-        int k;
+        size_t l;
         if (!s) continue;
-        k = snprintf(out + w, n - w, "%s%s", w ? "," : "", s);
-        if (k < 0 || (size_t)k >= n - w) break;
-        w += (size_t)k;
+        if (w) t[w++] = ',';
+        l = strlen(s);
+        memcpy(t + w, s, l + 1);
+        w += l;
     }
+    put_text(out, t);
     return 1;
 }
 
@@ -269,14 +359,30 @@ int nmzp_client_has(const nmzp_client *c, const char *capability) { return has_w
 
 void nmzp_client_login(nmzp_client *c, const char *user, const char *password) {
     snprintf(c->login, sizeof c->login, "%s", user ? user : "");
-    snprintf(c->password, sizeof c->password, "%s", password ? password : "");
+    text_of(&c->password, password);
     memset(&c->pw_key, 0, sizeof c->pw_key); /* the keys belong to the old password */
     c->pw_salt_n = 0;
     c->pw_iterations = 0;
 }
 
-int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
-    char err[400], msg[1100];
+/* *m = the formatted text (NULL without memory), freeing what it was */
+static void say(char **m, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+static void say(char **m, const char *fmt, ...) {
+    va_list ap;
+    char *t;
+    va_start(ap, fmt);
+    t = format_text(fmt, ap);
+    va_end(ap);
+    free(*m);
+    *m = t;
+}
+
+static int nmzp_client_connect_in(nmzp_client *c, nmzp_error *e) {
+    char err[400], *msg = NULL; /* (the message has its own memory: the server's words in it are whole) */
     nmzp_frame f;
     nmzp_val *g = NULL, *wv = NULL;
     nmzp_buf hello;
@@ -287,17 +393,16 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     const char *auth;
     long long mf = 0, minmaj = 2, v;
     int major = 0, minor = 0, r, use_auth, method = 0;
-    nmzp_error tmp;
-    if (!e) e = &tmp;
-    memset(e, 0, sizeof *e);
-    nmzp_client_close(c);
+    nmzp_error_clear(e);
+    drop(c);
     nmzp_buf_init(&c->rx);
     c->sock = nmzp_connect(c->host, c->port, c->connect_timeout_ms > 0 ? c->connect_timeout_ms : c->timeout_ms, err,
                            sizeof err);
     c->last_rx = c->last_ping = nmzp_clock();
     if (c->sock == NMZP_NO_SOCKET) {
-        snprintf(msg, sizeof msg, "cannot connect to %s:%d: %s", c->host, c->port, err);
-        set_err(c, e, msg);
+        say(&msg, "cannot connect to %s:%d: %s", c->host, c->port, err);
+        set_err(c, e, msg ? msg : "out of memory");
+        free(msg);
         return -1;
     }
     nmzp_frame_init(&f);
@@ -306,49 +411,47 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     r = nmzp_client_recv(c, &f, c->timeout_ms);
     if (r != 1) {
         if (r == 0)
-            snprintf(msg, sizeof msg,
+            say(&msg,
                      "%s:%d sent no greeting within %d s: it is not a NeuroMZ server",
                      c->host, c->port, c->timeout_ms / 1000);
-        else snprintf(msg, sizeof msg, "%s", r == 2 ? "interrupted" : c->err);
+        else say(&msg, "%s", r == 2 ? "interrupted" : c->err);
         goto fail;
     }
     if (f.h.type == NMZP_ERROR && f.h.id == 0) {
         read_error(&f.payload, e);
-        snprintf(msg, sizeof msg, "%.255s:%d refused the connection: %.39s: %.380s", c->host, c->port, e->name, e->message);
-        snprintf(c->err, sizeof c->err, "%.599s", msg);
+        client_err(c, "%s:%d refused the connection: %s: %s", c->host, c->port, e->name, nmzp_error_message(e));
         nmzp_frame_free(&f);
-        nmzp_client_close(c);
+        drop(c);
         return -1;
     }
     if (f.h.type != NMZP_GREETING || nmzp_prefix_get(f.payload.data, f.payload.len, &major, &minor)) {
-        snprintf(msg, sizeof msg, "%s:%d is not a NeuroMZ server (no protocol greeting)", c->host, c->port);
+        say(&msg, "%s:%d is not a NeuroMZ server (no protocol greeting)", c->host, c->port);
         goto fail;
     }
     g = nmzp_decode(f.payload.data + NMZP_PREFIX, f.payload.len - NMZP_PREFIX, err, sizeof err);
     if (!g) {
-        snprintf(msg, sizeof msg, "%s:%d sent a greeting this client cannot read: %s", c->host, c->port, err);
+        say(&msg, "%s:%d sent a greeting this client cannot read: %s", c->host, c->port, err);
         goto fail;
     }
     nmzp_get_int(g, "min_major", &minmaj);
     if (NMZP_PROTOCOL_MAJOR < minmaj || NMZP_PROTOCOL_MAJOR > major) {
-        snprintf(msg, sizeof msg, "the server at %s:%d speaks protocol %lld.x to %d.%d; this client speaks %s", c->host,
+        say(&msg, "the server at %s:%d speaks protocol %lld.x to %d.%d; this client speaks %s", c->host,
                  c->port, minmaj, major, minor, NMZP_PROTOCOL);
         goto fail;
     }
     c->major = NMZP_PROTOCOL_MAJOR;
     c->minor = major == NMZP_PROTOCOL_MAJOR && minor < NMZP_PROTOCOL_MINOR ? minor : NMZP_PROTOCOL_MINOR;
-    snprintf(c->server, sizeof c->server, "%s", nmzp_get_str(g, "server") ? nmzp_get_str(g, "server") : "?");
-    snprintf(c->server_version, sizeof c->server_version, "%s",
-             nmzp_get_str(g, "version") ? nmzp_get_str(g, "version") : "?");
-    join_strs(nmzp_get(g, "capabilities"), c->capabilities, sizeof c->capabilities);
+    text_of(&c->server, nmzp_get_str(g, "server") ? nmzp_get_str(g, "server") : "?");
+    text_of(&c->server_version, nmzp_get_str(g, "version") ? nmzp_get_str(g, "version") : "?");
+    join_strs(nmzp_get(g, "capabilities"), &c->capabilities);
     if (!nmzp_get_int(g, "max_frame", &mf) || mf < (long long)NMZP_MIN_FRAME || mf > 0xffffffffLL) mf = NMZP_MIN_FRAME;
     c->max_frame = (uint32_t)mf;
     auth = nmzp_get_str(g, "auth");
     nonce = nmzp_bin(nmzp_get(g, "nonce"), &nn);
-    if (nmzp_get(g, "auth_methods")) join_strs(nmzp_get(g, "auth_methods"), c->auth_methods, sizeof c->auth_methods);
-    else snprintf(c->auth_methods, sizeof c->auth_methods, "%s", auth && strcmp(auth, "none") ? auth : "");
+    if (nmzp_get(g, "auth_methods")) join_strs(nmzp_get(g, "auth_methods"), &c->auth_methods);
+    else text_of(&c->auth_methods, auth && strcmp(auth, "none") ? auth : "");
     if (!auth || (c->auth_methods[0] && (!nonce || nn != 32))) {
-        snprintf(msg, sizeof msg, "%s:%d sent a greeting without auth or nonce", c->host, c->port);
+        say(&msg, "%s:%d sent a greeting without auth or nonce", c->host, c->port);
         goto fail;
     }
     /* the method (§6): a token, else a password, else none */
@@ -357,19 +460,19 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     else if (!c->auth_methods[0]) method = 0;
     else {
         if (c->login[0] && !c->token[0])
-            snprintf(msg, sizeof msg, "%s:%d does not take passwords (it authenticates with tokens only): use `token =`", c->host,
+            say(&msg, "%s:%d does not take passwords (it authenticates with tokens only): use `token =`", c->host,
                      c->port);
         else if (c->token[0] && has_word(c->auth_methods, "password"))
-            snprintf(msg, sizeof msg, "%s:%d takes passwords only, not tokens: use `user =`", c->host, c->port);
+            say(&msg, "%s:%d takes passwords only, not tokens: use `user =`", c->host, c->port);
         else if (c->auth_methods[0] && !has_word(c->auth_methods, "hmac-sha256") && !has_word(c->auth_methods, "password"))
-            snprintf(msg, sizeof msg, "%s:%d asks for authentication by '%.40s', which this client does not know", c->host,
+            say(&msg, "%s:%d asks for authentication by '%s', which this client does not know", c->host,
                      c->port, c->auth_methods);
         else
-            snprintf(msg, sizeof msg, "%s:%d needs a token or a user (`token =` or `user =` in the profile)", c->host, c->port);
+            say(&msg, "%s:%d needs a token or a user (`token =` or `user =` in the profile)", c->host, c->port);
         goto fail;
     }
     if (method == 0 && (c->token[0] || c->login[0]) && !c->allow_no_auth) {
-        snprintf(msg, sizeof msg,
+        say(&msg,
                  "%s:%d does not authenticate clients (auth = none), but this client has a %s: it stops, since "
                  "anyone on the path could pose as that server. Remove the %s to use it.",
                  c->host, c->port, c->token[0] ? "token" : "password", c->token[0] ? "token" : "user");
@@ -389,7 +492,7 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     if (method) {
         memcpy(ns, nonce, 32);
         if (nmzp_random(nc, sizeof nc)) {
-            snprintf(msg, sizeof msg, "the system's random generator failed");
+            say(&msg, "the system's random generator failed");
             goto fail;
         }
         nmzp_mw_kbin(&w, "nonce", nc, 32);
@@ -408,7 +511,7 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         nmzp_mw_kint(&w, "max_message", (long long)c->max_message_in);
     nmzp_mw_end_map(&w);
     if (nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_HELLO, 0, 0, hello.data, hello.len)) {
-        snprintf(msg, sizeof msg, "%s", c->err[0] ? c->err : "cannot send the hello");
+        say(&msg, "%s", c->err[0] ? c->err : "cannot send the hello");
         goto fail;
     }
     /* the challenge and the proof (password, §5.5) */
@@ -421,12 +524,12 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         nmzp_mw pw;
         r = nmzp_client_recv(c, &f, c->timeout_ms);
         if (r != 1) {
-            snprintf(msg, sizeof msg, "%s", r == 2 ? "interrupted" : r == 0 ? "no answer to the hello in time" : c->err);
+            say(&msg, "%s", r == 2 ? "interrupted" : r == 0 ? "no answer to the hello in time" : c->err);
             goto fail;
         }
         if (f.h.type == NMZP_ERROR) goto refused;
         if (f.h.type != NMZP_CHALLENGE || f.h.id != 0 || !(cv = nmzp_decode(f.payload.data, f.payload.len, err, sizeof err))) {
-            snprintf(msg, sizeof msg, "%s:%d answered a password hello with a %s frame, not a CHALLENGE", c->host, c->port,
+            say(&msg, "%s:%d answered a password hello with a %s frame, not a CHALLENGE", c->host, c->port,
                      nmzp_frame_name(f.h.type) ? nmzp_frame_name(f.h.type) : "bad");
             goto fail;
         }
@@ -434,7 +537,7 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         if (!salt || sn < NMZP_PW_SALT_MIN || sn > NMZP_PW_SALT_MAX || !nmzp_get_int(cv, "iterations", &it) ||
             it < (long long)NMZP_PW_MIN_ITERATIONS || it > (long long)NMZP_PW_MAX_ITERATIONS) {
             nmzp_val_free(cv);
-            snprintf(msg, sizeof msg,
+            say(&msg,
                      "%s:%d sent a password challenge outside the protocol's limits (salt 16-64 bytes, 4096 to 10000000 "
                      "iterations): it is refused",
                      c->host, c->port);
@@ -456,29 +559,28 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         r = nmzp_mw_done(&pw) || nmzp_client_send(c, NMZP_PROOF, 0, 0, pb.data, pb.len);
         nmzp_buf_free(&pb);
         if (r) {
-            snprintf(msg, sizeof msg, "%s", c->err[0] ? c->err : "cannot send the proof");
+            say(&msg, "%s", c->err[0] ? c->err : "cannot send the proof");
             goto fail;
         }
     }
     /* the welcome */
     r = nmzp_client_recv(c, &f, c->timeout_ms);
     if (r != 1) {
-        snprintf(msg, sizeof msg, "%s", r == 2 ? "interrupted" : r == 0 ? "no answer to the hello in time" : c->err);
+        say(&msg, "%s", r == 2 ? "interrupted" : r == 0 ? "no answer to the hello in time" : c->err);
         goto fail;
     }
     if (f.h.type == NMZP_ERROR) {
     refused:
         read_error(&f.payload, e);
-        snprintf(msg, sizeof msg, "%.255s:%d: %.39s: %.380s", c->host, c->port, e->name, e->message);
-        snprintf(c->err, sizeof c->err, "%.599s", msg);
+        client_err(c, "%s:%d: %s: %s", c->host, c->port, e->name, nmzp_error_message(e));
         nmzp_val_free(g);
         nmzp_buf_free(&hello);
         nmzp_frame_free(&f);
-        nmzp_client_close(c);
+        drop(c);
         return -1;
     }
     if (f.h.type != NMZP_WELCOME || !(wv = nmzp_decode(f.payload.data, f.payload.len, err, sizeof err))) {
-        snprintf(msg, sizeof msg, "%s:%d answered the hello with a %s frame", c->host, c->port,
+        say(&msg, "%s:%d answered the hello with a %s frame", c->host, c->port,
                  nmzp_frame_name(f.h.type) ? nmzp_frame_name(f.h.type) : "bad");
         goto fail;
     }
@@ -488,7 +590,7 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
         if (method == 1) nmzp_auth_proof(key, 1, ns, nc, expect);
         else nmzp_pw_server_proof(c->pw_key.server_key, ns, nc, c->pw_salt, c->pw_salt_n, c->pw_iterations, c->login, expect);
         if (!sp || pn != 32 || !nmzp_ct_equal(sp, expect, 32)) {
-            snprintf(msg, sizeof msg,
+            say(&msg,
                      method == 1 ? "%s:%d could not prove that it holds this token's key: it is not the server the token belongs to"
                                  : "%s:%d could not prove that it holds this user's key: it is not the server the account belongs to",
                      c->host, c->port);
@@ -497,10 +599,10 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     }
     snprintf(c->default_project, sizeof c->default_project, "%s",
              nmzp_get_str(wv, "project") ? nmzp_get_str(wv, "project") : "");
-    c->heartbeat_s = nmzp_get_int(wv, "heartbeat_s", &v) && v > 0 && v < 3600 ? (int)v : 0;
+    c->heartbeat_s = nmzp_get_int(wv, "heartbeat_s", &v) && v > 0 && v <= INT_MAX ? (int)v : 0;
     snprintf(c->user, sizeof c->user, "%s", nmzp_get_str(wv, "user") ? nmzp_get_str(wv, "user") : "?");
-    snprintf(c->session, sizeof c->session, "%s", nmzp_get_str(wv, "session") ? nmzp_get_str(wv, "session") : "");
-    join_strs(nmzp_get(wv, "permissions"), c->permissions, sizeof c->permissions);
+    text_of(&c->session, nmzp_get_str(wv, "session"));
+    join_strs(nmzp_get(wv, "permissions"), &c->permissions);
     if (nmzp_get_int(wv, "max_frame", &v) && v >= (long long)NMZP_MIN_FRAME && v <= 0xffffffffLL) c->max_frame = (uint32_t)v;
     c->max_frame_out = c->max_frame;
     if (nmzp_get_int(wv, "max_frame_out", &v) && v >= (long long)NMZP_MIN_FRAME && v <= 0xffffffffLL)
@@ -510,12 +612,13 @@ int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
     c->max_inflight =nmzp_get_int(wv, "max_inflight", &v) && v > 0 ? (uint32_t)v : 1;
     c->idle_timeout = nmzp_get_int(wv, "idle_timeout", &v) && v > 0 ? (uint32_t)v : 0;
     c->connected = 1;
-    c->err[0] = '\0';
+    put_text(&c->err, NULL);
     memset(key, 0, sizeof key);
     nmzp_val_free(g);
     nmzp_val_free(wv);
     nmzp_buf_free(&hello);
     nmzp_frame_free(&f);
+    free(msg);
     return 0;
 fail:
     memset(key, 0, sizeof key);
@@ -523,7 +626,16 @@ fail:
     nmzp_val_free(wv);
     nmzp_buf_free(&hello);
     nmzp_frame_free(&f);
-    return broken(c, e, msg);
+    r = broken(c, e, msg ? msg : "out of memory");
+    free(msg);
+    return r;
+}
+
+int nmzp_client_connect(nmzp_client *c, nmzp_error *e) {
+    nmzp_error tmp = {0}; /* (for a caller that gives none: freed here) */
+    int r = nmzp_client_connect_in(c, e ? e : &tmp);
+    nmzp_error_clear(&tmp);
+    return r;
 }
 
 /* connected and still open: an idle server may have closed us (its ERROR
@@ -537,7 +649,7 @@ static int ready(nmzp_client *c, nmzp_error *e) {
         while (r == 1 && f.h.id != 0) r = nmzp_client_recv(c, &f, 0); /* late frames of an old request */
         nmzp_frame_free(&f);
         if (r == 0) return 0;
-        nmzp_client_close(c); /* an ERROR on id 0, or closed: start again */
+        drop(c); /* an ERROR on id 0, or closed: start again */
     }
     return nmzp_client_connect(c, e);
 }
@@ -554,8 +666,8 @@ static int next_of(nmzp_client *c, uint32_t id, nmzp_frame *f, int timeout_ms, n
         if (r < 0) return broken(c, e, c->err);
         if (f->h.type == NMZP_ERROR && f->h.id == 0) { /* about the connection: it closes */
             read_error(&f->payload, e);
-            snprintf(c->err, sizeof c->err, "%.39s: %.550s", e->name, e->message);
-            nmzp_client_close(c);
+            client_err(c, "%s: %s", e->name, nmzp_error_message(e));
+            drop(c);
             return 0;
         }
         if (f->h.id == id) return 1;
@@ -609,9 +721,7 @@ static int send_stream(nmzp_client *c, uint32_t id, uint64_t size, nmzp_read_fn 
             r = next_of(c, id, f, c->timeout_ms, e);
             set_err(c, NULL, "reading the file to upload failed");
             if (r < 0) return -1;
-            e->code = NMZP_E_CANCELLED;
-            snprintf(e->name, sizeof e->name, "cancelled");
-            snprintf(e->message, sizeof e->message, "reading the file to upload failed");
+            nmzp_error_set(e, NMZP_E_CANCELLED, "cancelled", "reading the file to upload failed");
             return 1;
         }
         nmzp_sha256_update(&sh, chunk, (size_t)k);
@@ -628,7 +738,7 @@ static int send_stream(nmzp_client *c, uint32_t id, uint64_t size, nmzp_read_fn 
             }
             if (q == 1 && f->h.type == NMZP_ERROR && (f->h.id == id || f->h.id == 0)) {
                 read_error(&f->payload, e);
-                if (f->h.id == 0) nmzp_client_close(c);
+                if (f->h.id == 0) drop(c);
                 free(chunk);
                 return 1;
             }
@@ -669,9 +779,7 @@ static int read_stream(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_write_fn
             if (wr && wr(user, f->payload.data, f->payload.len)) { /* the caller stops: ABORT */
                 nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
                 r = drain(c, id, f, e);
-                e->code = NMZP_E_CANCELLED;
-                snprintf(e->name, sizeof e->name, "cancelled");
-                snprintf(e->message, sizeof e->message, "%s was stopped (writing it failed)", what);
+                nmzp_error_set(e, NMZP_E_CANCELLED, "cancelled", "%s was stopped (writing it failed)", what);
                 return r < 0 ? r : 1;
             }
             continue;
@@ -686,9 +794,7 @@ static int read_stream(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_write_fn
             nmzp_get_int(v, "size", &size);
             if (size < 0 || (uint64_t)size != got || !hash || hn != 32 || memcmp(hash, digest, 32)) {
                 nmzp_val_free(v);
-                e->code = NMZP_E_INTEGRITY;
-                snprintf(e->name, sizeof e->name, "integrity_error");
-                snprintf(e->message, sizeof e->message,
+                nmzp_error_set(e, NMZP_E_INTEGRITY, "integrity_error",
                          "%s does not match its END (%llu bytes received, %lld announced, or another SHA-256)", what,
                          (unsigned long long)got, size);
                 return 1;
@@ -750,9 +856,7 @@ static int large_answer(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_val **o
     r = read_stream(c, id, f, to_body, &s, NULL, "the answer", e);
     if (r == 0 && s.b.len != s.max) r = 1, s.over = 1;
     if (r == 1 && s.over) {
-        e->code = NMZP_E_INTEGRITY;
-        snprintf(e->name, sizeof e->name, "integrity_error");
-        snprintf(e->message, sizeof e->message, "the answer is not of its response_size (%lld bytes)", size);
+        nmzp_error_set(e, NMZP_E_INTEGRITY, "integrity_error", "the answer is not of its response_size (%lld bytes)", size);
     }
     if (r == 0) r = decode_answer(c, s.b.data, s.b.len, out, e);
     nmzp_buf_free(&s.b);
@@ -830,18 +934,23 @@ static int send_request(nmzp_client *c, const nmzp_buf *req, int flags, uint32_t
     return r;
 }
 
-int nmzp_call(nmzp_client *c, const nmzp_buf *req, nmzp_val **out, nmzp_error *e) {
+static int nmzp_call_in(nmzp_client *c, const nmzp_buf *req, nmzp_val **out, nmzp_error *e) {
     nmzp_frame f;
     uint32_t id;
     int r;
-    nmzp_error tmp;
-    if (!e) e = &tmp;
-    memset(e, 0, sizeof *e);
+    nmzp_error_clear(e);
     if (out) *out = NULL;
     if ((r = send_request(c, req, 0, &id, e)) != 0) return r;
     nmzp_frame_init(&f);
     r = answer(c, id, &f, out, e);
     nmzp_frame_free(&f);
+    return r;
+}
+
+int nmzp_call(nmzp_client *c, const nmzp_buf *req, nmzp_val **out, nmzp_error *e) {
+    nmzp_error tmp = {0}; /* (for a caller that gives none: freed here) */
+    int r = nmzp_call_in(c, req, out, e ? e : &tmp);
+    nmzp_error_clear(&tmp);
     return r;
 }
 
@@ -854,14 +963,12 @@ int nmzp_call_upload_mem(nmzp_client *c, const nmzp_buf *req, const void *data, 
     return nmzp_call_upload(c, req, n, mem_read, &m, out, e);
 }
 
-int nmzp_call_upload(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_read_fn rd, void *user, nmzp_val **out,
+static int nmzp_call_upload_in(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_read_fn rd, void *user, nmzp_val **out,
                      nmzp_error *e) {
     nmzp_frame f;
     uint32_t id;
     int r;
-    nmzp_error tmp;
-    if (!e) e = &tmp;
-    memset(e, 0, sizeof *e);
+    nmzp_error_clear(e);
     if (out) *out = NULL;
     if ((r = send_request(c, req, NMZP_MORE, &id, e)) != 0) return r;
     nmzp_frame_init(&f);
@@ -871,8 +978,16 @@ int nmzp_call_upload(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_re
     return r;
 }
 
+int nmzp_call_upload(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_read_fn rd, void *user, nmzp_val **out,
+                     nmzp_error *e) {
+    nmzp_error tmp = {0}; /* (for a caller that gives none: freed here) */
+    int r = nmzp_call_upload_in(c, req, size, rd, user, out, e ? e : &tmp);
+    nmzp_error_clear(&tmp);
+    return r;
+}
+
 /* a compressed upload (§8.1): the file's bytes read, compressed as one zstd frame and sent as it grows */
-int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, int level, nmzp_read_fn rd, void *user,
+static int nmzp_call_upload_zstd_in(nmzp_client *c, const nmzp_buf *req, uint64_t count, int level, nmzp_read_fn rd, void *user,
                           nmzp_val **out, nmzp_error *e, uint64_t *wire) {
     nmzp_frame f;
     nmzp_sha256 sh;
@@ -885,9 +1000,7 @@ int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, i
     uint64_t read_n = 0, sent = 0;
     size_t csize, zpos = 0;
     int r, last = 0;
-    nmzp_error tmp;
-    if (!e) e = &tmp;
-    memset(e, 0, sizeof *e);
+    nmzp_error_clear(e);
     if (out) *out = NULL;
     if (wire) *wire = 0;
     nmzp_frame_init(&f);
@@ -915,9 +1028,7 @@ int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, i
                 nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
                 r = next_of(c, id, &f, c->timeout_ms, e);
                 set_err(c, NULL, "reading the file to upload failed");
-                e->code = NMZP_E_CANCELLED;
-                snprintf(e->name, sizeof e->name, "cancelled");
-                snprintf(e->message, sizeof e->message, "reading the file to upload failed");
+                nmzp_error_set(e, NMZP_E_CANCELLED, "cancelled", "reading the file to upload failed");
                 r = r < 0 ? r : 1;
                 goto done;
             }
@@ -955,7 +1066,7 @@ int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, i
                 }
                 if (q == 1 && f.h.type == NMZP_ERROR && (f.h.id == id || f.h.id == 0)) {
                     read_error(&f.payload, e);
-                    if (f.h.id == 0) nmzp_client_close(c);
+                    if (f.h.id == 0) drop(c);
                     r = 1;
                     goto done;
                 }
@@ -983,6 +1094,14 @@ done:
     return r;
 }
 
+int nmzp_call_upload_zstd(nmzp_client *c, const nmzp_buf *req, uint64_t count, int level, nmzp_read_fn rd, void *user,
+                          nmzp_val **out, nmzp_error *e, uint64_t *wire) {
+    nmzp_error tmp = {0}; /* (for a caller that gives none: freed here) */
+    int r = nmzp_call_upload_zstd_in(c, req, count, level, rd, user, out, e ? e : &tmp, wire);
+    nmzp_error_clear(&tmp);
+    return r;
+}
+
 /* ---------------------------------------------------------- downloads */
 
 int nmzp_write_to_buf(void *user, const void *p, size_t n) { return nmzp_buf_add((nmzp_buf *)user, p, n); }
@@ -992,14 +1111,12 @@ int nmzp_call_download(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmz
     return nmzp_call_download_end(c, req, head, wr, user, NULL, e);
 }
 
-int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn wr, void *user,
+static int nmzp_call_download_end_in(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn wr, void *user,
                            nmzp_val **end, nmzp_error *e) {
     nmzp_frame f;
     uint32_t id;
     int r;
-    nmzp_error tmp;
-    if (!e) e = &tmp;
-    memset(e, 0, sizeof *e);
+    nmzp_error_clear(e);
     if (head) *head = NULL;
     if (end) *end = NULL;
     if ((r = send_request(c, req, 0, &id, e)) != 0) return r;
@@ -1023,9 +1140,17 @@ int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head,
     return r;
 }
 
+int nmzp_call_download_end(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_write_fn wr, void *user,
+                           nmzp_val **end, nmzp_error *e) {
+    nmzp_error tmp = {0}; /* (for a caller that gives none: freed here) */
+    int r = nmzp_call_download_end_in(c, req, head, wr, user, end, e ? e : &tmp);
+    nmzp_error_clear(&tmp);
+    return r;
+}
+
 /* ------------------------------------------------------- subscriptions */
 
-int nmzp_call_events(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_event_fn fn, void *user,
+static int nmzp_call_events_in(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_event_fn fn, void *user,
                      nmzp_error *e) {
     nmzp_frame f;
     uint32_t id;
@@ -1033,9 +1158,7 @@ int nmzp_call_events(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_
      * between epochs (a lost connection is still noticed: lost_ms of silence, not even a PONG); without it, the
      * longest wait for one event as before */
     int r, wait = c->ping_ms > 0 ? -1 : c->timeout_ms > 120000 ? c->timeout_ms : 120000;
-    nmzp_error tmp;
-    if (!e) e = &tmp;
-    memset(e, 0, sizeof *e);
+    nmzp_error_clear(e);
     if (head) *head = NULL;
     if ((r = send_request(c, req, 0, &id, e)) != 0) return r;
     nmzp_frame_init(&f);
@@ -1087,7 +1210,7 @@ int nmzp_call_events(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_
             nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
             r = drain(c, id, &f, e);
             r = r < 0 ? r : 0;
-            memset(e, 0, sizeof *e);
+            nmzp_error_clear(e);
             break;
         }
     }
@@ -1096,6 +1219,14 @@ int nmzp_call_events(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_
         *head = NULL;
     }
     nmzp_frame_free(&f);
+    return r;
+}
+
+int nmzp_call_events(nmzp_client *c, const nmzp_buf *req, nmzp_val **head, nmzp_event_fn fn, void *user,
+                     nmzp_error *e) {
+    nmzp_error tmp = {0}; /* (for a caller that gives none: freed here) */
+    int r = nmzp_call_events_in(c, req, head, fn, user, e ? e : &tmp);
+    nmzp_error_clear(&tmp);
     return r;
 }
 

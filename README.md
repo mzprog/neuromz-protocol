@@ -150,7 +150,7 @@ nmzp_client c;
 nmzp_buf req;
 nmzp_mw w;
 nmzp_val *out;
-nmzp_error e;
+nmzp_error e = {0};                              /* its message is text of its own: nmzp_error_clear frees it */
 nmzp_net_init();
 nmzp_client_init(&c, "gpu-box", NMZP_DEFAULT_PORT, token);
 nmzp_buf_init(&req);
@@ -160,6 +160,10 @@ nmzp_mw_kstr(&w, "op", "server.info");
 nmzp_mw_end_map(&w);
 if (nmzp_call(&c, &req, &out, &e) == 0)          /* connects and authenticates on first use */
     printf("%s %s\n", nmzp_get_str(out, "name"), nmzp_get_str(out, "version"));
+else
+    fprintf(stderr, "%s\n", nmzp_error_message(&e)); /* as the server said it, whole */
+nmzp_error_clear(&e);
+nmzp_client_free(&c);                            /* closes, and frees what the client kept */
 ```
 
 `nmzp_call_upload` / `nmzp_call_download` move files in DATA frames and

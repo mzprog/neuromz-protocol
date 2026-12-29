@@ -198,10 +198,14 @@ static int parse_number(parser *ps, double *out) {
         while (ps->p < ps->end && *ps->p >= '0' && *ps->p <= '9') ps->p++;
     }
     n = (size_t)(ps->p - s);
-    if (n >= sizeof tmp) return failp(ps, "number too long");
-    memcpy(tmp, s, n);
-    tmp[n] = '\0';
-    *out = strtod(tmp, NULL);
+    { /* (a number of any length: a long one is copied into memory of its own) */
+        char *at = n < sizeof tmp ? tmp : malloc(n + 1);
+        if (!at) return failp(ps, "out of memory");
+        memcpy(at, s, n);
+        at[n] = '\0';
+        *out = strtod(at, NULL);
+        if (at != tmp) free(at);
+    }
     if (!isfinite(*out)) return failp(ps, "number out of range");
     return 0;
 }

@@ -34,6 +34,31 @@ This repository versions the protocol: its MAJOR is the protocol's number
 - `models.grow`'s `add` is any int of 1 or more (it was 1 .. 1000): the
   memory the new blocks take is the only bound.
 
+### Changed (the C library: no fixed limits, round 5a)
+
+- `nmzp_error`'s message is text of any length (`char *text`, read with
+  `nmzp_error_message`); it was cut at 1,023 bytes. An error starts as
+  `{0}`, a call that fills it frees what it held, and `nmzp_error_clear`
+  frees it; `nmzp_error_set` and `nmzp_error_say` fill one.
+- `nmzp_client` keeps the password, what the server said of itself (its
+  name, version, session, permissions, capabilities, login methods) and
+  the last error as text of any length; they were cut at 64 to 1,024
+  bytes, so a server with many capabilities lost the last of them.
+  `nmzp_client_close` keeps them, as before, for connecting again; the
+  new `nmzp_client_free` frees them, for a client that is not used any
+  more or before `nmzp_client_init` makes it new again. The connection's
+  own messages are no longer cut either.
+- A JSON number of any length is read (one of 64 characters or more was
+  refused), a closing connection's last bytes are read until the peer
+  closes or the time is up (not at most 8 MiB), and the conformance
+  tool keeps a test's whole reason, takes a password and a cursor of any
+  length.
+- Kept, as the format: the handshake's 64 KiB, the names of 1..64 bytes,
+  the HELLO's client name (64 bytes) and version (32), the error's code
+  word (`name`, §11's words), a job id, the host (a DNS name), the token
+  (`nmz_` and 48 hex digits), `NMZP_MAX_VALUES`/the depth of a payload,
+  and a list's page of 1..1000.
+
 ## 1.2.0 — 2026-12-21 (with NeuroMZ 2.2.0)
 
 ### Release notes

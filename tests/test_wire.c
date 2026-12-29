@@ -9,6 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int g_checks, g_fails;
 
@@ -56,6 +61,15 @@ static void test_json(void) {
     CHECK(nmzp_json_bool(nmzp_json_at(nmzp_json_get(j, "a"), 2), &b) && b == 1);
     CHECK(nmzp_json_at(nmzp_json_get(j, "a"), 3)->type == NMZP_JSON_NULL);
     CHECK(!strcmp(nmzp_json_str(nmzp_json_at(nmzp_json_get(j, "a"), 4)), "x\xc3\xa9\xf0\x9f\x98\x80\n"));
+    { /* a number of any length (round 5a: one of 64 characters or more was refused) */
+        char text[400] = "[0.";
+        nmzp_json *k;
+        memset(text + 3, '0', 300);
+        snprintf(text + 303, sizeof text - 303, "125]");
+        k = parse(text);
+        CHECK(k && nmzp_json_num(nmzp_json_at(k, 0), &d) && d > 1.24e-301 && d < 1.26e-301);
+        nmzp_json_free(k);
+    }
     CHECK(nmzp_json_get_bool(j, "c", &b) && b == 0);
     CHECK(nmzp_json_get(j, "missing") == NULL && nmzp_json_get_str(j, "a") == NULL);
     nmzp_json_free(j);
@@ -541,17 +555,102 @@ static void test_connect_errors(void) {
     CHECK(strstr(err, "progress") == NULL); /* never "Operation now in progress" */
     {
         nmzp_client c;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_client_init(&c, "127.0.0.1", 1, "0123456789abcdef0123456789abcdef");
         CHECK(c.connect_timeout_ms == 10000);
         c.timeout_ms = 600000; /* a long wait for replies does not make connecting slow */
         CHECK(nmzp_client_connect(&c, &e) != 0);
-        CHECK(strstr(e.message, "cannot connect to 127.0.0.1:1: ") != NULL);
-        CHECK(strstr(strstr(e.message, ": ") + 2, "cannot connect") == NULL); /* said once */
-        nmzp_client_close(&c);
+        CHECK(strstr(nmzp_error_message(&e), "cannot connect to 127.0.0.1:1: ") != NULL);
+        CHECK(strstr(strstr(nmzp_error_message(&e), ": ") + 2, "cannot connect") == NULL); /* said once */
+        nmzp_client_free(&c);
+        nmzp_error_clear(&e);
     }
 }
 
+
+#ifndef _WIN32
+/* Texts of any length (round 5a): a greeting with more than 1024 bytes of capabilities, and a refusal whose message
+ * is 5000 bytes (they were cut at 1023), come through whole, and so does a password of 2000 bytes. A child process is
+ * the server. */
+static void test_long_texts(void) {
+    char err[600], peer[64], *caps = malloc(20000), *said = malloc(5001), *pw = malloc(2001);
+    int port = 0, to = 0, i;
+    nmzp_socket ls = nmzp_listen("127.0.0.1", 0, 4, &port, err, sizeof err);
+    pid_t child;
+    CHECK(ls != NMZP_NO_SOCKET && caps && said && pw);
+    if (ls == NMZP_NO_SOCKET || !caps || !said || !pw) return;
+    for (i = 0; i < 5000; i++) said[i] = (char)('a' + i % 26);
+    said[5000] = '\0';
+    memset(pw, 'p', 2000);
+    pw[2000] = '\0';
+    fflush(stdout);
+    child = fork();
+    if (child == 0) { /* the server: a greeting, then (after the hello) an ERROR about the connection */
+        unsigned char pre[NMZP_PREFIX], hello[65536];
+        nmzp_socket as = nmzp_accept(ls, 5000, &to, peer, sizeof peer);
+        nmzp_buf out, frame;
+        nmzp_mw w;
+        nmzp_buf_init(&out);
+        nmzp_buf_init(&frame);
+        nmzp_prefix_put(pre, NMZP_PROTOCOL_MAJOR, NMZP_PROTOCOL_MINOR);
+        nmzp_buf_add(&out, pre, sizeof pre);
+        nmzp_mw_init(&w, &out);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "server", "long-texts");
+        nmzp_mw_kstr(&w, "version", "0");
+        nmzp_mw_kint(&w, "min_major", NMZP_PROTOCOL_MAJOR);
+        nmzp_mw_kstr(&w, "auth", "none");
+        nmzp_mw_key(&w, "capabilities");
+        nmzp_mw_arr(&w);
+        for (i = 0; i < 300; i++) {
+            char word[32];
+            snprintf(word, sizeof word, "capability-%03d", i);
+            nmzp_mw_str(&w, word);
+        }
+        nmzp_mw_end_arr(&w);
+        nmzp_mw_end_map(&w);
+        if (nmzp_mw_done(&w) || nmzp_frame_put(&frame, NMZP_GREETING, 0, 0, out.data, out.len) ||
+            nmzp_send_all(as, frame.data, frame.len))
+            _exit(1);
+        if (nmzp_recv(as, hello, sizeof hello, 5000) <= 0) _exit(2); /* the hello */
+        out.len = frame.len = 0;
+        if (nmzp_error_payload(&out, NMZP_E_UNAUTHORIZED, said, NULL, 0) ||
+            nmzp_frame_put(&frame, NMZP_ERROR, 0, 0, out.data, out.len) || nmzp_send_all(as, frame.data, frame.len))
+            _exit(3);
+        nmzp_recv(as, hello, sizeof hello, 2000); /* until the client closes */
+        _exit(0);
+    }
+    CHECK(child > 0);
+    if (child > 0) {
+        nmzp_client c;
+        nmzp_error e = {0};
+        int status = 0;
+        nmzp_client_init(&c, "127.0.0.1", port, NULL);
+        nmzp_client_login(&c, "", pw);
+        CHECK(strlen(c.password) == 2000);
+        CHECK(nmzp_client_connect(&c, &e) != 0);
+        CHECK(strlen(c.capabilities) > 1024 && nmzp_client_has(&c, "capability-000") &&
+              nmzp_client_has(&c, "capability-299"));
+        CHECK(e.code == NMZP_E_UNAUTHORIZED && !strcmp(nmzp_error_message(&e), said));
+        CHECK(strstr(c.err, said) != NULL);
+        nmzp_client_close(&c); /* (it keeps what it knows, for connecting again) */
+        CHECK(strlen(c.password) == 2000 && nmzp_client_has(&c, "capability-299") && strstr(c.err, said));
+        nmzp_client_free(&c);
+        CHECK(!c.capabilities[0] && !c.password[0] && !c.err[0]); /* (freed) */
+        nmzp_error_clear(&e);
+        CHECK(e.text == NULL);
+        nmzp_error_set(&e, 1, "x", "%s", said); /* an argument may be its own message */
+        nmzp_error_say(&e, "%s and more", nmzp_error_message(&e));
+        CHECK(strlen(nmzp_error_message(&e)) == 5009 && !strcmp(nmzp_error_message(&e) + 5000, " and more"));
+        nmzp_error_clear(&e);
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    nmzp_close(ls);
+    free(caps);
+    free(said);
+    free(pw);
+}
+#endif
 
 /* a peer that takes nothing more (a lost link): sending fails within
  * the send timeout instead of waiting for the system's retransmissions */
@@ -718,6 +817,9 @@ int main(void) {
     test_json();
     test_names_time_hosts();
     test_zstd();
+#ifndef _WIN32
+    test_long_texts();
+#endif
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
