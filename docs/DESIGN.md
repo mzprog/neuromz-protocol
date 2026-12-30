@@ -117,7 +117,8 @@ Contents:
   `wide-sizes` and the client answers with HELLO's `wide_sizes` (the server must know too, since it
   sends such sizes in answers and events); the minor stays out of it, as it gates nothing. The newer
   side refuses the one request that would carry such a size to a peer that did not say it, with
-  `payload_too_large`, a code every 2.x knows and shows with its message ("needs a newer NeuroMZ"),
+  `payload_too_large`, a code every 2.x knows and shows with its message (naming what the peer lacks:
+  "the server does not have the capability wide-sizes", "the client's HELLO did not say wide_sizes"),
   rather than a new code an older client would only know by its range. Byte sizes of streams and
   files were 64-bit everywhere already and need no word.
 

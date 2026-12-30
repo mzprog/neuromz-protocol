@@ -171,14 +171,14 @@ void nmzp_auth_proof(const unsigned char key[32], int server, const unsigned cha
 
 /* ------------------------------------------- passwords (§6.2, SCRAM-SHA-256's keys) */
 
-void nmzp_pbkdf2_sha256(const void *pw, size_t pwn, const void *salt, size_t sn, unsigned long iterations,
+void nmzp_pbkdf2_sha256(const void *pw, size_t pwn, const void *salt, size_t sn, uint32_t iterations,
                         unsigned char *out, size_t outn) {
     nmzp_hmac base, h;
     uint32_t block;
     nmzp_hmac_init(&base, pw, pwn); /* the key's two pads, once: each iteration starts from copies */
     for (block = 1; outn > 0; block++) {
         unsigned char u[32], t[32], be[4];
-        unsigned long i;
+        uint32_t i;
         size_t take = outn < 32 ? outn : 32, k;
         be[0] = (unsigned char)(block >> 24);
         be[1] = (unsigned char)(block >> 16);
@@ -205,7 +205,7 @@ void nmzp_pbkdf2_sha256(const void *pw, size_t pwn, const void *salt, size_t sn,
     memset(&h, 0, sizeof h);
 }
 
-void nmzp_pw_keys(const char *password, size_t pn, const unsigned char *salt, size_t sn, unsigned long iterations,
+void nmzp_pw_keys(const char *password, size_t pn, const unsigned char *salt, size_t sn, uint32_t iterations,
                   nmzp_pw_key *k) {
     static const char lc[] = "neuromz client key", ls[] = "neuromz server key";
     unsigned char sp[32];
@@ -218,7 +218,7 @@ void nmzp_pw_keys(const char *password, size_t pn, const unsigned char *salt, si
 
 /* HMAC(key, AuthMessage): "neuromz password" || Ns || Nc || u8 salt length || salt || u32 le iterations || user */
 static void pw_mac(const unsigned char key[32], const unsigned char ns[32], const unsigned char nc[32],
-                   const unsigned char *salt, size_t sn, unsigned long iterations, const char *user, unsigned char out[32]) {
+                   const unsigned char *salt, size_t sn, uint32_t iterations, const char *user, unsigned char out[32]) {
     static const char label[] = "neuromz password";
     unsigned char len = (unsigned char)sn, it[4];
     nmzp_hmac h;
@@ -238,7 +238,7 @@ static void pw_mac(const unsigned char key[32], const unsigned char ns[32], cons
 }
 
 void nmzp_pw_proof(const nmzp_pw_key *k, const unsigned char ns[32], const unsigned char nc[32], const unsigned char *salt,
-                   size_t sn, unsigned long iterations, const char *user, unsigned char proof[32]) {
+                   size_t sn, uint32_t iterations, const char *user, unsigned char proof[32]) {
     unsigned char sig[32];
     int i;
     pw_mac(k->stored_key, ns, nc, salt, sn, iterations, user, sig); /* ClientSignature */
@@ -247,13 +247,13 @@ void nmzp_pw_proof(const nmzp_pw_key *k, const unsigned char ns[32], const unsig
 }
 
 void nmzp_pw_server_proof(const unsigned char server_key[32], const unsigned char ns[32], const unsigned char nc[32],
-                          const unsigned char *salt, size_t sn, unsigned long iterations, const char *user,
+                          const unsigned char *salt, size_t sn, uint32_t iterations, const char *user,
                           unsigned char out[32]) {
     pw_mac(server_key, ns, nc, salt, sn, iterations, user, out);
 }
 
 int nmzp_pw_check(const unsigned char stored_key[32], const unsigned char ns[32], const unsigned char nc[32],
-                  const unsigned char *salt, size_t sn, unsigned long iterations, const char *user,
+                  const unsigned char *salt, size_t sn, uint32_t iterations, const char *user,
                   const unsigned char proof[32]) {
     unsigned char sig[32], ck[32], h[32];
     int i, ok;
@@ -281,7 +281,7 @@ int nmzp_utf8_valid(const char *s, size_t n) {
     while (p < end) {
         unsigned c = *p;
         size_t k, i;
-        unsigned long cp;
+        uint32_t cp;
         if (c < 0x80) {
             p++;
             continue;

@@ -33,8 +33,11 @@ This repository versions the protocol: its MAJOR is the protocol's number
   them says `"wide_sizes": true` in its HELLO (§5.2). To a peer that did
   not say it (a program before 2.3 cuts such a size to 32 bits, and one
   past 2^32 comes out as a small number that looks right), the newer side
-  refuses that one request with `payload_too_large`, saying the other side
-  needs a newer NeuroMZ; everything within 32 bits works as before, and
+  refuses that one request with `payload_too_large`, saying what the other
+  side lacks by name ("the server does not have the capability
+  wide-sizes", "the client's HELLO did not say wide_sizes"; round 5c's
+  text named a version, 2.3 or later, which read wrongly against a
+  2.3.0-dev peer); everything within 32 bits works as before, and
   older peers ignore the capability and the key. Byte sizes of streams and
   files were 64-bit already and are not affected. The handshake's minor
   gates nothing (§5.4) and does not change for it.
@@ -57,8 +60,9 @@ This repository versions the protocol: its MAJOR is the protocol's number
   by its file system's limit for a file name, and a longer one is
   `invalid_name` with a message saying how long it is and how long it may
   be. A client facing a server without the capability keeps to the old
-  bounds itself, before it sends, saying the server needs NeuroMZ 2.3 or
-  later. `checkpoint_every`, `checkpoint_minutes` (100000), `sample` and
+  bounds itself, before it sends, saying what the server lacks ("the
+  server does not have the capability no-fixed-limits"; it named a
+  version). `checkpoint_every`, `checkpoint_minutes` (100000), `sample` and
   `sample_length` (4000), importance `repeats` (1000), `models.test`
   `batch` (1000000) and the server's 100000 samples of `models.predict`
   are gone too (a server of 1.2 still refuses past them with its own
@@ -71,6 +75,37 @@ This repository versions the protocol: its MAJOR is the protocol's number
   with a size past 2^31-1 is listed without that size (the whole list was
   refused). `jobs.retry` checks the job as the retry makes it, so a retry
   that fits is no longer refused for the run before it (server fixes).
+- (round 5d) More bounds of 1.2 gone with `no-fixed-limits`: a list's page
+  limit is the server's own (§7.5: 1 000 unless its admin sets a larger one,
+  never less, as clients of 1.2 ask for 1 000 in one request; the reference
+  server's `[limits] max_page`), and a job's `datasets` (10000),
+  `batches.create` `jobs` (100000), an import path's depth (4), the images
+  of an `images.missing` or `images.upload` (10 000 and 256 MiB a call), a
+  diffusion model's `count` (1024), the stop texts of a generation (16),
+  `repetition_penalty` (100), a diffusion `guidance` (100) and an image
+  model's `noise` (255) have no fixed bound (any finite value). A job keeps the newest 10 sample texts, or as many as
+  its server keeps, and a batch's announced room lasts 10 minutes, or as
+  long as its server keeps it. A server of 1.2, or a 2.3.0-dev one, still
+  refuses past the old bounds with its own message.
+- (round 5d) The C library's client keeps every text whole: `nmzp_client`'s
+  `token`, `login`, `password`, `user`, `default_project`, `client_name` and
+  `client_version` are malloc'd (`nmzp_client_program(c, name, version)`
+  sets the last two; they were 64 and 32 bytes, the user and the project
+  cut at 64), so the HELLO sends the program's name and version whole.
+  `nmzp_error`'s job id is whole too (`job_id`, read with
+  `nmzp_error_job`; it was `job[32]`) and its `retry_after_s` is an
+  `int64_t` (a `long`, 32-bit on Windows). `nmzp_recv`, `nmzp_send_some`
+  and `nmzp_read_fn` return an `int64_t` (they returned a `long`). To a
+  server without `no-fixed-limits` a password login with a user name of
+  more than 64 characters is refused before the password is sent
+  (`bad_request`, naming the capability), as a 1.2 server refuses it.
+  Kept: `name[40]` (an error's word, §11) and `host[256]` (a DNS name).
+- (round 5d) The C library's PBKDF2 and password-proof functions
+  (`nmzp_pbkdf2_sha256`, `nmzp_pw_keys`, `nmzp_pw_proof`,
+  `nmzp_pw_server_proof`, `nmzp_pw_check`) take the iterations as a
+  `uint32_t`, the u32 they are on the wire (§5.5); they were an
+  `unsigned long`. A caller that passes an `unsigned long` of a valid
+  count gets the same keys.
 
 ### Fixed
 

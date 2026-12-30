@@ -413,7 +413,7 @@ int nmzp_send_all(nmzp_socket s, const void *p, size_t n) {
     return 0;
 }
 
-long nmzp_send_some(nmzp_socket ns, const void *p, size_t n, int timeout_ms, int *heard) {
+int64_t nmzp_send_some(nmzp_socket ns, const void *p, size_t n, int timeout_ms, int *heard) {
     sys_socket s = sys(ns);
     int chunk = n > 1048576 ? 1048576 : (int)n, k;
 #if defined(_WIN32)
@@ -464,7 +464,7 @@ long nmzp_send_some(nmzp_socket ns, const void *p, size_t n, int timeout_ms, int
 #endif
 }
 
-long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms) {
+int64_t nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms) {
     int w = wait_for(sys(s), 0, timeout_ms), k;
     if (w == 0) return -2;
     if (w < 0) return -1;
@@ -475,7 +475,7 @@ long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms) {
 #endif
         break;
     }
-    return k < 0 ? -1 : (long)k;
+    return k < 0 ? -1 : (int64_t)k;
 }
 
 void nmzp_close_graceful(nmzp_socket s, int ms) {
@@ -489,7 +489,7 @@ void nmzp_close_graceful(nmzp_socket s, int ms) {
 #endif
     for (;;) { /* (what the peer still sends is thrown away until it closes, or the time is up) */
         double left = end - nmzp_clock();
-        long k;
+        int64_t k;
         if (left <= 0) break;
         k = nmzp_recv(s, buf, sizeof buf, (int)(left * 1000) + 1);
         if (k <= 0) break;

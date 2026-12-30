@@ -301,20 +301,21 @@ typedef struct nmzp_pw_key {
     unsigned char client_key[32], stored_key[32], server_key[32];
 } nmzp_pw_key;
 
-void nmzp_pbkdf2_sha256(const void *password, size_t pn, const void *salt, size_t sn, unsigned long iterations,
+void nmzp_pbkdf2_sha256(const void *password, size_t pn, const void *salt, size_t sn, uint32_t iterations,
                         unsigned char *out, size_t outn);
-void nmzp_pw_keys(const char *password, size_t pn, const unsigned char *salt, size_t sn, unsigned long iterations,
+void nmzp_pw_keys(const char *password, size_t pn, const unsigned char *salt, size_t sn, uint32_t iterations,
                   nmzp_pw_key *k);
-/* AuthMessage = "neuromz password" || Ns || Nc || u8 salt length || salt || u32 le iterations || user;
+/* (the iterations are a uint32_t since 1.3.0 of round 5d, the u32 they are on the wire: an unsigned long before)
+ * AuthMessage = "neuromz password" || Ns || Nc || u8 salt length || salt || u32 le iterations || user;
  * proof_c = ClientKey ^ HMAC(StoredKey, AuthMessage); proof_s = HMAC(ServerKey, AuthMessage) */
 void nmzp_pw_proof(const nmzp_pw_key *k, const unsigned char ns[32], const unsigned char nc[32], const unsigned char *salt,
-                   size_t sn, unsigned long iterations, const char *user, unsigned char proof[32]);
+                   size_t sn, uint32_t iterations, const char *user, unsigned char proof[32]);
 void nmzp_pw_server_proof(const unsigned char server_key[32], const unsigned char ns[32], const unsigned char nc[32],
-                          const unsigned char *salt, size_t sn, unsigned long iterations, const char *user,
+                          const unsigned char *salt, size_t sn, uint32_t iterations, const char *user,
                           unsigned char out[32]);
 /* the server's check of proof_c against StoredKey, in constant time: 1 = right */
 int nmzp_pw_check(const unsigned char stored_key[32], const unsigned char ns[32], const unsigned char nc[32],
-                  const unsigned char *salt, size_t sn, unsigned long iterations, const char *user,
+                  const unsigned char *salt, size_t sn, uint32_t iterations, const char *user,
                   const unsigned char proof[32]);
 
 /* ------------------------------------------------------------ sockets */
@@ -339,10 +340,12 @@ int nmzp_send_all(nmzp_socket s, const void *p, size_t n); /* 0 = ok, -2 = no pr
 /* Of p[0..n), what s takes now, waiting no more than timeout_ms for room: the bytes sent (> 0), 0 when none went, -1
  * an error. With heard, it waits for the peer's bytes too: *heard = 1 when some are waiting to be read (the peer
  * lives, though it takes nothing now). */
-long nmzp_send_some(nmzp_socket s, const void *p, size_t n, int timeout_ms, int *heard);
+int64_t nmzp_send_some(nmzp_socket s, const void *p, size_t n, int timeout_ms, int *heard); /* (since 1.3.0 of round 5d
+                                                    * an int64_t: it was a long, 32 bits on Windows) */
 int nmzp_socket_send_timeout(nmzp_socket s, int ms); /* SO_SNDTIMEO: sending that makes no progress for ms fails */
-/* > 0 bytes, 0 = closed by the peer, -1 = error, -2 = nothing within timeout_ms */
-long nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms);
+/* > 0 bytes, 0 = closed by the peer, -1 = error, -2 = nothing within timeout_ms (an int64_t since 1.3.0 of round 5d:
+ * it was a long, 32 bits on Windows) */
+int64_t nmzp_recv(nmzp_socket s, void *p, size_t n, int timeout_ms);
 void nmzp_close(nmzp_socket s);
 /* close after the peer has read what was sent: stop sending, discard what
  * the peer still sends (at most ms milliseconds), then close (a plain close
@@ -363,13 +366,16 @@ typedef struct nmzp_error {
     char *text;         /* the message, whole, as the server wrote it: read it with nmzp_error_message; NULL = none.
                            Since 2.3.0 it has its own memory (it was message[1024], cut to fit): start each nmzp_error
                            as {0}, and free it with nmzp_error_clear. A call that fills it frees what it had. */
-    char job[24];       /* details.job: the job the error is about ("" = none): "j" and a number, as servers make them */
-    long retry_after_s; /* details.retry_after_s (too_many_failures): 0 = not given */
+    char *job_id;       /* details.job: the job the error is about, whole (NULL = none): read it with nmzp_error_job.
+                           Since 1.3.0 of round 5d its own memory, freed with the message (it was job[24], cut to fit) */
+    int64_t retry_after_s; /* details.retry_after_s (too_many_failures): 0 = not given (a long before 1.3.0's round 5d) */
 } nmzp_error;
 
 /* e's message ("" = none) */
 const char *nmzp_error_message(const nmzp_error *e);
-/* free e's message, and make e as {0} again */
+/* the job e is about ("" = none) */
+const char *nmzp_error_job(const nmzp_error *e);
+/* free e's message and job, and make e as {0} again */
 void nmzp_error_clear(nmzp_error *e);
 /* fill e: the code, the name and the message (printf's format; an argument may be e's message), freeing what it had;
  * without memory for the message it is "out of memory" */
@@ -392,15 +398,18 @@ typedef struct nmzp_frame {
 
 typedef struct nmzp_client {
     /* set before connecting (nmzp_client_init sets defaults) */
-    char host[256];
+    char host[256];    /* a DNS name (at most 253 bytes) or an address: nmzp_parse_hostport refuses a longer one */
     int port;
-    char token[512];   /* "" = no token. A token is the server's: "nmz_" and 48 hex digits (§6) */
-    char login[65];    /* password login (§5.5): the user name; "" = none */
+    /* Since 1.3.0 of round 5d the texts a program gives are whole, in memory of their own, freed by nmzp_client_free
+     * (they were token[512], login[65], name[65], version[33], cut to fit; project[65], which nothing read, is gone) */
+    char *token;       /* "" = no token (nmzp_client_init copies it; a server may keep tokens of any form, §6) */
+    char *login;       /* password login (§5.5): the user name, of any length; "" = none (nmzp_client_login). A server
+                          without no-fixed-limits takes at most 64 characters: a longer one is refused before it is
+                          sent (bad_request) */
     char *password;    /* ... and its password, of any length (nmzp_client_login; kept for reconnecting until
                           nmzp_client_free). Since 2.3.0 a pointer (it was password[512], cut to fit) */
-    char project[65];  /* "project" for nmzp_req_* requests; "" = the user's default */
-    char name[65];     /* the client program, for the server's log: at most 64 bytes (§5.3) */
-    char version[33];  /* ... and its version, at most 32 bytes */
+    char *client_name;    /* the client program, for the server's log, whole (nmzp_client_program; "nmzp") */
+    char *client_version; /* ... and its version (NMZP_VERSION) */
     int timeout_ms;    /* connect, the handshake, and each wait for a frame (default 30000) */
     int connect_timeout_ms; /* making the TCP connection (default 10000; 0 = timeout_ms) */
     int allow_no_auth; /* accept a server without authentication though a token is set */
@@ -423,18 +432,18 @@ typedef struct nmzp_client {
     /* Since 2.3.0 the server's words are whole, in memory of their own ("" before connecting; it was fixed arrays that
      * cut them: capabilities[1024], ...), freed by nmzp_client_free. */
     char *server, *server_version, *session;
-    char user[65];
+    char *user;             /* WELCOME's "user" (whole since 1.3.0 of round 5d: it was user[65]) */
     char *permissions;      /* "read,train" */
     char *capabilities;     /* "events,generate,..." */
     char *auth_methods;     /* the greeting's: "hmac-sha256,password" */
-    char auth_used[16];     /* "hmac-sha256", "password", "none" */
-    char default_project[65]; /* WELCOME's "project" */
+    char auth_used[16];     /* "hmac-sha256", "password", "none": §6's method names (the longest is 11 bytes) */
+    char *default_project;  /* WELCOME's "project" (whole since 1.3.0 of round 5d: it was default_project[65]) */
     int heartbeat_s;        /* WELCOME's "heartbeat_s" (0: the server did not say) */
     uint32_t max_frame;     /* the limit for what we send */
     uint32_t max_frame_out; /* the limit the server keeps to */
     uint64_t max_message;     /* a larger request goes as a stream of at most this (§8.3; 0: the server takes none) */
     uint64_t max_message_out; /* ... and a larger answer comes as one of at most this (0: none) */
-    uint32_t max_inflight, idle_timeout;
+    uint64_t max_inflight, idle_timeout; /* (64-bit since 1.3.0 of round 5d: the server's numbers, whole) */
     int server_auth; /* 1 = hmac-sha256, 0 = none */
     /* state */
     nmzp_socket sock;
@@ -444,7 +453,7 @@ typedef struct nmzp_client {
     /* password keys of the last login (salt, iterations), so reconnecting does not run PBKDF2 again */
     unsigned char pw_salt[NMZP_PW_SALT_MAX];
     size_t pw_salt_n;
-    unsigned long pw_iterations;
+    uint32_t pw_iterations; /* (at most NMZP_PW_MAX_ITERATIONS; an unsigned long before 1.3.0's round 5d) */
     nmzp_pw_key pw_key;
     double last_rx, last_ping; /* when the last bytes arrived, the last PING went (the heartbeat's clock) */
     /* Since 1.3.0: sizes of data past 2^31-1 (PROTOCOL §4.5, capability wide-sizes) */
@@ -455,13 +464,16 @@ typedef struct nmzp_client {
 } nmzp_client;
 
 void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *token);
-/* password login instead of a token (§5.5): copies both; "" clears */
+/* password login instead of a token (§5.5): copies both, whole; "" clears */
 void nmzp_client_login(nmzp_client *c, const char *user, const char *password);
+/* the program's name and version for HELLO (§5.3), copied whole (NULL: as it was). Since 1.3.0 of round 5d */
+void nmzp_client_program(nmzp_client *c, const char *name, const char *version);
 /* 1 = the greeting (or server.capabilities) named this capability */
 int nmzp_client_has(const nmzp_client *c, const char *capability);
 /* A size of data (what: its name in the message, e.g. "a dimension") for a request (PROTOCOL §4.5): 1 = it may go to
  * this server (it is at most NMZP_NARROW_MAX, or the server has wide-sizes); 0 = it may not, and e (if given) and
- * c->err say so: payload_too_large, the server needs a newer NeuroMZ. Since 1.3.0 */
+ * c->err say so: payload_too_large, the server does not have the capability wide-sizes (since 1.3.0 of round 5d: it
+ * said the server needs a newer NeuroMZ, a version). Since 1.3.0 */
 int nmzp_client_size_fits(nmzp_client *c, const char *what, long long v, nmzp_error *e);
 /* connect and do the handshake: 0 = ok; -1 = failed (c->err; e, if given, gets the server's ERROR) */
 int nmzp_client_connect(nmzp_client *c, nmzp_error *e);
@@ -487,9 +499,9 @@ void nmzp_frame_free(nmzp_frame *f);
  * reconnects. Frames of other requests that arrive meanwhile are dropped. */
 int nmzp_call(nmzp_client *c, const nmzp_buf *req, nmzp_val **out, nmzp_error *e);
 /* an upload (§8.1): req gets "size"; the bytes come from read(user, buf,
- * max) (> 0 bytes, 0 at the end, < 0 to give up). max is at most 256 KiB (a DATA frame's chunk), so the long it
- * returns holds it on every platform; size is any up to 2^63-1 */
-typedef long (*nmzp_read_fn)(void *user, void *buf, size_t max);
+ * max) (> 0 bytes, 0 at the end, < 0 to give up); size is any up to 2^63-1. (An int64_t since 1.3.0 of round 5d: it
+ * was a long, 32 bits on Windows) */
+typedef int64_t (*nmzp_read_fn)(void *user, void *buf, size_t max);
 int nmzp_call_upload(nmzp_client *c, const nmzp_buf *req, uint64_t size, nmzp_read_fn read, void *user, nmzp_val **out,
                      nmzp_error *e);
 int nmzp_call_upload_mem(nmzp_client *c, const nmzp_buf *req, const void *data, size_t n, nmzp_val **out, nmzp_error *e);

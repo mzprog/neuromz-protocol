@@ -194,7 +194,7 @@ static int raw_frame(raw *r, nmzp_frame_head *h, nmzp_buf *payload, int ms) {
         size_t used;
         int code, k = nmzp_frame_next(r->rx.data ? r->rx.data : "", r->rx.len, 0x7fffffffu, h, &p, &used, &code);
         char tmp[65536];
-        long got;
+        int64_t got;
         if (k == 1) {
             nmzp_buf_clear(payload);
             nmzp_buf_add(payload, p, h->length);
@@ -328,7 +328,7 @@ static int alive(void) {
     reply rp;
     int ok;
     nmzp_client_init(&c, g_host, g_port, g_token);
-    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    nmzp_client_program(&c, "nmz-conformance", NULL);
     c.allow_no_auth = 1;
     req_begin(&r, "health");
     ok = call_on(&c, &r, &rp) == 0 && nmzp_get_str(rp.v, "status");
@@ -388,7 +388,7 @@ static void t_handshake(void) {
     nmzp_client c;
     OWN_ERROR nmzp_error e = {0};
     nmzp_client_init(&c, g_host, g_port, g_token);
-    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    nmzp_client_program(&c, "nmz-conformance", NULL);
     c.allow_no_auth = 1;
     EXPECT(nmzp_client_connect(&c, &e) == 0, "the handshake: %s", c.err);
     EXPECT(c.major == NMZP_PROTOCOL_MAJOR && c.user[0] && c.permissions[0] && c.max_inflight >= 1,
@@ -470,7 +470,7 @@ static void t_magic_version(void) {
 /* an open connection, through the client's handshake, for raw frames */
 static int session(nmzp_client *c) {
     nmzp_client_init(c, g_host, g_port, g_token);
-    snprintf(c->name, sizeof c->name, "nmz-conformance");
+    nmzp_client_program(c, "nmz-conformance", NULL);
     c->allow_no_auth = 1;
     c->ping_ms = 0; /* raw frames: no heartbeat of the client's own (the idle timeout is checked) */
     if (nmzp_client_connect(c, NULL)) return failf("connect: %s", c->err);
@@ -679,12 +679,12 @@ static void t_inflight_abort(void) {
     nmzp_client c;
     uint32_t i, n;
     if (!session(&c)) return;
-    n = c.max_inflight;
-    if (n > 64) {
+    if (c.max_inflight > 64) { /* (checked before it is narrowed: max_inflight is a uint64_t since round 5d) */
         skip();
         nmzp_client_free(&c);
         return;
     }
+    n = (uint32_t)c.max_inflight;
     for (i = 0; i < n; i++) open_upload(&c, 100 + i, nm("open"), 10);
     nmzp_client_send(&c, NMZP_REQUEST, 0, 999, "\x81\xa2op\xa6health", 11);
     EXPECT(expect_error_on(&c, 999, "too_many_requests", 0), "one request over max_inflight (%lu): %s", (unsigned long)n,
@@ -2663,7 +2663,7 @@ static void t_wide_sizes(void) {
     EXPECT(listed, "server.capabilities does not list wide-sizes, which the greeting names");
     for (k = 0; k < 2; k++) { /* HELLO without wide_sizes (an older client), then with it */
         nmzp_client_init(&c, g_host, g_port, g_token);
-        snprintf(c.name, sizeof c.name, "nmz-conformance");
+        nmzp_client_program(&c, "nmz-conformance", NULL);
         c.allow_no_auth = 1;
         c.wide_sizes_in = k;
         if (nmzp_client_connect(&c, NULL)) {
@@ -2765,7 +2765,7 @@ static void t_large_messages(void) {
     reply_free(&rp);
     /* an answer larger than the client's frames: 20000 samples' outputs and predictions to a 64 KiB frame */
     nmzp_client_init(&c, g_host, g_port, g_token);
-    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    nmzp_client_program(&c, "nmz-conformance", NULL);
     c.allow_no_auth = 1;
     c.max_frame_in = 65536;
     EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
@@ -2779,7 +2779,7 @@ static void t_large_messages(void) {
     EXPECT(xor_right(&rp, 20000), "models.predict answered as a stream: not XOR's answers");
     reply_free(&rp);
     nmzp_client_init(&c, g_host, g_port, g_token); /* the same to a client that takes no answer as a stream */
-    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    nmzp_client_program(&c, "nmz-conformance", NULL);
     c.allow_no_auth = 1;
     c.max_frame_in = 65536;
     c.max_message_in = 0;
@@ -3403,7 +3403,7 @@ static void t_permissions(void) {
         return;
     }
     nmzp_client_init(&c, g_host, g_port, g_rtoken);
-    snprintf(c.name, sizeof c.name, "nmz-conformance");
+    nmzp_client_program(&c, "nmz-conformance", NULL);
     req_begin(&r, "models.list");
     EXPECT(call_on(&c, &r, &rp) == 0, "read token: models.list %s", nmzp_error_message(&rp.e));
     reply_free(&rp);
@@ -4021,7 +4021,8 @@ static void t_batches_errors(void) {
     nmzp_mw_kstr(&r.w, "id", "j999999999");
     call(&r, &rp);
     EXPECT(is_error(&rp, "not_found"), "an unknown job: %s", WHY);
-    EXPECT(!strcmp(rp.e.job, "j999999999"), "the error names the job in details.job (got '%s')", rp.e.job);
+    EXPECT(!strcmp(nmzp_error_job(&rp.e), "j999999999"), "the error names the job in details.job (got '%s')",
+           nmzp_error_job(&rp.e));
     reply_free(&rp);
     if (!has_cap("batches")) {
         skip();
@@ -4089,7 +4090,7 @@ int main(int argc, char **argv) {
         snprintf(g_prefix, sizeof g_prefix, "cf%s", hex);
     }
     nmzp_client_init(&g_c, g_host, g_port, g_token);
-    snprintf(g_c.name, sizeof g_c.name, "nmz-conformance");
+    nmzp_client_program(&g_c, "nmz-conformance", NULL);
     g_c.timeout_ms = 120000;
     g_c.allow_no_auth = 1;
     printf("# NeuroMZ protocol %s conformance: %s:%d (names %s-*)\n", NMZP_PROTOCOL, g_host, g_port, g_prefix);

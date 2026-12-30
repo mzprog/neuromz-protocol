@@ -977,7 +977,8 @@ static void test_wide_client(void) {
         CHECK(nmzp_client_size_fits(&c, "an index", -NMZP_NARROW_MAX - 1, &e) == 1);
         CHECK(nmzp_client_size_fits(&c, "a dimension", 2147483648LL, &e) == 0 && e.code == NMZP_E_PAYLOAD_TOO_LARGE &&
               !strcmp(e.name, "payload_too_large") && strstr(nmzp_error_message(&e), "a dimension of 2147483648") &&
-              strstr(nmzp_error_message(&e), "fake-wide 0") && strstr(nmzp_error_message(&e), "newer NeuroMZ") &&
+              strstr(nmzp_error_message(&e), "fake-wide 0") && strstr(nmzp_error_message(&e), "the server does not have the capability wide-sizes") &&
+              !strstr(nmzp_error_message(&e), "newer NeuroMZ") && /* (round 5d: the capability, not a version) */
               strstr(c.err, "2147483648"));
         CHECK(nmzp_client_size_fits(&c, "rows", 4294967297LL, NULL) == 0 && strstr(c.err, "rows of 4294967297"));
         CHECK(nmzp_client_size_fits(&c, "an offset", -2147483649LL, &e) == 0);

@@ -64,6 +64,15 @@ Contents:
   (a version's label at most 24, `MODEL@LABEL` at most 64), at most 4 tags
   of up to 24 characters, 1–64 validation datasets and 1–16 files in an
   import; such a server refuses more (`invalid_name` or `bad_request`).
+  Its message names what the server lacks, not a version (a 2.3.0-dev
+  server may lack it too): "the server does not have the capability
+  no-fixed-limits". The other bounds of 1.2 that 1.3 drops are noted where
+  they are described ("1.2: at most …": a list's page, a job's datasets, a
+  batch's announced jobs, an import's depth, the images of a call, a
+  diffusion model's images, a generation's stop texts). A client does not
+  keep to those itself: a server that has them (1.2, or a 2.3.0-dev server)
+  refuses past them with its own message, which the client shows as the
+  server wrote it.
 * **Times** are `int` seconds since 1970-01-01 00:00 UTC; sizes are bytes;
   durations are seconds (`float` unless said otherwise). A number that is
   not finite (a NaN loss) is sent as `nil`.
@@ -280,9 +289,11 @@ whether it reads them whole (capability `wide-sizes`):
   `wide-sizes`, a server not to a client whose HELLO had no
   `wide_sizes`. The newer side refuses that one request instead, with
   `payload_too_large` (§11), whose message says which size is too large
-  and that the other side needs a newer NeuroMZ (2.3 or later): a client
-  before it sends the request (the server never sees it), a server as the
-  request's ERROR (a stream or a subscription that would carry one ends
+  and what the other side lacks, by name, not by a version (a 2.3.0-dev
+  program may lack it too): "the server does not have the capability
+  wide-sizes" from a client, "the client's HELLO did not say wide_sizes"
+  from a server. A client refuses before it sends the request (the server
+  never sees it), a server as the request's ERROR (a stream or a subscription that would carry one ends
   with it). The connection stays open, and everything within 32 bits works
   as before. One answer is not refused whole: `jobs.list` (1.3) lists every
   job, and a job with such a size is listed without it (the keys left out,
@@ -673,12 +684,20 @@ C: {"op": "jobs.list", "limit": 1000, "cursor": "j2417"}
 S: {"items": [...], "next": "j1417", "total": 3416}
 ```
 
-`limit` (int, 1–1 000) is the most items in the answer (default: 1 000 for
-models and datasets, 100 for the others); `cursor` (str) is the previous
+`limit` (int, 1 to the server's page limit) is the most items in the
+answer (default: 1 000 for models and datasets, 100 for the others);
+`cursor` (str) is the previous
 answer's `next`; `next` is nil on the last page; `total`, where given,
-counts every item that matches. A cursor is opaque to the client. A page
-of 1 000 short objects stays far below a payload's 262 144 values (§4.2),
-so a list can always be read, however long it grows. (`tokens.list`
+counts every item that matches. A cursor is opaque to the client. A
+larger `limit` is `bad_request` saying the limit ("limit is 1 to
+1000"). The page limit is 1 000 unless the server's admin sets a larger
+one (capability `no-fixed-limits`, 1.3: the reference server's
+`[limits] max_page`; 1.2: always 1 000). It is never less than 1 000:
+every client of 1.2 may ask for 1 000 items in one request, and some read
+one page only. A page of 1 000 short objects
+stays far below a payload's 262 144 values (§4.2), so a list can always
+be read, however long it grows; a much larger page of large objects
+may not be. (`tokens.list`
 answers with every token of the user in one page, `next` nil: a user has
 few.)
 
@@ -1146,7 +1165,9 @@ after each epoch (a plan's stage: at its
 end) the model continues `sample` (temperature and end as the model's
 generation settings, seed 1), and the text is sent as a `sample` event
 `{"epoch", "text"}` and kept with the job: its object has `"sample":
-{"prime", "length", "texts": [{"epoch", "text"}]}`, the last 10.
+{"prime", "length", "texts": [{"epoch", "text"}]}`, the newest 10 (or
+as many as the server keeps: the reference server's `[jobs]
+kept_samples`, 1.3, 0 for every one; 1.2: always 10).
 `invalid_argument` when the job starts for a model that is not a text
 model.
 
@@ -1274,7 +1295,7 @@ an ONNX file's external data, `config.json`, `vocab.json`, `merges.txt`,
   the import succeeds.
 - `models.import` (`train`; `name`, `files`: 1 or more (1.2: at most 16) `{"path", "sha256",
   "size"}` with paths of letters, digits, `.`, `_` and `-` separated by
-  `/`, at most 4 deep; `import`: what to import below their folder, `.`
+  `/` (1.2: at most 4 deep); `import`: what to import below their folder, `.`
   for the folder itself, or a path such as `model.gguf` or `onnx`;
   `overwrite`?, `save`?) places the files at their paths and imports them,
   storing the result as model `name`: `{"model": model, "format",
@@ -1428,8 +1449,8 @@ client said.
 | `datasets.list` | `limit`?, `cursor`?, `sha256`? | `read` | a page (§7.5) of `[dataset]`, sorted by name; with `sha256`, those holding that file |
 | `datasets.describe` | `name` | `read` | the dataset object (§13.2) |
 | `datasets.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; a registered path is forgotten, the file stays; `conflict` while a queued or running job reads it |
-| `images.missing` | `hashes` | `train` | `{"missing": [str]}` (capability `image-text`): of these images (SHA-256, 64 lowercase hex digits; at most 10 000), those the project does not hold |
-| `images.upload` | `hashes`, `sizes`, `size` + stream (§8.1) | `train` | `{"stored": int}` (capability `image-text`): the stream is the images' PNG files one after another, `sizes` their bytes (one per hash; at most 10 000 files and 256 MiB a call); each is checked against its hash (`integrity_error` otherwise) and kept in the project |
+| `images.missing` | `hashes` | `train` | `{"missing": [str]}` (capability `image-text`): of these images (SHA-256, 64 lowercase hex digits, any number; 1.2: at most 10 000), those the project does not hold |
+| `images.upload` | `hashes`, `sizes`, `size` + stream (§8.1) | `train` | `{"stored": int}` (capability `image-text`): the stream is the images' PNG files one after another, `sizes` their bytes (one per hash; any number and size, each image held in memory in turn (`out_of_memory` for one larger than the memory available); 1.2: at most 10 000 files and 256 MiB a call); each is checked against its hash (`integrity_error` otherwise) and kept in the project |
 
 `format`: `"csv"` (numbers, the first columns inputs, the rest targets; a
 text last column is a class label), `"nmzd"` (the binary table of §13.8:
@@ -1458,7 +1479,7 @@ loss `l1` or `mse`; its `models.describe` has `"image": [C, H, W]`, its input, a
 `"image_output": [C, H, W]`) reads a `"csv"` with an `image` column, named
 and uploaded as above (other columns ignored): each image is the input and
 the target. The requests that read its data (`jobs.train`, with its
-validation, and `models.test`) need `noise` (float, 0 < sigma <= 255): every
+validation, and `models.test`) need `noise` (float, 0 < sigma, any finite value; 1.2: at most 255): every
 time an image is read it gets new Gaussian noise of that sigma on the 0..255
 scale, clipped, as the input; the clean image is the target; `noise_seed`
 (int >= 0, default 0) chooses the draws (a validation dataset draws from its
@@ -1589,7 +1610,7 @@ failed); `jobs.cancel` cancels it and them. A job being cancelled, or with
 no such jobs after it, fails as before.
 
 **`jobs.train`**: `model`, `dataset` (str, required) **or** `datasets`
-(array of 1–10000 dataset names, capability `train-datasets`: one run
+(array of 1 or more dataset names (1.2: at most 10000), capability `train-datasets`: one run
 over all of them; both together are `bad_request`); `validation` (str: a
 dataset used as the validation set, like `--val-file`) **or** `validations`
 (array of 1 or more dataset names (1.2: at most 64), capability `train-validations`: each
@@ -1813,9 +1834,9 @@ gives as a PNG file (8-bit grey or RGB), `{"kind": "image", "image": bin,
 "device": str}`; `seed` is accepted and has no effect. A diffusion model
 (capability `diffusion`, 1.2.0) takes `prime` (the text the images show;
 none: no text), `steps` (int 1..its timesteps, default 50), `guidance`
-(float 0..100, default 3; 1: the text's pass alone), `seed` (int >= 0,
-default 1: the same seed, the same images) and `count` (int 1..1024 and at most
-the server's limit, default 1; image i of a seed is the same for every count) and returns `{"kind":
+(float 0 or more, any finite value (1.2: at most 100), default 3; 1: the text's pass alone), `seed` (int >= 0,
+default 1: the same seed, the same images) and `count` (int 1 or more and at most
+the server's limit (1.2: also at most 1024), default 1; image i of a seed is the same for every count) and returns `{"kind":
 "images", "images": [bin, ...], "seed": int, "device": str}`, each a PNG
 file. Line-per-item models
 (names) return distinct items:
@@ -1832,9 +1853,10 @@ running-text models return passages (one per seed `seed`, `seed+1`, …):
 
 With capability `generate-2` a model with a BPE tokenizer (GPT-2)
 generates too (running text, `length` in tokens), and the request may add
-`top_p` (float, 0..1: nucleus sampling), `stop` (a str, or a list of at
-most 16: the text ends before the first of them, which is not included),
-`repetition_penalty` (float, 1..100) and `end` (a str, below).
+`top_p` (float, 0..1: nucleus sampling), `stop` (a str, or a list of any
+number (1.2: at most 16): the text ends before the first of them, which
+is not included),
+`repetition_penalty` (float, 1 or more, any finite value; 1.2: at most 100) and `end` (a str, below).
 
 With capability `generate-settings` a text model stores its own
 `length`, `temperature` and `end` (`models.create`, `models.set`), and a
@@ -2149,7 +2171,7 @@ progress.
 
 | op | arguments | permission | result |
 |---|---|---|---|
-| `batches.create` | `label`?, `jobs`? | `train` | `{"batch": batch}` (§13.5). `jobs` (int 1–100000, capability `hold-limits`): the number of jobs about to be submitted to it; `queue_full` (naming how many fit) when they cannot all be queued or held now, and the batch is not made; else its object has `expected` and room to hold them is kept for 10 minutes |
+| `batches.create` | `label`?, `jobs`? | `train` | `{"batch": batch}` (§13.5). `jobs` (int 1 or more (1.2: at most 100000), capability `hold-limits`): the number of jobs about to be submitted to it; `queue_full` (naming how many fit) when they cannot all be queued or held now, and the batch is not made; else its object has `expected` and room to hold them is kept for 10 minutes (or as long as the server keeps it: the reference server's `[jobs] batch_reserve_s`, 1.3) |
 | `batches.list` | `limit`?, `cursor`? | `read` | a page of `[batch]`, newest first |
 | `batches.status` | `id` | `read` | the batch |
 | `batches.cancel` | `id` | `train` | the batch: its queued and running jobs (one's own, or every one for the project's owner) are cancelled |
@@ -2395,7 +2417,8 @@ until `jobs.delete` or `jobs.prune` (`keep_finished_hours` 0).
 * A size of data past 2³¹ − 1 (a dimension, a count of rows or elements,
   an index) goes only between peers that both read them whole
   (`wide-sizes`, HELLO's `wide_sizes`, §4.5); otherwise that request is
-  `payload_too_large`, saying that the other side needs a newer NeuroMZ.
+  `payload_too_large`, saying what the other side lacks (`wide-sizes`, or
+  the HELLO's `wide_sizes`).
 * The storage quota is the only limit on what is stored (§12.9
   `quota_mb`, a user's and a project's): an upload (its `size`, or what a
   resumed one still sends) that does not fit is `quota_exceeded` before
@@ -2503,7 +2526,7 @@ name optional parts; in protocol 1 so far:
 | `checkpoint-batches` | `jobs.train` `checkpoint_batches`; a checkpoint holds its job's place, and a resume from it is exact (§12.4) (1.3.0) |
 | `plan-pause-failed` | a training job that fails while training jobs of its model wait after it is paused with its reason, not failed (§12.4) (1.3.0) |
 | `wide-sizes` | sizes of data past 2³¹ − 1 (dimensions, counts of rows, elements or parameters, indexes) read whole, and sent whole to a client whose HELLO says `wide_sizes`; without both, such a size is `payload_too_large` (§4.5, §5.2) (1.3.0) |
-| `no-fixed-limits` | names, tags, a HELLO's `client` and `version` of any length; any number of tags, validation datasets (`validations`) and an import's files; a name that becomes a file name bounded by the server's file system, `invalid_name` with a message saying so; without it a client keeps to 1.2's bounds itself (§1) (1.3.0) |
+| `no-fixed-limits` | names, tags, a HELLO's `client` and `version` of any length; any number of tags, validation datasets (`validations`) and an import's files (and since round 5d of 1.3.0: of datasets, of a batch's announced jobs, of images a call, an import of any depth, a list's page limit the server's own, §7.5); a name that becomes a file name bounded by the server's file system, `invalid_name` with a message saying so; without it a client keeps to 1.2's bounds itself (§1) (1.3.0) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |
