@@ -1877,6 +1877,159 @@ static void t_train_validations(void) {
     reply_free(&rp);
 }
 
+/* capability no-fixed-limits (1.3): tags, validation datasets, an import's files and names of any number and length;
+ * a name that becomes a file name on the server is bounded by its file system's limit, refused as invalid_name with
+ * a message that says so (an older server took 4 tags of 24 characters, 1-64 validations, 16 files, names of 64) */
+static void t_no_fixed_limits(void) {
+    req r;
+    reply rp;
+    char jid[32] = "", got[32] = "", as[101], *tags = NULL, longname[301], ver[256];
+    const nmzp_val *v;
+    int k;
+    if (!nmzp_client_has(&g_c, "no-fixed-limits")) return;
+    /* 100 tags of 300 characters, and an "as" of 100 */
+    if (!(tags = malloc(100 * 301))) {
+        failf("out of memory");
+        return;
+    }
+    for (k = 0; k < 100; k++) {
+        char *t = tags + k * 301;
+        int n = snprintf(t, 301, "%s-%03d-", nm("t"), k);
+        memset(t + n, 'a', (size_t)(300 - n));
+        t[300] = '\0';
+    }
+    memset(as, 'v', 100);
+    as[100] = '\0';
+    snprintf(ver, sizeof ver, "%s@%s", nm("xor"), as);
+    req_begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", nm("xor"));
+    nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+    if (nmzp_client_has(&g_c, "model-versions")) nmzp_mw_kstr(&r.w, "as", as);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_end_map(&r.w);
+    nmzp_mw_key(&r.w, "tags");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; k < 100; k++) nmzp_mw_str(&r.w, tags + k * 301);
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "jobs.train with 100 tags of 300 characters and an \"as\" of 100: %s",
+           nmzp_error_message(&rp.e));
+    if (rp.v && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+    v = rp.v ? nmzp_get(rp.v, "tags") : NULL;
+    EXPECT(v && v->n == 100 && nmzp_str(v->items[99]) && !strcmp(nmzp_str(v->items[99]), tags + 99 * 301),
+           "the job's object has the 100 tags whole (%d)", v ? (int)v->n : -1);
+    reply_free(&rp);
+    if (jid[0]) {
+        wait_state(jid, "succeeded", 120, got, sizeof got);
+        EXPECT(!strcmp(got, "succeeded"), "the job with 100 tags: %s", got);
+        req_begin(&r, "jobs.list");
+        nmzp_mw_kstr(&r.w, "tag", tags + 99 * 301);
+        EXPECT(call(&r, &rp) == 0 && (v = nmzp_get(rp.v, "items")) != NULL && v->n == 1,
+               "jobs.list by a tag of 300 characters lists the job: %s", rp.status ? nmzp_error_message(&rp.e) : "not 1");
+        reply_free(&rp);
+        if (nmzp_client_has(&g_c, "model-versions")) {
+            EXPECT(simple("models.describe", "name", ver, &rp) == 0, "the version %s: %s", as, nmzp_error_message(&rp.e));
+            reply_free(&rp);
+            if (nmzp_client_has(&g_c, "model-delete")) simple("models.delete", "name", ver, &rp), reply_free(&rp);
+        }
+    }
+    free(tags);
+    /* 200 validation datasets */
+    if (nmzp_client_has(&g_c, "train-validations")) {
+        jid[0] = '\0';
+        req_begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", nm("xor"));
+        nmzp_mw_kstr(&r.w, "dataset", nm("xor"));
+        nmzp_mw_key(&r.w, "validations");
+        nmzp_mw_arr(&r.w);
+        for (k = 0; k < 200; k++) nmzp_mw_str(&r.w, nm("xor"));
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 1);
+        nmzp_mw_end_map(&r.w);
+        EXPECT(call(&r, &rp) == 0, "jobs.train with 200 validation datasets: %s", nmzp_error_message(&rp.e));
+        if (rp.v && nmzp_get_str(rp.v, "id")) snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id"));
+        v = rp.v ? nmzp_get(rp.v, "validations") : NULL;
+        EXPECT(v && v->n == 200, "the job's object: validations (%d of 200)", v ? (int)v->n : -1);
+        reply_free(&rp);
+        if (jid[0]) {
+            wait_state(jid, "succeeded", 120, got, sizeof got);
+            EXPECT(!strcmp(got, "succeeded"), "the job with 200 validation datasets: %s", got);
+        }
+    }
+    /* a model's name of 200 characters; one of 300, longer than a file name takes, refused with the reason */
+    memset(longname, 'm', 300);
+    longname[300] = '\0';
+    k = snprintf(longname, sizeof longname, "%s-", nm("long"));
+    longname[k] = 'm';
+    longname[200] = '\0';
+    req_begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", longname);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    EXPECT(call(&r, &rp) == 0, "models.create with a name of 200 characters: %s", nmzp_error_message(&rp.e));
+    reply_free(&rp);
+    EXPECT(simple("models.describe", "name", longname, &rp) == 0 && nmzp_get_str(rp.v, "name") &&
+               !strcmp(nmzp_get_str(rp.v, "name"), longname),
+           "models.describe of the name of 200: %s", rp.status ? nmzp_error_message(&rp.e) : "another name");
+    reply_free(&rp);
+    if (nmzp_client_has(&g_c, "model-delete")) {
+        EXPECT(simple("models.delete", "name", longname, &rp) == 0, "models.delete of the name of 200: %s",
+               nmzp_error_message(&rp.e));
+        reply_free(&rp);
+    }
+    memset(longname + 200, 'm', 100);
+    longname[300] = '\0';
+    req_begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", longname);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_name") && strstr(nmzp_error_message(&rp.e), "300 characters") &&
+               strstr(nmzp_error_message(&rp.e), "file system"),
+           "a model's name of 300 characters: %s", WHY);
+    reply_free(&rp);
+    EXPECT(upload_on(&g_c, "datasets.upload", longname, "csv", "a,y\n1,0\n", 8, NULL, 1, &rp) == 1 &&
+               is_error(&rp, "invalid_name") && strstr(nmzp_error_message(&rp.e), "file system"),
+           "a dataset's name of 300 characters: %s", WHY);
+    reply_free(&rp);
+    /* an import of 40 files (the one file of t_import's, at 40 paths): past the count, the library's message */
+    if (nmzp_client_has(&g_c, "model-import")) {
+        static const char cfg[] = "{\"model_type\": \"gpt2\"}\n";
+        char sha[65];
+        nmzp_sha256_hex(cfg, sizeof cfg - 1, sha);
+        req_begin(&r, "models.import");
+        nmzp_mw_kstr(&r.w, "name", nm("imp"));
+        nmzp_mw_kstr(&r.w, "import", ".");
+        nmzp_mw_key(&r.w, "files");
+        nmzp_mw_arr(&r.w);
+        for (k = 0; k < 40; k++) {
+            char p[32];
+            if (k) snprintf(p, sizeof p, "extra/f%02d.json", k);
+            else snprintf(p, sizeof p, "config.json");
+            nmzp_mw_map(&r.w);
+            nmzp_mw_kstr(&r.w, "path", p);
+            nmzp_mw_kstr(&r.w, "sha256", sha);
+            nmzp_mw_kint(&r.w, "size", (long long)(sizeof cfg - 1));
+            nmzp_mw_end_map(&r.w);
+        }
+        nmzp_mw_end_arr(&r.w);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument") && strstr(nmzp_error_message(&rp.e), "weights"),
+               "models.import of 40 files: taken, then the library's \"no weights\": %s", WHY);
+        reply_free(&rp);
+    }
+}
+
 static void t_hold_limits(void) {
     req r;
     reply rp;
@@ -3980,6 +4133,7 @@ int main(int argc, char **argv) {
     run("requests and answers larger than a frame, as streams", t_large_messages);
     run("sizes past 2^31-1 (wide-sizes)", t_wide_sizes);
     run("imports", t_import);
+    run("no fixed limits: tags, validations, an import's files, names", t_no_fixed_limits);
     run("queue: pause, resume, move", t_job_queue);
     run("metrics: checkpoints, history", t_job_metrics);
     run("storage", t_storage);

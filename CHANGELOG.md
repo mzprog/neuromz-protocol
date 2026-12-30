@@ -49,6 +49,28 @@ This repository versions the protocol: its MAJOR is the protocol's number
   `server.capabilities`, a HELLO with and without the key, and a shape
   past 2^31 and past 2^32 refused as the shape it is, not cut to [1, 2].
 - `models.parameters` and `models.survival` (§4.5): 64-bit sizes and `"wide": true` only when one does not fit 32 bits.
+- `no-fixed-limits` (§1, round 5c): names, tags and a HELLO's `client` and
+  `version` have no fixed length, and tags, validation datasets and an
+  import's files no fixed number (they were names of 1-64 characters, a
+  version's label of 24, 4 tags of 24, 1-64 validations, 1-16 files, 64
+  and 32 bytes). A name that becomes a file name on the server is bounded
+  by its file system's limit for a file name, and a longer one is
+  `invalid_name` with a message saying how long it is and how long it may
+  be. A client facing a server without the capability keeps to the old
+  bounds itself, before it sends, saying the server needs NeuroMZ 2.3 or
+  later. `checkpoint_every`, `checkpoint_minutes` (100000), `sample` and
+  `sample_length` (4000), importance `repeats` (1000), `models.test`
+  `batch` (1000000) and the server's 100000 samples of `models.predict`
+  are gone too (a server of 1.2 still refuses past them with its own
+  message). `nmzp_name_valid` checks a name of any length (it refused one
+  past 64 characters). nmz-conformance checks a server that announces it:
+  100 tags of 300 characters and an `as` of 100, 200 validation datasets,
+  an import of 40 files, a model's name of 200 characters, and one of 300
+  refused as longer than a file name takes.
+- §4.5: `jobs.list` to a client without `wide_sizes` lists every job; one
+  with a size past 2^31-1 is listed without that size (the whole list was
+  refused). `jobs.retry` checks the job as the retry makes it, so a retry
+  that fits is no longer refused for the run before it (server fixes).
 
 ### Fixed
 
@@ -80,8 +102,9 @@ This repository versions the protocol: its MAJOR is the protocol's number
   closes or the time is up (not at most 8 MiB), and the conformance
   tool keeps a test's whole reason, takes a password and a cursor of any
   length.
-- Kept, as the format: the handshake's 64 KiB, the names of 1..64 bytes,
-  the HELLO's client name (64 bytes) and version (32), the error's code
+- Kept, as the format: the handshake's 64 KiB, the names of 1..64 bytes
+  (until 5c's `no-fixed-limits`), the HELLO's client name (64 bytes) and
+  version (32) in `nmzp_client`, the error's code
   word (`name`, §11's words), a job id, the host (a DNS name), the token
   (`nmz_` and 48 hex digits), `NMZP_MAX_VALUES`/the depth of a payload,
   and a list's page of 1..1000.

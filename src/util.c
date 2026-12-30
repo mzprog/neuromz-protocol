@@ -310,7 +310,7 @@ int nmzp_name_valid(const char *name) {
     char low[8];
     if (!name) return 0;
     n = strlen(name);
-    if (n < 1 || n > 64) return 0;
+    if (n < 1) return 0; /* (1.3: of any length; it was at most 64) */
     if (!((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= '0' && name[0] <= '9')))
         return 0;
     if (name[n - 1] == '.') return 0;

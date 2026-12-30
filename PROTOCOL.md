@@ -46,11 +46,24 @@ Contents:
   `{"key": type}` is a MessagePack map; `str`, `int`, `float`, `bool`,
   `bin`, `nil`, `array`, `map` are the types of §4; `float` fields accept
   an `int` too (§4.3).
-* **Names** of models and datasets: 1–64 characters `A-Z a-z 0-9 . _ -`,
+* **Names** of models and datasets: 1 or more characters `A-Z a-z 0-9 . _ -`,
   starting with a letter or digit, not ending in `.`, and not a Windows
   device name (`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`,
   in any case, alone or before a dot). Names are case-sensitive. Anything
   else is the error `invalid_name`: names become file names on the server.
+  A name has no fixed length (1.3, capability `no-fixed-limits`; it was at
+  most 64 characters): a name that becomes a file name on the server (a
+  model, a dataset, a version's `MODEL@LABEL`, a project, a user) is
+  bounded by its file system's limit for a file name, less what the server
+  adds to it (a model's longest file is `NAME@checkpoint.meta.json`), and a
+  longer one is `invalid_name` with a message saying how long it is and how
+  long it may be there. Tags, a HELLO's `client` and `version`, and the
+  number of tags, validation datasets and an import's files have no fixed
+  bound either. A client facing a server without `no-fixed-limits` keeps to
+  the bounds of 1.2 itself before it sends: names of at most 64 characters
+  (a version's label at most 24, `MODEL@LABEL` at most 64), at most 4 tags
+  of up to 24 characters, 1–64 validation datasets and 1–16 files in an
+  import; such a server refuses more (`invalid_name` or `bad_request`).
 * **Times** are `int` seconds since 1970-01-01 00:00 UTC; sizes are bytes;
   durations are seconds (`float` unless said otherwise). A number that is
   not finite (a NaN loss) is sent as `nil`.
@@ -271,7 +284,11 @@ whether it reads them whole (capability `wide-sizes`):
   before it sends the request (the server never sees it), a server as the
   request's ERROR (a stream or a subscription that would carry one ends
   with it). The connection stays open, and everything within 32 bits works
-  as before.
+  as before. One answer is not refused whole: `jobs.list` (1.3) lists every
+  job, and a job with such a size is listed without it (the keys left out,
+  as a job without them; a stored result or partial result holding one
+  left out whole), its other keys as they are. `jobs.retry` checks the job
+  as the retry makes it (from the start), not as it was.
 * Byte sizes of streams and files — an upload's or a download's `size`
   and `offset`, `request_size`, `response_size`, END's `size`,
   `max_message` (§8) — and times are not sizes of data in this sense:
@@ -331,8 +348,8 @@ client will speak), then a map:
 
 | key | type | |
 |---|---|---|
-| `"client"` | str | the client program (`"neuromz-cli"`), at most 64 bytes |
-| `"version"` | str | its version, at most 32 bytes |
+| `"client"` | str | the client program (`"neuromz-cli"`); any length (1.3; at most 64 bytes before: an older server cuts a longer one in its log) |
+| `"version"` | str | its version; any length (1.3; at most 32 bytes before) |
 | `"auth"` | str | `"hmac-sha256"`, `"password"` or `"none"` |
 | `"key_id"` | bin (8) | with `hmac-sha256`: which token (§6.1) |
 | `"nonce"` | bin (32) | with `hmac-sha256` or `password`: 32 random bytes of the client's |
@@ -1077,19 +1094,19 @@ comes from.
 | `models.reinit` | `name`, `seed`? (int ≥ 0; without it a random one, returned) | `train` (its owner, the project's owner) or `admin` | `{"model": model, "seed": int}`: new random weights, the steps and the optimizer state reset: a **new version** |
 
 **Checkpoints** (capability `job-metrics`): `jobs.train` takes
-`checkpoint_every` (int 0..100000, epochs; default the server's setting,
+`checkpoint_every` (int 0 or more, epochs; 1.2: at most 100000; default the server's setting,
 0 = none): every that many epochs the model as it is then is saved as
 the read-only version `MODEL@checkpoint`, replacing the one before,
 and the job's object has `"checkpoint": {"model": "MODEL@checkpoint",
 "epoch": int}`. A checkpoint is read like any version while the job
 trains on, and stays after the job ends. With capability
 `checkpoint-minutes` (1.2.0) `jobs.train` also takes `checkpoint_minutes`
-(int 0..100000; default the server's setting `jobs.checkpoint_minutes`,
+(int 0 or more; 1.2: at most 100000; default the server's setting `jobs.checkpoint_minutes`,
 30; 0 = none): a checkpoint at least that often by the clock, also
 between an epoch's batches; then the job's `checkpoint` adds `"batch":
 int`, the batches of `epoch` it holds (0: the epoch's end), `epoch` being
 the epoch it is in. With capability `checkpoint-batches` (1.3.0)
-`jobs.train` also takes `checkpoint_batches` (int 0..1000000000; default
+`jobs.train` also takes `checkpoint_batches` (int 0 or more; default
 the server's setting `jobs.checkpoint_batches`, 0 = none): a checkpoint
 every that many mini-batches. With that capability a checkpoint inside an
 epoch is exact: the file holds its job and its place with the weights,
@@ -1123,8 +1140,9 @@ count updates. A training job's `result` has `batch_size` and
 `accumulate`.
 
 **Samples** (capability `train-sample`, 1.2.0): `jobs.train` of a text
-model takes `sample` (str, 1 to 4000 bytes) and `sample_length` (int 1 to
-4000 characters; default 200): after each epoch (a plan's stage: at its
+model takes `sample` (str, 1 or more bytes) and `sample_length` (int 1 or
+more characters; default 200; a server of 1.2 takes at most 4000 of each):
+after each epoch (a plan's stage: at its
 end) the model continues `sample` (temperature and end as the model's
 generation settings, seed 1), and the text is sent as a `sample` event
 `{"epoch", "text"}` and kept with the job: its object has `"sample":
@@ -1179,9 +1197,11 @@ copy (its `model`); the job's object has `from_model`, the model copied.
 trains (§14).
 
 **Saved versions** (capability `model-versions`): `jobs.train` takes
-`as`, a name of up to 24 characters; when the job succeeds, the trained
-model is also stored as `MODEL@AS` (the model's name, `@`, the label; 64
-characters in all), a model of its own that is **read-only**: every
+`as`, a name (1.2: of up to 24 characters, `MODEL@AS` at most 64; 1.3
+with `no-fixed-limits`: as long as `MODEL@AS` makes a model's name the
+server's file system takes, §1); when the job succeeds, the trained
+model is also stored as `MODEL@AS` (the model's name, `@`, the label),
+a model of its own that is **read-only**: every
 operation that reads a model (`models.describe`, `models.download`,
 `models.parameters`, `jobs.predict`, `jobs.test`, `jobs.importance`,
 `models.generate` …) takes `NAME@LABEL` as a model's name, and those that
@@ -1224,8 +1244,9 @@ its model, and the same name twice is `invalid_argument` too). It is all
 or nothing: `not_found` without the model; `conflict` when a model of a
 new name exists, or while a queued, held, preparing or running job of
 any type uses the model or one of its versions (the message names the
-job); `invalid_name` when a version's new name would be longer than 64
-characters. A cached copy under the old name is never served again.
+job); `invalid_name` when a version's new name would be longer than a
+model's name may be (§1; 64 characters before 1.3). A cached copy under the
+old name is never served again.
 
 `models.set`, `models.reinit` and `models.step` (§12.6) change a model:
 `conflict` while a `jobs.train` of that model is queued, held or running
@@ -1251,7 +1272,7 @@ an ONNX file's external data, `config.json`, `vocab.json`, `merges.txt`,
   file is checked whole when the last byte arrives (`integrity_error`:
   send it again from 0). Its bytes count against the quotas (§15) until
   the import succeeds.
-- `models.import` (`train`; `name`, `files`: 1 to 16 `{"path", "sha256",
+- `models.import` (`train`; `name`, `files`: 1 or more (1.2: at most 16) `{"path", "sha256",
   "size"}` with paths of letters, digits, `.`, `_` and `-` separated by
   `/`, at most 4 deep; `import`: what to import below their folder, `.`
   for the folder itself, or a path such as `model.gguf` or `onnx`;
@@ -1347,8 +1368,9 @@ and the client uses it as it is — no upload, no new `version`. Otherwise
 the capability) it uploads as before.
 
 **Tags** (capability `job-tags`): `jobs.train`, `jobs.predict` and
-`jobs.importance` take `tags`, at most 4 names of up to 24 characters
-(`bad_request` otherwise); a job's object has `tags` (an array, empty
+`jobs.importance` take `tags`, an array of names (§1's characters;
+`bad_request` otherwise), any number of any length (1.3, `no-fixed-limits`;
+before, at most 4 of up to 24 characters); a job's object has `tags` (an array, empty
 without); `jobs.list` takes `tag` and lists the jobs that have it.
 
 **A download resumes** (capability `download-resume`):
@@ -1570,7 +1592,7 @@ no such jobs after it, fails as before.
 (array of 1–10000 dataset names, capability `train-datasets`: one run
 over all of them; both together are `bad_request`); `validation` (str: a
 dataset used as the validation set, like `--val-file`) **or** `validations`
-(array of 1–64 dataset names, capability `train-validations`: each
+(array of 1 or more dataset names (1.2: at most 64), capability `train-validations`: each
 read as `validation` is, windows and all, then joined in the order given
 into one validation set; both together are `bad_request`; the job's object
 has `validations` when there are several, and `validation` is the first);
@@ -1656,7 +1678,8 @@ same `float32`.
 
 **`jobs.importance`**: `model`, `dataset` (required); `groups` (str:
 `inputs` (default), `features`, `ages[:N]` or `NAME=COLS;NAME=COLS`, the
-library's `nmz_importance_groups`); `repeats` (1–1000, default 5), `seed`,
+library's `nmz_importance_groups`); `repeats` (1 or more, default 5; 1.2:
+at most 1000), `seed`,
 `limit`, `header`, `inputs`, `targets`, `window`, `device`. Result:
 `{"samples", "repeats", "base_loss", "scale_ratio", "groups": [{"name",
 "inputs", "delta", "ci95", "weight_rms"}]}`, the groups in the order of
@@ -1737,15 +1760,15 @@ postpones that, up to the setting `max_keep_alive_minutes` (§12.9; more is
 the class names when the data has them (else nil); `targets` (`bin (f32)`
 of the same shape, or nil) the dataset sample's target. A request of N
 samples takes N × inputs × 4 bytes as `bin (f32)`, plus the map, and its
-answer N × outputs × 4 bytes, plus `predicted`; the reference server
-stops at 100 000 samples. A 4 MiB frame takes about 260 rows of 4,000
+answer N × outputs × 4 bytes, plus `predicted`; the server's memory is the
+only bound on N (1.3; a server of 1.2 stops at 100 000 samples). A 4 MiB frame takes about 260 rows of 4,000
 inputs. A client splits more rows into requests that fit a frame (the
 reference program does), or uploads them as a dataset for `jobs.predict`;
 a sample, or its answer, larger than a frame travels as a stream (§8.3).
 
 **`models.test`** (`read`): `name`, `dataset` (required), `limit` (int),
 `header` (bool), `inputs`?, `targets`?, `window`? (§12.3), `device`?,
-`batch`? (int 1..1000000, capability `test-batch`: the rows, or
+`batch`? (int 1 or more, capability `test-batch`; 1.2: at most 1000000: the rows, or
 sequences, evaluated in a pass; the memory a pass takes grows with it;
 default the library's).
 
@@ -2480,6 +2503,7 @@ name optional parts; in protocol 1 so far:
 | `checkpoint-batches` | `jobs.train` `checkpoint_batches`; a checkpoint holds its job's place, and a resume from it is exact (§12.4) (1.3.0) |
 | `plan-pause-failed` | a training job that fails while training jobs of its model wait after it is paused with its reason, not failed (§12.4) (1.3.0) |
 | `wide-sizes` | sizes of data past 2³¹ − 1 (dimensions, counts of rows, elements or parameters, indexes) read whole, and sent whole to a client whose HELLO says `wide_sizes`; without both, such a size is `payload_too_large` (§4.5, §5.2) (1.3.0) |
+| `no-fixed-limits` | names, tags, a HELLO's `client` and `version` of any length; any number of tags, validation datasets (`validations`) and an import's files; a name that becomes a file name bounded by the server's file system, `invalid_name` with a message saying so; without it a client keeps to 1.2's bounds itself (§1) (1.3.0) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |
@@ -2487,7 +2511,7 @@ name optional parts; in protocol 1 so far:
 | `output-accuracy` | `val_output_accuracy` in `epoch` events, `models.test` `output_accuracy` (§9, §12.4) |
 | `class-match` | class labels matched by name to the model's classes for every job and `models.test`; an unknown label fails it (§12.4) |
 | `job-queue` | `jobs.pause`, `jobs.resume`, `jobs.move`; a waiting job's `order` and `paused` (§12.4) |
-| `job-tags` | `tags` (at most 4 names) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
+| `job-tags` | `tags` (names; without `no-fixed-limits` at most 4 of up to 24 characters) in `jobs.train`, `jobs.predict`, `jobs.importance` and in a job's object; `jobs.list` `tag` (§12.4) |
 | `download-resume` | `offset` in `models.download`, `jobs.model`, `jobs.output`; the head's whole-file `sha256`; a model's `job` (§12.2) |
 | `text-rows` | a text model trains on, and builds its vocabulary from, a `csv` dataset of input,output rows (§12.3) |
 | `image-text` | `images.missing`, `images.upload`; an image model's `csv` of image,text rows, `models.describe` `image`; `image` in `models.generate` (§12.3, §12.5) |

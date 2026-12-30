@@ -611,13 +611,19 @@ static void test_names_time_hosts(void) {
     CHECK(!nmzp_name_valid("a\\b") && !nmzp_name_valid("..") && !nmzp_name_valid("x.") && !nmzp_name_valid("a b"));
     CHECK(!nmzp_name_valid("CON") && !nmzp_name_valid("nul.txt") && !nmzp_name_valid("Com1") && !nmzp_name_valid("lpt9.x"));
     CHECK(!nmzp_name_valid("x\xc3\xa9"));
-    {
-        char longname[70];
-        memset(longname, 'a', 65);
+    { /* (1.3) any length: 64 was the most before */
+        static char longname[5001];
+        memset(longname, 'a', 5000);
+        longname[5000] = '\0';
+        CHECK(nmzp_name_valid(longname));
         longname[65] = '\0';
-        CHECK(!nmzp_name_valid(longname));
+        CHECK(nmzp_name_valid(longname));
         longname[64] = '\0';
         CHECK(nmzp_name_valid(longname));
+        longname[4999] = '.';
+        longname[5000] = '\0';
+        memset(longname + 64, 'b', 4935);
+        CHECK(!nmzp_name_valid(longname)); /* (the other rules still: not ending in ".") */
     }
     nmzp_time_rfc3339(0, t);
     CHECK(!strcmp(t, "1970-01-01T00:00:00Z"));

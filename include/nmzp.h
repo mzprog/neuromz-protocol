@@ -557,7 +557,9 @@ int nmzp_random(void *p, size_t n);
 
 /* ----------------------------------------------------- names and time */
 
-/* A model or dataset name by PROTOCOL.md §1: 1 = valid. */
+/* A model or dataset name by PROTOCOL.md §1: 1 = valid. (1.3) Of any length: the 64 is gone; a server bounds a
+ * name that becomes a file name by its file system (invalid_name), and a client facing a server without the
+ * capability no-fixed-limits applies the old 64 itself */
 int nmzp_name_valid(const char *name);
 void nmzp_time_rfc3339(long long unix_seconds, char out[32]);
 long long nmzp_now(void); /* seconds since 1970 (UTC) */
