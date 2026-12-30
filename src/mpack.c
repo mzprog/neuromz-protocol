@@ -1,10 +1,12 @@
 /* mpack.c — the payload codec of PROTOCOL §4: a MessagePack subset (nil,
  * bool, int, float, str, bin, array, map; no extension types), decoded
  * into a tree and written in canonical form. The decoder never reads past
- * n bytes, never recurses deeper than 32, checks UTF-8 and duplicate keys,
- * and never trusts a count before the bytes are there (fuzzed in CI). */
+ * n bytes, never recurses deeper than its depth limit (32 unless the caller
+ * says another, 1.3), checks UTF-8 and duplicate keys, and never trusts a
+ * count before the bytes are there (fuzzed in CI). */
 #include "nmzp.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,7 +93,10 @@ typedef struct dec {
     const unsigned char *p, *end, *start;
     char *err;
     size_t errn;
-    size_t values; /* decoded so far: at most NMZP_MAX_VALUES */
+    uint64_t values;     /* decoded so far: at most max_values */
+    uint64_t max_values; /* (1.3) 0: no limit */
+    int64_t max_depth;   /* (1.3) 0: no limit */
+    int64_t deepest;
 } dec;
 
 static int failf(dec *d, const char *what) {
@@ -163,15 +168,24 @@ static int take(dec *d, nmzp_val *v, size_t n, int is_str) {
     return 0;
 }
 
-static nmzp_val *value(dec *d, int depth);
+static void too_many(dec *d) {
+    char m[96];
+    snprintf(m, sizeof m, "more values than a payload may hold (%llu)", (unsigned long long)d->max_values);
+    failf(d, m);
+}
 
-static nmzp_val *container(dec *d, nmzp_val *v, uint64_t count, int depth) {
+static nmzp_val *value(dec *d, int64_t depth);
+
+static nmzp_val *container(dec *d, nmzp_val *v, uint64_t count, int64_t depth) {
     uint64_t k;
     int is_map = v->type == NMZP_MAP;
     uint32_t *slots = NULL;
     size_t nslots = 0;
-    if (depth > NMZP_MAX_DEPTH) {
-        failf(d, "containers nested deeper than 32");
+    if (depth > d->deepest) d->deepest = depth;
+    if (d->max_depth > 0 && depth > d->max_depth) {
+        char m[96];
+        snprintf(m, sizeof m, "containers nested deeper than %lld", (long long)d->max_depth);
+        failf(d, m);
         nmzp_val_free(v);
         return NULL;
     }
@@ -182,8 +196,8 @@ static nmzp_val *container(dec *d, nmzp_val *v, uint64_t count, int depth) {
         nmzp_val_free(v);
         return NULL;
     }
-    if (count > NMZP_MAX_VALUES) {
-        failf(d, "more values than a payload may hold (262144)");
+    if (d->max_values > 0 && count > d->max_values) {
+        too_many(d);
         nmzp_val_free(v);
         return NULL;
     }
@@ -243,11 +257,11 @@ fail:
     return NULL;
 }
 
-static nmzp_val *value(dec *d, int depth) {
+static nmzp_val *value(dec *d, int64_t depth) {
     unsigned c;
     nmzp_val *v;
     if (need(d, 1)) return NULL;
-    if (++d->values > NMZP_MAX_VALUES) return failf(d, "more values than a payload may hold (262144)"), NULL;
+    if (++d->values > d->max_values && d->max_values > 0) return too_many(d), NULL;
     c = *d->p++;
     if (c <= 0x7f || c >= 0xe0) {
         if (!(v = node(NMZP_INT))) return failf(d, "out of memory"), NULL;
@@ -366,14 +380,17 @@ static nmzp_val *value(dec *d, int depth) {
     }
 }
 
-static nmzp_val *decode(const void *p, size_t n, int want_map, char *err, size_t errn) {
+static nmzp_val *decode(const void *p, size_t n, int want_map, uint64_t max_values, int64_t max_depth, char *err,
+                        size_t errn) {
     dec d;
     nmzp_val *v;
+    memset(&d, 0, sizeof d);
     d.p = d.start = (const unsigned char *)p;
     d.end = d.p + n;
     d.err = err;
     d.errn = errn;
-    d.values = 0;
+    d.max_values = max_values;
+    d.max_depth = max_depth;
     if (err && errn) err[0] = '\0';
     if (!p && n) return NULL;
     if (want_map && (n == 0 || !((d.p[0] >= 0x80 && d.p[0] <= 0x8f) || d.p[0] == 0xde || d.p[0] == 0xdf))) {
@@ -389,8 +406,117 @@ static nmzp_val *decode(const void *p, size_t n, int want_map, char *err, size_t
     return v;
 }
 
-nmzp_val *nmzp_decode(const void *p, size_t n, char *err, size_t errn) { return decode(p, n, 1, err, errn); }
-nmzp_val *nmzp_decode_value(const void *p, size_t n, char *err, size_t errn) { return decode(p, n, 0, err, errn); }
+nmzp_val *nmzp_decode(const void *p, size_t n, char *err, size_t errn) {
+    return decode(p, n, 1, NMZP_MAX_VALUES, NMZP_MAX_DEPTH, err, errn);
+}
+nmzp_val *nmzp_decode_ex(const void *p, size_t n, uint64_t max_values, int64_t max_depth, char *err, size_t errn) {
+    return decode(p, n, 1, max_values, max_depth, err, errn);
+}
+nmzp_val *nmzp_decode_value(const void *p, size_t n, char *err, size_t errn) {
+    return decode(p, n, 0, NMZP_MAX_VALUES, NMZP_MAX_DEPTH, err, errn);
+}
+
+/* (1.3) a value's bytes passed over, its values counted (an explicit stack: no recursion, whatever the depth) */
+int nmzp_payload_within(const void *p, size_t n, uint64_t max_values, int64_t max_depth, uint64_t *values,
+                        int64_t *depth) {
+    const unsigned char *q = (const unsigned char *)p, *end = q + n;
+    uint64_t *left = NULL, vals = 0; /* left[k]: the values still to come in the container at depth k + 1 */
+    int64_t cap = 0, d = 0, deepest = 0;
+    int r = 1;
+    if (!p && n) return -1;
+    for (;;) {
+        unsigned c;
+        uint64_t items = 0, skip = 0;
+        int container = 0, k;
+        while (d > 0 && left[d - 1] == 0) d--; /* the containers that ended */
+        if (d == 0 && vals > 0) break;
+        if (q >= end) {
+            r = -1;
+            break;
+        }
+        if (++vals > max_values && max_values > 0) {
+            r = 0;
+            break;
+        }
+        if (d > 0) left[d - 1]--;
+        c = *q++;
+        if (c <= 0x7f || c >= 0xe0 || c == 0xc0 || c == 0xc2 || c == 0xc3) {
+        } else if (c >= 0x80 && c <= 0x8f) {
+            container = 2, items = c & 0x0f;
+        } else if (c >= 0x90 && c <= 0x9f) {
+            container = 1, items = c & 0x0f;
+        } else if (c >= 0xa0 && c <= 0xbf) {
+            skip = c & 0x1f;
+        } else if (c == 0xc4 || c == 0xc5 || c == 0xc6 || c == 0xd9 || c == 0xda || c == 0xdb) {
+            k = c == 0xc4 || c == 0xd9 ? 1 : c == 0xc5 || c == 0xda ? 2 : 4;
+            if ((size_t)(end - q) < (size_t)k) {
+                r = -1;
+                break;
+            }
+            skip = be(q, k);
+            q += k;
+        } else if (c == 0xca) {
+            skip = 4;
+        } else if (c == 0xcb) {
+            skip = 8;
+        } else if (c >= 0xcc && c <= 0xcf) {
+            skip = 1u << (c - 0xcc);
+        } else if (c >= 0xd0 && c <= 0xd3) {
+            skip = 1u << (c - 0xd0);
+        } else if (c >= 0xdc && c <= 0xdf) {
+            k = c == 0xdc || c == 0xde ? 2 : 4;
+            if ((size_t)(end - q) < (size_t)k) {
+                r = -1;
+                break;
+            }
+            items = be(q, k);
+            q += k;
+            container = c <= 0xdd ? 1 : 2;
+        } else {
+            r = -1;
+            break;
+        }
+        if (skip > (uint64_t)(end - q)) {
+            r = -1;
+            break;
+        }
+        q += skip;
+        if (container) {
+            if (container == 2) {
+                if (items > UINT64_MAX / 2) {
+                    r = -1;
+                    break;
+                }
+                items *= 2;
+            }
+            if (items > (uint64_t)(end - q)) { /* every value takes a byte at least */
+                r = -1;
+                break;
+            }
+            if (++d > deepest) deepest = d;
+            if (max_depth > 0 && d > max_depth) {
+                r = 0;
+                break;
+            }
+            if (d > cap) {
+                int64_t nc = cap ? cap * 2 : 64;
+                uint64_t *nl = realloc(left, (size_t)nc * sizeof *nl);
+                if (!nl) {
+                    r = -1;
+                    break;
+                }
+                left = nl;
+                cap = nc;
+            }
+            left[d - 1] = items;
+        }
+    }
+    if (r == 1 && q != end) r = -1; /* trailing bytes */
+    free(left);
+    if (values) *values = vals;
+    if (depth) *depth = deepest;
+    return r;
+}
 
 /* ------------------------------------------------------------- writing */
 
@@ -410,20 +536,40 @@ void nmzp_mw_init(nmzp_mw *w, nmzp_buf *b) {
 /* the largest count or length the format's headers hold (map 32, array 32, str 32, bin 32) */
 #define U32_MAX 0xffffffffu
 
+/* (1.3) a container past depth 32 */
+struct nmzp_mw_level {
+    size_t start;
+    uint64_t count;
+    unsigned char map, expect_value;
+};
+
+/* the container at depth d's fields: in the writer up to depth 32, on the heap past it */
+#define LV_START(w, d) (*((d) <= NMZP_MAX_DEPTH ? &(w)->start[d] : &(w)->deep[(d) - NMZP_MAX_DEPTH - 1].start))
+#define LV_COUNT(w, d) (*((d) <= NMZP_MAX_DEPTH ? &(w)->count[d] : &(w)->deep[(d) - NMZP_MAX_DEPTH - 1].count))
+#define LV_MAP(w, d) (*((d) <= NMZP_MAX_DEPTH ? &(w)->map[d] : &(w)->deep[(d) - NMZP_MAX_DEPTH - 1].map))
+#define LV_EXPECT(w, d)                                                                                                \
+    (*((d) <= NMZP_MAX_DEPTH ? &(w)->expect_value[d] : &(w)->deep[(d) - NMZP_MAX_DEPTH - 1].expect_value))
+
+void nmzp_mw_free(nmzp_mw *w) {
+    free(w->deep);
+    w->deep = NULL;
+    w->deep_cap = 0;
+}
+
 /* one more member of the container at depth d: past U32_MAX the payload is bad, never a header cut to 32 bits */
 static void count_one(nmzp_mw *w, int d) {
-    if (w->count[d] >= U32_MAX) w->bad = 1;
-    else w->count[d]++;
+    if (LV_COUNT(w, d) >= U32_MAX) w->bad = 1;
+    else LV_COUNT(w, d)++;
 }
 
 /* a value is about to be written at the current depth */
 static void before(nmzp_mw *w, int is_key) {
     int d = w->depth;
     if (d == 0) return;
-    if (w->map[d]) {
-        if (is_key == w->expect_value[d]) w->bad = 1; /* a key where a value belongs, or the other way round */
+    if (LV_MAP(w, d)) {
+        if (is_key == LV_EXPECT(w, d)) w->bad = 1; /* a key where a value belongs, or the other way round */
         if (is_key) count_one(w, d);
-        w->expect_value[d] = (unsigned char)is_key;
+        LV_EXPECT(w, d) = (unsigned char)is_key;
     } else {
         if (is_key) w->bad = 1;
         count_one(w, d);
@@ -433,15 +579,21 @@ static void before(nmzp_mw *w, int is_key) {
 static void open_(nmzp_mw *w, int is_map) {
     static const unsigned char room[5] = {0, 0, 0, 0, 0};
     before(w, 0);
-    if (w->depth >= NMZP_MAX_DEPTH) {
-        w->bad = 1;
-        return;
+    if (w->depth >= NMZP_MAX_DEPTH + w->deep_cap) { /* (1.3) deeper than 32: the levels past it on the heap */
+        int nc = w->deep_cap ? w->deep_cap * 2 : 32;
+        struct nmzp_mw_level *nd = w->deep_cap < INT_MAX / 2 ? realloc(w->deep, (size_t)nc * sizeof *nd) : NULL;
+        if (!nd) {
+            w->bad = 1;
+            return;
+        }
+        w->deep = nd;
+        w->deep_cap = nc;
     }
     w->depth++;
-    w->start[w->depth] = w->b->len;
-    w->count[w->depth] = 0;
-    w->map[w->depth] = (unsigned char)is_map;
-    w->expect_value[w->depth] = 0;
+    LV_START(w, w->depth) = w->b->len;
+    LV_COUNT(w, w->depth) = 0;
+    LV_MAP(w, w->depth) = (unsigned char)is_map;
+    LV_EXPECT(w, w->depth) = 0;
     nmzp_buf_add(w->b, room, 5); /* the largest header; the real one is written at the end */
 }
 
@@ -449,13 +601,13 @@ static void close_(nmzp_mw *w, int is_map) {
     unsigned char h[5];
     size_t hn, start, body;
     uint64_t n;
-    if (w->depth == 0 || w->map[w->depth] != is_map || w->b->oom) {
+    if (w->depth == 0 || LV_MAP(w, w->depth) != is_map || w->b->oom) {
         w->bad = 1;
         return;
     }
-    if (is_map && w->expect_value[w->depth]) w->bad = 1; /* a key without its value */
-    n = w->count[w->depth];
-    start = w->start[w->depth];
+    if (is_map && LV_EXPECT(w, w->depth)) w->bad = 1; /* a key without its value */
+    n = LV_COUNT(w, w->depth);
+    start = LV_START(w, w->depth);
     if (n > U32_MAX) w->bad = 1, n = U32_MAX; /* (count_one and nmzp_mw_members never let it come here) */
     if (n <= 15) {
         h[0] = (unsigned char)((is_map ? 0x80 : 0x90) | n);
@@ -481,6 +633,7 @@ static void close_(nmzp_mw *w, int is_map) {
         w->b->data[w->b->len] = '\0';
     }
     w->depth--;
+    if (w->depth == NMZP_MAX_DEPTH && w->deep) nmzp_mw_free(w); /* back within the writer's own levels */
 }
 
 void nmzp_mw_map(nmzp_mw *w) { open_(w, 1); }
@@ -721,7 +874,7 @@ void nmzp_mw_members(nmzp_mw *w, const void *encoded_map, size_t n) {
     size_t h;
     int d = w->depth;
     if (!n) return;
-    if (d == 0 || !w->map[d] || w->expect_value[d]) {
+    if (d == 0 || !LV_MAP(w, d) || LV_EXPECT(w, d)) {
         w->bad = 1;
         return;
     }
@@ -732,11 +885,11 @@ void nmzp_mw_members(nmzp_mw *w, const void *encoded_map, size_t n) {
         w->bad = 1;
         return;
     }
-    if (count > U32_MAX - w->count[d]) { /* more pairs than a map 32 holds */
+    if (count > U32_MAX - LV_COUNT(w, d)) { /* more pairs than a map 32 holds */
         w->bad = 1;
         return;
     }
-    w->count[d] += count;
+    LV_COUNT(w, d) += count;
     nmzp_buf_add(w->b, p + h, n - h);
 }
 

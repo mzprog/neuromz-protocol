@@ -107,6 +107,34 @@ This repository versions the protocol: its MAJOR is the protocol's number
   `unsigned long`. A caller that passes an `unsigned long` of a valid
   count gets the same keys.
 
+- (round 5e) Capabilities `split-on-demand`, `datasets-delete-many`,
+  `delete-preview`, `weights-only-versions` and `payload-limits`:
+  - a plan's parts cut when their stage runs, and the plan's and the jobs'
+    `parts` (§12.4);
+  - `datasets.delete` `names` (patterns) and `models`, `datasets.truncate`,
+    and a dataset's `models`, `part_of` and `parts` (§12.3, §13.2);
+  - `dry_run`, `listed`, `freed` and `kept` of the deletes (§12.2);
+  - weights-only versions: a model's `weights_only`, a job's
+    `optimizer_state` and `notes`, the `note` event (§12.2, §9);
+  - HELLO's and WELCOME's `max_values` and `max_depth`: payloads past
+    262 144 values or depth 32 when both sides say so (§4.2).
+- (round 5e) `limits.max_page`, `max_payload_values` and `max_payload_depth`
+  in `server.info` and `server.capabilities`, and `server.info`'s `storage`
+  (§12.1).
+- (round 5e) The C library: `nmzp_decode_ex` (a reader's own value count and
+  depth, 0 = none), `nmzp_payload_within`, `nmzp_client_set_limits` and
+  `nmzp_client_limits_out`. The writer nests past 32. A client refuses a
+  request past the server's limits itself (`too_large`), and reads answers
+  within its own.
+
+### Changed
+
+- (round 5e) A list's `limit` above the server's page limit gets a page of
+  the page limit with `next` (it was `bad_request`); a server may set a page
+  limit below 1000, which a client without `wide_sizes` never sees (§7.5).
+- (round 5e) A waiting job's `after` is the waiting job just before it on its
+  model, else the one running (it was the running one first) (§13.3).
+
 ### Fixed
 
 - After a server restart, a job queued after a job that had been stopped

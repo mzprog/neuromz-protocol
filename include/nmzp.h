@@ -85,15 +85,25 @@ struct nmzp_val {
     size_t n;
 };
 
+/* What every peer reads in one payload unless it said it reads more (§4.2; capability payload-limits, 1.3: a
+ * HELLO's and a WELCOME's "max_values" and "max_depth"): containers nested 32 deep, 262144 values (a bin is one) */
 #define NMZP_MAX_DEPTH 32
-#define NMZP_MAX_VALUES 262144 /* values in one payload (a bin is one) */
+#define NMZP_MAX_VALUES 262144
 
 /* Decode one payload (§4.2: one map, the subset, UTF-8, depth 32, no
  * duplicate keys, at most 262144 values, no trailing bytes). NULL on
  * error, with a message. */
 nmzp_val *nmzp_decode(const void *p, size_t n, char *err, size_t errn);
+/* (1.3) the same within other limits: max_values values and containers max_depth deep (0: no limit; the decoder
+ * recurses once a level, so a depth takes that much of the thread's stack) */
+nmzp_val *nmzp_decode_ex(const void *p, size_t n, uint64_t max_values, int64_t max_depth, char *err, size_t errn);
 /* the same for any top-level value (test vectors) */
 nmzp_val *nmzp_decode_value(const void *p, size_t n, char *err, size_t errn);
+/* (1.3) a payload's values and depth, counted without decoding it (nothing allocated), as far as needed: 1 =
+ * within max_values and max_depth (0: no limit), 0 = past one (*values and *depth: how far it got), -1 = not
+ * well formed (cut short, a byte not in the subset). values and depth may be NULL */
+int nmzp_payload_within(const void *p, size_t n, uint64_t max_values, int64_t max_depth, uint64_t *values,
+                        int64_t *depth);
 void nmzp_val_free(nmzp_val *v);
 const nmzp_val *nmzp_get(const nmzp_val *map, const char *key); /* NULL if absent or not a map */
 const nmzp_val *nmzp_at(const nmzp_val *arr, size_t i);
@@ -112,13 +122,18 @@ const char *nmzp_type_name(nmzp_type t);
 /* Writing (canonical form, §4.3): the writer counts the members of maps and
  * arrays and writes their headers when they end. Keys and values alternate
  * inside maps. */
+struct nmzp_mw_level; /* (1.3) a container past depth 32: held on the heap */
 typedef struct nmzp_mw {
     nmzp_buf *b;
     int depth;
     size_t start[NMZP_MAX_DEPTH + 1];
     uint64_t count[NMZP_MAX_DEPTH + 1]; /* members so far (a map's pairs): at most 2^32-1, the format's (§4.1) */
     unsigned char map[NMZP_MAX_DEPTH + 1], expect_value[NMZP_MAX_DEPTH + 1];
-    int bad; /* nested too deep, a map key that is not a str, or a length or a count past the format's u32 */
+    int bad; /* a map key that is not a str, a length or a count past the format's u32, or out of memory */
+    /* (1.3) the containers past depth 32 (any depth: deeper was refused), freed as the writer comes back to depth
+     * 32: only a writer left unfinished deeper than that holds them (nmzp_mw_free) */
+    struct nmzp_mw_level *deep;
+    int deep_cap;
 } nmzp_mw;
 
 void nmzp_mw_init(nmzp_mw *w, nmzp_buf *b);
@@ -150,6 +165,8 @@ void nmzp_mw_members(nmzp_mw *w, const void *encoded_map, size_t n);
 /* 0 = the payload is complete and well formed (not so when a str or bin is longer, or a map or array has more
  * members, than the format's u32 holds: 2^32-1) */
 int nmzp_mw_done(const nmzp_mw *w);
+/* (1.3) what a writer holds past depth 32, given back: for a writer left unfinished (harmless on any other) */
+void nmzp_mw_free(nmzp_mw *w);
 /* a decoded value written again (canonical form) */
 void nmzp_mw_val(nmzp_mw *w, const nmzp_val *v);
 
@@ -461,6 +478,11 @@ typedef struct nmzp_client {
                           "wide_sizes": true to a server that announces wide-sizes (nmzp_client_init sets 1) */
     int wide_sizes;    /* from the greeting: the server announced wide-sizes, so it reads them whole; without it a
                           request must not carry one (nmzp_client_size_fits) */
+    /* Since 1.3.0 of round 5e (capability payload-limits): what one payload may hold. _in: what this program reads
+     * (nmzp_client_set_limits; the defaults NMZP_MAX_VALUES and NMZP_MAX_DEPTH), said in HELLO when more than them.
+     * _out: what the server reads, from WELCOME (the defaults from a server that does not say) */
+    uint64_t max_values_in, max_values_out;
+    int64_t max_depth_in, max_depth_out;
 } nmzp_client;
 
 void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *token);
@@ -468,6 +490,14 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
 void nmzp_client_login(nmzp_client *c, const char *user, const char *password);
 /* the program's name and version for HELLO (§5.3), copied whole (NULL: as it was). Since 1.3.0 of round 5d */
 void nmzp_client_program(nmzp_client *c, const char *name, const char *version);
+/* (1.3.0 of round 5e) what this program reads in one payload, set before connecting: values and depth (0 or
+ * less: the defaults, NMZP_MAX_VALUES and NMZP_MAX_DEPTH). Its HELLO says them to a server with payload-limits when
+ * they are more than the defaults, and its answers are read within them */
+void nmzp_client_set_limits(nmzp_client *c, uint64_t max_values, int64_t max_depth);
+/* (1.3.0 of round 5e) what the server reads in one payload, once connected: its WELCOME's max_values and
+ * max_depth, or the defaults from a server that does not say them; a request past them is refused before it is
+ * sent (payload_too_large). Either pointer may be NULL */
+void nmzp_client_limits_out(const nmzp_client *c, uint64_t *max_values, int64_t *max_depth);
 /* 1 = the greeting (or server.capabilities) named this capability */
 int nmzp_client_has(const nmzp_client *c, const char *capability);
 /* A size of data (what: its name in the message, e.g. "a dimension") for a request (PROTOCOL §4.5): 1 = it may go to

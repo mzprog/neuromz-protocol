@@ -227,9 +227,11 @@ for the others) when:
 * a `str` is not valid UTF-8 (overlong forms, UTF-16 surrogates
   U+D800–U+DFFF, code points above U+10FFFF and stray continuation bytes
   are all invalid; U+0000 is valid);
-* containers nest deeper than 32 (the top map is depth 1);
+* containers nest deeper than 32 (the top map is depth 1), or than the
+  reader's own depth (below);
 * it holds more than 262 144 values (every key, value and container counts
-  one; a `str` or `bin` is one value however long): larger arrays of
+  one; a `str` or `bin` is one value however long), or than the reader's
+  own count (below): larger arrays of
   numbers travel as a `bin` of them (§4.4), and a payload larger than a
   frame as a stream (§8.3) under the same rules;
 * a `uint 64` is above 2⁶³ − 1 (every `int` fits a signed 64-bit integer,
@@ -239,6 +241,21 @@ for the others) when:
 Readers must not trust counts: an array that claims 4 billion values in a
 payload of 20 bytes is simply cut short (every value takes at least one
 byte).
+
+**Larger payloads (1.3, capability `payload-limits`).** 262 144 values and
+depth 32 are the defaults. A server that announces `payload-limits` says
+in WELCOME (§5.3) the `max_values` and `max_depth` its requests may hold
+(the reference server's `[limits] max_payload_values` and
+`max_payload_depth`, the defaults unless its admin sets others); a
+request past them is `bad_request` (a client should not send it: the
+reference client refuses it itself, `too_large`). A client that reads
+more says so in its HELLO (§5.2, `max_values` and `max_depth`, sent only
+when above the defaults). The server never sends a client more than the
+client said it reads, or the defaults when it said nothing: an answer
+past them is `payload_too_large`, saying which limit, so a client that
+never heard of this receives what it always could. Asking for less (a
+smaller page of a list: `limit`, §7.5) gets the same items in more
+answers.
 
 ### 4.3 Canonical form
 
@@ -369,6 +386,8 @@ client will speak), then a map:
 | `"max_frame"` | int | optional: the largest frame payload the client accepts (≥ 65 536); the server's frames stay within it and its own `max_frame` |
 | `"max_message"` | int | optional (1.1): the largest answer the client takes as a stream when it does not fit a frame (§8.3); sent to a server that announces `large-messages` |
 | `"wide_sizes"` | bool | optional (1.3): `true` = the client reads sizes of data past 2³¹ − 1 whole, so the server may send them (§4.5); sent to a server that announces `wide-sizes`. Without it the server sends none |
+| `"max_values"` | int | optional (1.3): the most values the client reads in one payload, when more than 262 144 (§4.2); sent to a server that announces `payload-limits`. Without it the server sends at most 262 144 |
+| `"max_depth"` | int | optional (1.3): the deepest nesting the client reads, when more than 32 (§4.2); as `max_values` |
 
 ### 5.3 WELCOME (server → client)
 
@@ -390,6 +409,8 @@ A map:
 | `"max_inflight"` | int | requests the client may have in flight at once (§7.3) |
 | `"idle_timeout"` | int | seconds without frames, and nothing in flight, before the server closes (§10) |
 | `"heartbeat_s"` | int | the server answers a PING within this many seconds while the connection lives (§10) |
+| `"max_values"` | int | with `payload-limits` (1.3): the most values a request may hold (§4.2) |
+| `"max_depth"` | int | with `payload-limits` (1.3): the deepest nesting a request may hold (§4.2) |
 
 ### 5.4 Versions
 
@@ -684,17 +705,24 @@ C: {"op": "jobs.list", "limit": 1000, "cursor": "j2417"}
 S: {"items": [...], "next": "j1417", "total": 3416}
 ```
 
-`limit` (int, 1 to the server's page limit) is the most items in the
+`limit` (int, 1 or more) is the most items in the
 answer (default: 1 000 for models and datasets, 100 for the others);
 `cursor` (str) is the previous
 answer's `next`; `next` is nil on the last page; `total`, where given,
 counts every item that matches. A cursor is opaque to the client. A
-larger `limit` is `bad_request` saying the limit ("limit is 1 to
-1000"). The page limit is 1 000 unless the server's admin sets a larger
-one (capability `no-fixed-limits`, 1.3: the reference server's
-`[limits] max_page`; 1.2: always 1 000). It is never less than 1 000:
-every client of 1.2 may ask for 1 000 items in one request, and some read
-one page only. A page of 1 000 short objects
+`limit` below 1 is `bad_request`. A `limit` above the server's page
+limit gets a page of the page limit, with `next` for the rest (1.3,
+capability `no-fixed-limits`; before, a larger `limit` was `bad_request`
+"limit is 1 to 1000"): a client follows `next` until it is nil, and a
+page may hold fewer items than it asked for. `server.info`'s
+`limits.max_page` (1.3) says the page limit for the client that asks.
+
+The page limit is 1 000 unless the server's admin sets another (1.3: the
+reference server's `[limits] max_page`, 1 or more; 1.2: always 1 000).
+A client that does not send `wide_sizes` in its HELLO (§5.2: every
+client of 1.2, the reference programs of round 4a or older) asks for
+1 000 items in one request and may read one page only: for it the page
+limit is never less than 1 000, whatever the setting. A page of 1 000 short objects
 stays far below a payload's 262 144 values (§4.2), so a list can always
 be read, however long it grows; a much larger page of large objects
 may not be. (`tokens.list`
@@ -862,6 +890,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below); `measured_in_training`: true (1.3.0) when loss and accuracy were measured as the epoch trained (a job of one epoch; see `result`, §13.3) |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
+| `note` | ≥ 1 | `{"note": str}`: something the job says once, in plain words (1.3, round 5e, capability `weights-only-versions`: its model's file held no optimizer state, so the state starts from zero, §12.2); the job object's `notes` has it too |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
 
 **Collapse warnings** (capability `job-warnings`): a training job
@@ -1040,7 +1069,8 @@ policy before sending work:
  "limits": {"max_frame_mb": 4, "memory_available_mb": 7010.6,
             "max_epochs": 1000, "max_concurrent_jobs": 2, "queue_size": 16, "quota_per_user_mb": 2048,
             "keep_finished_hours": 0, "max_inflight": 8,
-            "idle_timeout_s": 300, "max_connections": 64, "heartbeat_s": 5, "gpu_minutes_per_day": 0},
+            "idle_timeout_s": 300, "max_connections": 64, "heartbeat_s": 5, "gpu_minutes_per_day": 0,
+            "max_page": 1000, "max_payload_values": 262144, "max_payload_depth": 32},
  "settings": {"project": "alice", "values": {...the settings in force for the caller, as settings.show (§12.9)...}},
  "trace": {"enabled": true, "max_events": 2000},
  "dataset_formats": ["csv", "nmzd", "text", "idx-images", "idx-labels"],
@@ -1052,6 +1082,16 @@ policy before sending work:
                   "model-cache", "model-structure", "users", "projects",
                   "api-tokens"]}
 ```
+
+`limits.max_page` (1.3, round 5e): the most items of a list's page for
+the client that asks (§7.5); `max_payload_values` and `max_payload_depth`:
+what one request may hold (§4.2, `payload-limits`). `server.info` has the
+same three in its own `limits` (1.3, round 5e), and `storage`:
+`version_optimizer_state`, `"newest"` or `"every"` (§12.2, the saved
+versions that keep their optimizer state, capability
+`weights-only-versions`), and `left_bytes`, the bytes of files the server
+deleted but could not remove yet (another program holds them open: it
+tries again at every sweep).
 
 `version`, `build` and `library_build` (capability `build-id`): the
 server's version and the builds of the server and of its library, each
@@ -1102,7 +1142,7 @@ comes from.
 | `models.create` | below | `train` | `{"model": model, "explanation": [str], "created": bool}` |
 | `models.list` | `limit`?, `cursor`? | `read` | a page (§7.5) of `[model]`, sorted by name (without `layers` and `config`) |
 | `models.describe` | `name` | `read` | the model object (§13.1) |
-| `models.delete` | `name`, `latest`? | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it. With `model-delete`: `{"deleted": [str], "restored_from"?: str, "model"?: model}` (below) |
+| `models.delete` | `name`, `latest`?, `dry_run`? | `train` (its owner, the project's owner) or `admin` | `{}`; `conflict` while a job trains it. With `model-delete`: `{"deleted": [str], "restored_from"?: str, "model"?: model}` (below); with `delete-preview`, `listed`, `freed`, `kept` too, and `dry_run` (below) |
 | `models.rename` | `name`, `new_name`, `save`? | `train` (its owner, the project's owner) or `admin` | `{"renamed": [{"from": str, "to": str}], "model": model}`: the model and every saved version of it under the new name (capability `model-rename`, below) |
 | `models.copy` | `name` (a model or `MODEL@LABEL`), `new_name`, `overwrite`?, `save`? | `train` | `{"copied_from": str, "created": bool, "model": model}`: a new, writable model, its file the source's whole (capability `model-copy`, 1.2.0) |
 | `models.upload` | `name`, `size`, `save`?, `overwrite`? + stream (§8.1) | `train` | `{"model": model, "created": bool}` |
@@ -1192,11 +1232,31 @@ and `--warmup` apply to the plan. Each stage saves its result as
 `MODEL@stageN`, N counting on from the model's highest `stageN` (and
 those of its queued jobs): a second plan goes on at 61 after 60.
 `labels` (an array, one per stage) names the stages' versions instead;
-`as` names the last stage's (the plan's result). The answer:
+`as` names the last stage's (the plan's result).
+
+**Parts cut when their stage runs** (capability `split-on-demand`, 1.3,
+round 5e): the server cuts no part up front. The plan says where each
+part is (the same cut points as above: line ends, CSV rows with the
+header in every part), and a stage's part is cut from its dataset just
+before the stage reads its data, and deleted once it has read them; a
+stage that stops in the middle (the server stopped) cuts it again when
+it runs again. The disk then holds a dataset and one part of it at a
+time, a part read ahead for the next stage included. The parts are not
+datasets of the store: `datasets.describe NAME.p02` is `not_found`, the
+plan's answer has `"cut": "per_stage"`, and each item has
+`"parts": [{"name", "dataset", "offset", "bytes"}]` (`datasets` names the
+parts as before). A stage's job object has `parts`: `[{"name",
+"dataset", "bytes", "on_disk": bool}]`. While a stage of a plan still has
+to cut a part of a dataset, replacing that dataset with other bytes
+(`datasets.upload`, `datasets.register`) is `conflict`; when the dataset
+changed all the same (a file registered by its path, changed on the
+disk), the stage fails with `invalid_argument` ("make the plan again").
+A plan made by a server before (its parts the datasets `NAME.p01` …) runs
+as it was made. The answer:
 
 ```
 {"plan": {"model": "books", "stages": 12, "batch": "b4", "split_mb": 10, "split_rows": 10000,
-          "datasets": [{"dataset": "books", "bytes": 125829120, "parts": 12}],
+          "datasets": [{"dataset": "books", "bytes": 125829120, "parts": 12}], "cut": "per_stage",
           "items": [{"k": 1, "job": "j31", "label": "stage61", "datasets": ["books.p01"], "bytes": 10485760,
                      "schedule_from": 0.0, "schedule_span": 0.0833}, ...]},
  "jobs": [job, ...]}
@@ -1251,6 +1311,36 @@ every name deleted (empty after a restore). Each is all or nothing, and
 or running job of any type uses a model or version it would delete.
 Usage (`storage.usage`, quotas) counts the deletion at once. Without the
 capability, `models.delete` deletes the name alone and answers `{}`.
+
+**What a delete frees** (capability `delete-preview`, 1.3, round 5e):
+the answer of `models.delete` (and of `datasets.delete`,
+`datasets.truncate`, §12.3) has `listed` (int, the bytes of what it
+deletes, as listed), `freed` (int, the bytes it frees on the disk, its
+metadata included) and `kept`: `[{"what": str, "bytes": int, "why":
+str}]`, the files that stay and why (another dataset holds the same
+content and so shares its parsed copy; a file with a second name on the
+disk; a file registered by its path; a file another program holds open,
+which the server removes later, §12.1 `storage.left_bytes`). With
+`"latest": true` and a saved version, `freed` is the current model's
+size less the version's, and `kept` says the version stays. `"dry_run":
+true` deletes nothing and answers the same, with `"dry_run": true` and
+`"blocked_by"`: the id of a waiting or running job that would make the
+real call a `conflict`, or nil.
+
+**Older versions keep their weights only** (capability
+`weights-only-versions`, 1.3, round 5e): a saved version holds the
+weights and the optimizer's state (Adam's two moments: three times the
+weights). With the server's `[storage] version_optimizer_state` at
+`newest` (the default), only the model itself, its newest version and
+`MODEL@checkpoint` keep the state: when a newer version is saved, the
+older ones are rewritten with their weights only (a version a waiting or
+running job names, or trains from, is left until no job does). The
+model object of such a version has `"weights_only": true`. Everything
+reads it as before (`generate`, `test`, `models.download`,
+`models.copy`, chat, a predict job); a training job from one (a copy of
+it, say) starts the optimizer's state from zero and says so: its job
+object has `"optimizer_state": "reset"` and `"notes": [str]`, and it
+sends a `note` event (§9). `every` keeps every version's state.
 
 **Renaming** (capability `model-rename`): `models.rename` gives a
 model and every saved version of it a new name: `NAME` becomes
@@ -1448,9 +1538,41 @@ client said.
 | `datasets.register` | `name`, `path`, `format`, `labels`?, `overwrite`? | `train` | `{"dataset": dataset, "created": bool}` |
 | `datasets.list` | `limit`?, `cursor`?, `sha256`? | `read` | a page (§7.5) of `[dataset]`, sorted by name; with `sha256`, those holding that file |
 | `datasets.describe` | `name` | `read` | the dataset object (§13.2) |
-| `datasets.delete` | `name` | `train` (its owner, the project's owner) or `admin` | `{}`; a registered path is forgotten, the file stays; `conflict` while a queued or running job reads it |
+| `datasets.delete` | `name` \| `names` \| `models`, `dry_run`? | `train` (its owner, the project's owner) or `admin` | `{}`; a registered path is forgotten, the file stays; `conflict` while a queued or running job reads it. With `datasets-delete-many`: several at once (below) |
+| `datasets.truncate` | `dry_run`? | `train` (each dataset's owner, the project's owner) or `admin` | every dataset of the project (capability `datasets-delete-many`, below); `conflict` while any job of the project waits or runs |
 | `images.missing` | `hashes` | `train` | `{"missing": [str]}` (capability `image-text`): of these images (SHA-256, 64 lowercase hex digits, any number; 1.2: at most 10 000), those the project does not hold |
 | `images.upload` | `hashes`, `sizes`, `size` + stream (§8.1) | `train` | `{"stored": int}` (capability `image-text`): the stream is the images' PNG files one after another, `sizes` their bytes (one per hash; any number and size, each image held in memory in turn (`out_of_memory` for one larger than the memory available); 1.2: at most 10 000 files and 256 MiB a call); each is checked against its hash (`integrity_error` otherwise) and kept in the project |
+
+**Deleting several** (capability `datasets-delete-many`, 1.3, round
+5e): `datasets.delete` takes one of
+* `name` (str): one dataset; used by several models, it goes for all of
+  them;
+* `names` (array of str): datasets, each a name or a pattern `NAME*`
+  (every dataset whose name starts with NAME). `*` alone is
+  `invalid_argument` (`datasets.truncate` deletes them all), and so is a
+  pattern whose datasets belong to more than one model (the message names
+  them: name them, or choose by model);
+* `models` (array of str): the datasets that trained or validated these
+  models (every version of them; `normalize_from` too). A dataset that a
+  model not named uses too is kept, and only unlinked from these
+  models. A model with no known dataset has a `note`.
+
+`name` and `names` together are `bad_request`; `names` (or `name`) and
+`models` together are `invalid_argument`. A dataset deleted takes its
+parts (`NAME.p01` … of a plan made before `split-on-demand`) with it.
+Only a waiting or running job that reads one blocks: `conflict`, and
+nothing is deleted. The answer: `{"dry_run": bool, "deleted": [{"name",
+"size", "freed", "parts": [str], "models": [str]}], "unlinked":
+[{"name", "models": [str], "kept_for": [str]}], "models"?: [{"name",
+"datasets": [str], "known": bool, "note"?: str}], "listed", "freed",
+"kept"}` (`listed`, `freed`, `kept`: §12.2, `delete-preview`). With
+`"dry_run": true` nothing is deleted, and `blocked: [{"name", "jobs":
+[str], "batches": [str]}]` lists the datasets a waiting or running job
+reads (the jobs and their batches): the real call would be a
+`conflict`. `datasets.truncate` answers the same for every dataset of
+the project; it is `conflict` while any job of the project waits or
+runs (whether or not it reads a dataset), and its dry run lists those in
+`"waiting_or_running": {"jobs": [str], "batches": [str]}`.
 
 `format`: `"csv"` (numbers, the first columns inputs, the rest targets; a
 text last column is a class label), `"nmzd"` (the binary table of §13.8:
@@ -2214,7 +2336,13 @@ apply.
 ```
 
 `source` is `"upload"` or `"path"` (then `path` gives the registered
-path). `sha256` is lowercase hexadecimal.
+path). `sha256` is lowercase hexadecimal. With `datasets-delete-many`
+(1.3, round 5e): `models` (array of str) the models it trained or
+validated (a server of round 5e on links them as its jobs train, and once
+from the job records it kept); `part_of` (str) for a part `NAME.pNN` of
+a plan made before `split-on-demand`, its dataset; `parts`: `{"count":
+int, "size": int}` for a dataset that has such parts (the disk holds the
+dataset and them).
 
 ### 13.3 Job
 
@@ -2256,7 +2384,12 @@ mini-batches of a training job; `total` 0 until known), `rows` (a predict
 job) or `passes` (an importance job: 1 + groups × repeats); `waiting`
 (str) says why a queued job does not run yet (another job of the user's,
 the GPU budget, ...); `after` (str, 1.2.0) is the id of the earlier job on
-its model a waiting job runs after, when there is one. `progress` is nil until the job starts. A running importance job has
+its model a waiting job runs after, when there is one: the waiting job
+just before it on its model, else the one that runs on it (1.3, round 5e:
+it was the running one first, so every stage of a plan named the stage
+running then, and a state told once by an event soon named a stage long
+ended). `parts`, `optimizer_state` and `notes` (1.3, round 5e): §12.4
+plans and §12.2. `progress` is nil until the job starts. A running importance job has
 `partial` once a group is finished (capability `importance-groups`, §12.4). `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
 "accuracy", "val_loss", "val_accuracy" (float or nil), "psnr", "val_psnr" (an
@@ -2527,6 +2660,11 @@ name optional parts; in protocol 1 so far:
 | `plan-pause-failed` | a training job that fails while training jobs of its model wait after it is paused with its reason, not failed (§12.4) (1.3.0) |
 | `wide-sizes` | sizes of data past 2³¹ − 1 (dimensions, counts of rows, elements or parameters, indexes) read whole, and sent whole to a client whose HELLO says `wide_sizes`; without both, such a size is `payload_too_large` (§4.5, §5.2) (1.3.0) |
 | `no-fixed-limits` | names, tags, a HELLO's `client` and `version` of any length; any number of tags, validation datasets (`validations`) and an import's files (and since round 5d of 1.3.0: of datasets, of a batch's announced jobs, of images a call, an import of any depth, a list's page limit the server's own, §7.5); a name that becomes a file name bounded by the server's file system, `invalid_name` with a message saying so; without it a client keeps to 1.2's bounds itself (§1) (1.3.0) |
+| `split-on-demand` | a plan's parts cut when their stage runs, and deleted after: `"cut": "per_stage"`, items' and stages' `parts`; no part is a dataset of the store (§12.4) (1.3.0, round 5e) |
+| `datasets-delete-many` | `datasets.delete` `names` (patterns `NAME*`) and `models`; `datasets.truncate`; a dataset's `models`, `part_of`, `parts` (§12.3, §13.2) (1.3.0, round 5e) |
+| `delete-preview` | `dry_run` of `models.delete`, `datasets.delete`, `datasets.truncate`; their `listed`, `freed`, `kept` (§12.2) (1.3.0, round 5e) |
+| `weights-only-versions` | older saved versions keep their weights only (`[storage] version_optimizer_state`); a model's `weights_only`; a job's `optimizer_state`, `notes`, the `note` event (§12.2) (1.3.0, round 5e) |
+| `payload-limits` | WELCOME's `max_values` and `max_depth`, HELLO's: payloads past 262 144 values or depth 32 both ways when both say so (§4.2) (1.3.0, round 5e) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |

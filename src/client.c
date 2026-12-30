@@ -137,8 +137,20 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     c->send_stall_ms = 10000;
     c->max_message_in = NMZP_MAX_MESSAGE;
     c->wide_sizes_in = 1; /* nmzp reads every int whole (long long); a program that cuts sizes clears it */
+    c->max_values_in = c->max_values_out = NMZP_MAX_VALUES; /* (1.3.0: payload-limits) */
+    c->max_depth_in = c->max_depth_out = NMZP_MAX_DEPTH;
     c->sock = NMZP_NO_SOCKET;
     nmzp_buf_init(&c->rx);
+}
+
+void nmzp_client_set_limits(nmzp_client *c, uint64_t max_values, int64_t max_depth) {
+    c->max_values_in = max_values > 0 ? max_values : NMZP_MAX_VALUES;
+    c->max_depth_in = max_depth > 0 ? max_depth : NMZP_MAX_DEPTH;
+}
+
+void nmzp_client_limits_out(const nmzp_client *c, uint64_t *max_values, int64_t *max_depth) {
+    if (max_values) *max_values = c->max_values_out > 0 ? c->max_values_out : NMZP_MAX_VALUES;
+    if (max_depth) *max_depth = c->max_depth_out > 0 ? c->max_depth_out : NMZP_MAX_DEPTH;
 }
 
 /* the connection is no more (what c knows stays, for reconnecting) */
@@ -575,6 +587,11 @@ static int nmzp_client_connect_in(nmzp_client *c, nmzp_error *e) {
     if (c->max_message_in > 0 && c->max_message_in <= INT64_MAX && nmzp_client_has(c, "large-messages"))
         nmzp_mw_kint(&w, "max_message", (long long)c->max_message_in);
     if (c->wide_sizes_in && c->wide_sizes) nmzp_mw_kbool(&w, "wide_sizes", 1); /* §4.5: so may its answers */
+    if (nmzp_client_has(c, "payload-limits")) { /* (1.3.0) more than the defaults: said, so the server may send them */
+        if (c->max_values_in > NMZP_MAX_VALUES && c->max_values_in <= INT64_MAX)
+            nmzp_mw_kint(&w, "max_values", (long long)c->max_values_in);
+        if (c->max_depth_in > NMZP_MAX_DEPTH) nmzp_mw_kint(&w, "max_depth", (long long)c->max_depth_in);
+    }
     nmzp_mw_end_map(&w);
     if (nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_HELLO, 0, 0, hello.data, hello.len)) {
         say(&msg, "%s", c->err[0] ? c->err : "cannot send the hello");
@@ -676,6 +693,9 @@ static int nmzp_client_connect_in(nmzp_client *c, nmzp_error *e) {
     c->max_message_out = nmzp_get_int(wv, "max_message_out", &v) && v > (long long)c->max_frame_out ? (uint64_t)v : 0;
     c->max_inflight = nmzp_get_int(wv, "max_inflight", &v) && v > 0 ? (uint64_t)v : 1;
     c->idle_timeout = nmzp_get_int(wv, "idle_timeout", &v) && v > 0 ? (uint64_t)v : 0;
+    /* (1.3.0) what the server reads; the defaults from one that does not say (every server reads those) */
+    c->max_values_out = nmzp_get_int(wv, "max_values", &v) && v > 0 ? (uint64_t)v : NMZP_MAX_VALUES;
+    c->max_depth_out = nmzp_get_int(wv, "max_depth", &v) && v > 0 ? (int64_t)v : NMZP_MAX_DEPTH;
     c->connected = 1;
     put_text(&c->err, NULL);
     memset(key, 0, sizeof key);
@@ -873,10 +893,10 @@ static int read_stream(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_write_fn
     }
 }
 
-/* an answer's map decoded into *out (NULL: dropped) */
+/* an answer's map decoded into *out (NULL: dropped), within what this program reads (1.3.0: payload-limits) */
 static int decode_answer(nmzp_client *c, const void *p, size_t n, nmzp_val **out, nmzp_error *e) {
     char err[200];
-    nmzp_val *v = nmzp_decode(p, n, err, sizeof err);
+    nmzp_val *v = nmzp_decode_ex(p, n, c->max_values_in, c->max_depth_in, err, sizeof err);
     if (!v) {
         char msg[300];
         snprintf(msg, sizeof msg, "the server's answer cannot be read: %s", err);
@@ -961,6 +981,21 @@ static int send_request(nmzp_client *c, const nmzp_buf *req, int flags, uint32_t
     char err[200], msg[300];
     int r;
     if (ready(c, e)) return -1;
+    if ((c->max_values_out > 0 && req->len > c->max_values_out) ||
+        (c->max_depth_out > 0 && req->len > (uint64_t)c->max_depth_out)) { /* (1.3.0) it may hold more than the server
+                                                                              * reads: counted (a byte holds a value) */
+        uint64_t nv = 0;
+        int64_t nd = 0;
+        if (nmzp_payload_within(req->data, req->len, c->max_values_out, c->max_depth_out, &nv, &nd) == 0) {
+            if (c->max_depth_out > 0 && nd > c->max_depth_out)
+                snprintf(msg, sizeof msg, "the request nests deeper than the %lld levels the server reads",
+                         (long long)c->max_depth_out);
+            else
+                snprintf(msg, sizeof msg, "the request holds more than the %llu values the server reads in one payload",
+                         (unsigned long long)c->max_values_out);
+            return too_large(c, e, msg);
+        }
+    }
     if (req->len <= c->max_frame) {
         *id = nmzp_client_id(c);
         if (nmzp_client_send(c, NMZP_REQUEST, flags, *id, req->data, req->len)) return broken(c, e, c->err);
@@ -972,7 +1007,7 @@ static int send_request(nmzp_client *c, const nmzp_buf *req, int flags, uint32_t
                  (unsigned long long)(flags || !c->max_message ? c->max_frame : c->max_message));
         return too_large(c, e, msg);
     }
-    if (!(v = nmzp_decode(req->data, req->len, err, sizeof err)) || !nmzp_get_str(v, "op")) {
+    if (!(v = nmzp_decode_ex(req->data, req->len, 0, 0, err, sizeof err)) || !nmzp_get_str(v, "op")) {
         snprintf(msg, sizeof msg, "the request cannot be sent: %s", v ? "it has no \"op\"" : err);
         nmzp_val_free(v);
         set_err(c, e, msg);
@@ -1269,7 +1304,7 @@ static int nmzp_call_events_in(nmzp_client *c, const nmzp_buf *req, nmzp_val **h
             r = broken(c, e, "an unexpected frame in a subscription");
             break;
         }
-        v = nmzp_decode(f.payload.data, f.payload.len, NULL, 0);
+        v = nmzp_decode_ex(f.payload.data, f.payload.len, c->max_values_in, c->max_depth_in, NULL, 0);
         nmzp_get_int(v, "seq", &seq);
         stop = fn && v ? fn(user, nmzp_get_str(v, "event") ? nmzp_get_str(v, "event") : "", seq, nmzp_get(v, "data")) : 0;
         nmzp_val_free(v);

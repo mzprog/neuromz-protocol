@@ -1182,6 +1182,77 @@ static void test_zstd(void) {
     free(src);
 }
 
+/* (1.3, payload-limits) a reader's own limits: past 262144 values and depth 32 when it says so, the defaults with
+ * nmzp_decode; nmzp_payload_within counts without decoding; a writer nests past 32; a client's limits */
+static void test_payload_limits(void) {
+    nmzp_buf b;
+    nmzp_mw w;
+    nmzp_val *v;
+    char err[200];
+    uint64_t values = 0;
+    int64_t depth = 0;
+    int k;
+    nmzp_client c;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_key(&w, "a");
+    nmzp_mw_arr(&w);
+    for (k = 0; k < 300000; k++) nmzp_mw_int(&w, k & 7);
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_end_map(&w);
+    CHECK(!nmzp_mw_done(&w));
+    err[0] = '\0';
+    v = nmzp_decode(b.data, b.len, err, sizeof err);
+    CHECK(v == NULL && strstr(err, "262144") != NULL); /* the default */
+    nmzp_val_free(v);
+    v = nmzp_decode_ex(b.data, b.len, 400000, 0, err, sizeof err);
+    CHECK(v && nmzp_get(v, "a") && nmzp_get(v, "a")->n == 300000);
+    nmzp_val_free(v);
+    v = nmzp_decode_ex(b.data, b.len, 300000, 0, err, sizeof err); /* 300002 values: the map, its key, the array */
+    CHECK(v == NULL);
+    nmzp_val_free(v);
+    v = nmzp_decode_ex(b.data, b.len, 0, 0, err, sizeof err); /* no limit */
+    CHECK(v != NULL);
+    nmzp_val_free(v);
+    CHECK(nmzp_payload_within(b.data, b.len, 0, 0, &values, &depth) == 1 && values == 300003 && depth == 2);
+    CHECK(nmzp_payload_within(b.data, b.len, 262144, 32, &values, NULL) == 0);
+    CHECK(nmzp_payload_within(b.data, b.len - 1, 0, 0, NULL, NULL) == -1); /* cut short */
+    nmzp_buf_free(&b);
+    /* 40 levels: the writer nests past 32; the default reader refuses it, one of depth 64 reads it */
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_key(&w, "deep");
+    for (k = 1; k < 40; k++) nmzp_mw_arr(&w);
+    for (k = 1; k < 40; k++) nmzp_mw_end_arr(&w);
+    nmzp_mw_end_map(&w);
+    CHECK(!nmzp_mw_done(&w));
+    v = nmzp_decode(b.data, b.len, err, sizeof err);
+    CHECK(v == NULL);
+    nmzp_val_free(v);
+    v = nmzp_decode_ex(b.data, b.len, 0, 64, err, sizeof err);
+    CHECK(v != NULL);
+    nmzp_val_free(v);
+    CHECK(nmzp_payload_within(b.data, b.len, 0, 0, NULL, &depth) == 1 && depth == 40);
+    CHECK(nmzp_payload_within(b.data, b.len, 0, 39, NULL, NULL) == 0);
+    nmzp_buf_free(&b);
+    /* a writer left unfinished deep down frees what it holds */
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    for (k = 0; k < 50; k++) nmzp_mw_kstr(&w, "k", "v"), nmzp_mw_key(&w, "m"), nmzp_mw_map(&w);
+    nmzp_mw_free(&w);
+    nmzp_buf_free(&b);
+    /* a client's limits: the defaults, then its own (told to a server that announces payload-limits) */
+    nmzp_client_init(&c, "127.0.0.1", 1, NULL);
+    nmzp_client_limits_out(&c, &values, &depth);
+    CHECK(values == 262144 && depth == 32); /* before a WELCOME: the defaults */
+    nmzp_client_set_limits(&c, 2000000, 100);
+    CHECK(c.max_values_in == 2000000 && c.max_depth_in == 100);
+    nmzp_client_free(&c);
+}
+
 int main(void) {
     test_connect_errors();
     test_send_stall();
@@ -1189,6 +1260,7 @@ int main(void) {
     test_mpack_write();
     test_mpack_read();
     test_wide_payloads();
+    test_payload_limits();
     test_utf8();
     test_frames();
     test_hmac_auth();
