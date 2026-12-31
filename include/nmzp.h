@@ -99,12 +99,23 @@ nmzp_val *nmzp_decode(const void *p, size_t n, char *err, size_t errn);
 nmzp_val *nmzp_decode_ex(const void *p, size_t n, uint64_t max_values, int64_t max_depth, char *err, size_t errn);
 /* the same for any top-level value (test vectors) */
 nmzp_val *nmzp_decode_value(const void *p, size_t n, char *err, size_t errn);
+/* (1.3, round 6a) any top-level value, within max_values and max_depth (0: no limit), each str that is not valid
+ * UTF-8 repaired (U+FFFD for each maximal bad subpart) instead of refused: for bytes a program stored itself before
+ * its writer repaired them (a server's kept events), never for what a peer sends */
+nmzp_val *nmzp_decode_repair(const void *p, size_t n, uint64_t max_values, int64_t max_depth, char *err, size_t errn);
 /* (1.3) a payload's values and depth, counted without decoding it (nothing allocated), as far as needed: 1 =
  * within max_values and max_depth (0: no limit), 0 = past one (*values and *depth: how far it got), -1 = not
  * well formed (cut short, a byte not in the subset). values and depth may be NULL */
 int nmzp_payload_within(const void *p, size_t n, uint64_t max_values, int64_t max_depth, uint64_t *values,
                         int64_t *depth);
 void nmzp_val_free(nmzp_val *v);
+/* (1.3.0 of round 6a: split-messages, PROTOCOL §8.3) a message joined from a split stream: bounded by memory only.
+ * Its values are counted first (nothing allocated) and the decoded tree's memory checked against
+ * nmzp_memory_available; its depth stays within max_depth (0: no limit), a stack guard. NULL on error: *no_memory
+ * (may be NULL) = 1 when it did not fit the memory available, with a message in err */
+nmzp_val *nmzp_decode_joined(const void *p, size_t n, int64_t max_depth, int *no_memory, char *err, size_t errn);
+/* the memory a decoded tree of these bytes and values takes, about (the joined message's check) */
+uint64_t nmzp_decoded_cost(uint64_t bytes, uint64_t values);
 const nmzp_val *nmzp_get(const nmzp_val *map, const char *key); /* NULL if absent or not a map */
 const nmzp_val *nmzp_at(const nmzp_val *arr, size_t i);
 const char *nmzp_str(const nmzp_val *v);                       /* NULL unless a str */
@@ -179,8 +190,27 @@ void nmzp_f64_write(const double *v, size_t n_values, void *out);
 void nmzp_i32_read(const void *bin, size_t n_values, int32_t *out);
 void nmzp_i32_write(const int32_t *v, size_t n_values, void *out);
 
+/* (1.3.0 of round 6a: split-messages, PROTOCOL §8.3) A structured payload for a peer: 0 = it fits one frame
+ * (max_frame bytes, max_values values, max_depth deep; 0: no such limit), 1 = it must be split (more bytes or
+ * values), 2 = it nests deeper than max_depth (splitting does not help), -1 = not well formed */
+int nmzp_needs_split(const void *p, size_t n, uint32_t max_frame, uint64_t max_values, int64_t max_depth);
+/* A payload of frame type (NMZP_REQUEST, NMZP_RESPONSE or NMZP_EVENT) sent split for request id: the type with MORE
+ * and its head ({"op", "request_size"}, {"response_size"} or {"event_size"}: op is a request's operation), the
+ * encoded map in DATA frames of at most max_frame bytes (and at most 256 KiB), then END {"size", "sha256"}, with
+ * MORE when more_after (more frames of the request follow). send(user, type, flags, id, p, n): 0 = sent. abort
+ * (may be NULL) turning non-zero stops it between frames. 0 = sent, 1 = stopped by abort (the caller ends the
+ * request: ERROR cancelled), -1 = a send failed */
+typedef int (*nmzp_send_fn)(void *user, int type, int flags, uint32_t id, const void *p, size_t n);
+int nmzp_send_split(nmzp_send_fn send, void *user, int type, uint32_t id, int more_after, const char *op,
+                    const void *p, size_t n, uint32_t max_frame, const volatile int *abort);
+
 /* Valid UTF-8 (no overlong forms, no surrogates, at most U+10FFFF): 1 */
 int nmzp_utf8_valid(const char *s, size_t n);
+/* (1.3, round 6a) the bytes of a sequence at p that are one unit: *ok = 1 and its length when it is a valid UTF-8
+ * character, else *ok = 0 and the length of its maximal bad subpart (at least 1: what one U+FFFD replaces) */
+size_t nmzp_utf8_unit(const char *p, const char *end, int *ok);
+/* (1.3, round 6a) s added to b as valid UTF-8: each maximal bad subpart replaced by U+FFFD (EF BF BD) */
+void nmzp_utf8_fix(nmzp_buf *b, const char *s, size_t n);
 
 /* ----------------------------------------------------- frames (PROTOCOL §3) */
 
@@ -372,6 +402,9 @@ void nmzp_close_graceful(nmzp_socket s, int ms);
 /* stop both directions now: a thread blocked in nmzp_recv on s returns */
 void nmzp_shutdown(nmzp_socket s);
 const char *nmzp_sock_error(char *buf, size_t n); /* the last socket error, as text */
+/* (1.3.0 of round 6a) the memory this program can use now without swapping, in bytes (Linux MemAvailable, Windows'
+ * available physical memory, macOS' free, inactive and purgeable pages); 0 = not known (no check is made) */
+uint64_t nmzp_memory_available(void);
 
 /* ------------------------------------------------------------ client */
 
@@ -483,6 +516,12 @@ typedef struct nmzp_client {
      * _out: what the server reads, from WELCOME (the defaults from a server that does not say) */
     uint64_t max_values_in, max_values_out;
     int64_t max_depth_in, max_depth_out;
+    /* Since 1.3.0 of round 6a (capability split-messages, PROTOCOL §8.3): split_in, set before connecting
+     * (nmzp_client_init: 1): this program joins split messages, so its HELLO says "split": true to a server with the
+     * capability. split: the server's WELCOME said "split": true: answers and events past this program's limits come
+     * split (joined here, bounded by memory only), and a request past the server's goes split (bounded by memory
+     * only: max_message does not apply) */
+    int split_in, split;
 } nmzp_client;
 
 void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *token);

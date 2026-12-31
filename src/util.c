@@ -302,6 +302,52 @@ int nmzp_utf8_valid(const char *s, size_t n) {
     return 1;
 }
 
+size_t nmzp_utf8_unit(const char *ps, const char *pe, int *ok) {
+    const unsigned char *p = (const unsigned char *)ps, *end = (const unsigned char *)pe;
+    unsigned c = p[0], lo = 0x80, hi = 0xBF;
+    size_t k, i;
+    *ok = 0;
+    if (c < 0x80) {
+        *ok = 1;
+        return 1;
+    }
+    if (c >= 0xC2 && c <= 0xDF) k = 2;
+    else if (c >= 0xE0 && c <= 0xEF) {
+        k = 3;
+        if (c == 0xE0) lo = 0xA0;      /* (overlong) */
+        else if (c == 0xED) hi = 0x9F; /* (surrogates) */
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        k = 4;
+        if (c == 0xF0) lo = 0x90;      /* (overlong) */
+        else if (c == 0xF4) hi = 0x8F; /* (past U+10FFFF) */
+    } else {
+        return 1; /* a continuation byte, C0/C1, F5..FF */
+    }
+    for (i = 1; i < k; i++) {
+        unsigned x;
+        if (p + i >= end) return i;
+        x = p[i];
+        if (x < (i == 1 ? lo : 0x80) || x > (i == 1 ? hi : 0xBF)) return i;
+    }
+    *ok = 1;
+    return k;
+}
+
+void nmzp_utf8_fix(nmzp_buf *b, const char *s, size_t n) {
+    const char *p = s, *end = s + n, *run = s;
+    while (p < end) {
+        int ok;
+        size_t k = nmzp_utf8_unit(p, end, &ok);
+        if (!ok) {
+            nmzp_buf_add(b, run, (size_t)(p - run));
+            nmzp_buf_add(b, "\xEF\xBF\xBD", 3);
+            run = p + k;
+        }
+        p += k;
+    }
+    nmzp_buf_add(b, run, (size_t)(end - run));
+}
+
 /* -------------------------------------------------------------- names */
 
 int nmzp_name_valid(const char *name) {

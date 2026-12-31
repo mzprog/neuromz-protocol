@@ -40,6 +40,9 @@ static int last_error(void) { return WSAGetLastError(); }
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h> /* host_statistics64: the memory available */
+#endif
 typedef int sys_socket;
 #define SYS_BAD (-1)
 #define CLOSE close
@@ -536,6 +539,31 @@ int nmzp_random(void *p, size_t n) {
     }
     close(fd);
     return 0;
+#endif
+}
+
+/* (1.3.0 of round 6a) what a program can use now without swapping (the library's nmz_memory_available, the same
+ * sources): Linux MemAvailable (free memory plus the page cache the kernel gives back), Windows' available physical
+ * memory, macOS' free, inactive and purgeable pages; 0 = not known */
+uint64_t nmzp_memory_available(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? (uint64_t)m.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &n) != KERN_SUCCESS) return 0;
+    return (uint64_t)(vs.free_count + vs.inactive_count + vs.purgeable_count) * (uint64_t)sysconf(_SC_PAGESIZE);
+#else
+    char line[160];
+    unsigned long long kb = 0;
+    int found = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    while (!found && fgets(line, sizeof line, f)) found = sscanf(line, "MemAvailable: %llu kB", &kb) == 1;
+    fclose(f);
+    return found ? (uint64_t)kb * 1024u : 0;
 #endif
 }
 

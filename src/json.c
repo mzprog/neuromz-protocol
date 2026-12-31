@@ -89,26 +89,6 @@ static void put_utf8(nmzp_buf *b, unsigned long cp) {
     nmzp_buf_add(b, u, n);
 }
 
-/* length of a valid UTF-8 sequence at p (bytes before end), 0 if invalid */
-static size_t utf8_len(const unsigned char *p, const unsigned char *end) {
-    unsigned c = p[0];
-    size_t n, i;
-    unsigned long cp;
-    if (c < 0x80) return 1;
-    if (c >= 0xC2 && c <= 0xDF) n = 2, cp = c & 0x1F;
-    else if (c >= 0xE0 && c <= 0xEF) n = 3, cp = c & 0x0F;
-    else if (c >= 0xF0 && c <= 0xF4) n = 4, cp = c & 0x07;
-    else return 0;
-    if ((size_t)(end - p) < n) return 0;
-    for (i = 1; i < n; i++) {
-        if ((p[i] & 0xC0) != 0x80) return 0;
-        cp = (cp << 6) | (p[i] & 0x3Fu);
-    }
-    if ((n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF))
-        return 0;
-    return n;
-}
-
 static int parse_string(parser *ps, nmzp_buf *out) {
     ps->p++; /* the opening quote */
     while (ps->p < ps->end) {
@@ -163,9 +143,12 @@ static int parse_string(parser *ps, nmzp_buf *out) {
             continue;
         }
         {
-            size_t k = utf8_len((const unsigned char *)ps->p, (const unsigned char *)ps->end);
-            if (!k) return failp(ps, "invalid UTF-8 in a string");
-            nmzp_buf_add(out, ps->p, k);
+            /* (1.3, round 6a) a bad sequence is read as U+FFFD, not a file refused whole: a job's record written
+             * before it was repaired on the way out (a BPE sample cut inside a character) is read with the rest */
+            int ok;
+            size_t k = nmzp_utf8_unit(ps->p, ps->end, &ok);
+            if (ok) nmzp_buf_add(out, ps->p, k);
+            else nmzp_buf_add(out, "\xEF\xBF\xBD", 3);
             ps->p += k;
         }
     }
@@ -404,7 +387,22 @@ int nmzp_json_get_bool(const nmzp_json *obj, const char *key, int *out) {
 
 /* ------------------------------------------------------------- writer */
 
+static void json_escape_valid(nmzp_buf *b, const char *s, size_t n);
+
+/* (1.3, round 6a) always valid UTF-8 (each bad sequence as U+FFFD): a file this writes is one the parser reads */
 void nmzp_json_escape(nmzp_buf *b, const char *s, size_t n) {
+    nmzp_buf fixed;
+    if (nmzp_utf8_valid(s, n)) {
+        json_escape_valid(b, s, n);
+        return;
+    }
+    nmzp_buf_init(&fixed);
+    nmzp_utf8_fix(&fixed, s, n);
+    json_escape_valid(b, fixed.data ? (const char *)fixed.data : "", fixed.len);
+    nmzp_buf_free(&fixed);
+}
+
+static void json_escape_valid(nmzp_buf *b, const char *s, size_t n) {
     size_t i, run = 0;
     nmzp_buf_add(b, "\"", 1);
     for (i = 0; i < n; i++) {

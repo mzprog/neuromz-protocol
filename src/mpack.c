@@ -97,6 +97,7 @@ typedef struct dec {
     uint64_t max_values; /* (1.3) 0: no limit */
     int64_t max_depth;   /* (1.3) 0: no limit */
     int64_t deepest;
+    int fix;             /* (1.3, round 6a) a str that is not UTF-8: repaired (U+FFFD), not refused */
 } dec;
 
 static int failf(dec *d, const char *what) {
@@ -159,7 +160,21 @@ static void add_key(uint32_t *slots, size_t nslots, const char *k, size_t kn, ui
 /* the bytes of a str or bin: copied, NUL-terminated */
 static int take(dec *d, nmzp_val *v, size_t n, int is_str) {
     if (need(d, n)) return -1;
-    if (is_str && !nmzp_utf8_valid((const char *)d->p, n)) return failf(d, "a str that is not valid UTF-8");
+    if (is_str && !nmzp_utf8_valid((const char *)d->p, n)) {
+        nmzp_buf fixed;
+        if (!d->fix) return failf(d, "a str that is not valid UTF-8");
+        nmzp_buf_init(&fixed);
+        nmzp_utf8_fix(&fixed, (const char *)d->p, n);
+        nmzp_buf_add(&fixed, "", 1);
+        if (fixed.oom) {
+            nmzp_buf_free(&fixed);
+            return failf(d, "out of memory");
+        }
+        v->s = fixed.data; /* (the buffer's memory, NUL-terminated) */
+        v->len = fixed.len - 1;
+        d->p += n;
+        return 0;
+    }
     if (!(v->s = malloc(n + 1))) return failf(d, "out of memory");
     if (n) memcpy(v->s, d->p, n);
     v->s[n] = '\0';
@@ -380,11 +395,12 @@ static nmzp_val *value(dec *d, int64_t depth) {
     }
 }
 
-static nmzp_val *decode(const void *p, size_t n, int want_map, uint64_t max_values, int64_t max_depth, char *err,
-                        size_t errn) {
+static nmzp_val *decode_fix(const void *p, size_t n, int want_map, uint64_t max_values, int64_t max_depth, int fix,
+                            char *err, size_t errn) {
     dec d;
     nmzp_val *v;
     memset(&d, 0, sizeof d);
+    d.fix = fix;
     d.p = d.start = (const unsigned char *)p;
     d.end = d.p + n;
     d.err = err;
@@ -406,6 +422,15 @@ static nmzp_val *decode(const void *p, size_t n, int want_map, uint64_t max_valu
     return v;
 }
 
+static nmzp_val *decode(const void *p, size_t n, int want_map, uint64_t max_values, int64_t max_depth, char *err,
+                        size_t errn) {
+    return decode_fix(p, n, want_map, max_values, max_depth, 0, err, errn);
+}
+
+nmzp_val *nmzp_decode_repair(const void *p, size_t n, uint64_t max_values, int64_t max_depth, char *err, size_t errn) {
+    return decode_fix(p, n, 0, max_values, max_depth, 1, err, errn);
+}
+
 nmzp_val *nmzp_decode(const void *p, size_t n, char *err, size_t errn) {
     return decode(p, n, 1, NMZP_MAX_VALUES, NMZP_MAX_DEPTH, err, errn);
 }
@@ -414,6 +439,41 @@ nmzp_val *nmzp_decode_ex(const void *p, size_t n, uint64_t max_values, int64_t m
 }
 nmzp_val *nmzp_decode_value(const void *p, size_t n, char *err, size_t errn) {
     return decode(p, n, 0, NMZP_MAX_VALUES, NMZP_MAX_DEPTH, err, errn);
+}
+
+/* (1.3.0 of round 6a) a decoded tree's memory, about: each value a node, its place in its container and the
+ * allocator's own words, and the bytes again (strings, keys and bins are copied out of the payload) */
+uint64_t nmzp_decoded_cost(uint64_t bytes, uint64_t values) {
+    const uint64_t per = (uint64_t)sizeof(nmzp_val) + 2 * (uint64_t)sizeof(void *) + 32;
+    if (values > (UINT64_MAX - bytes) / per) return UINT64_MAX;
+    return bytes + values * per;
+}
+
+/* (1.3.0 of round 6a: split-messages) a joined message: no bound on its values but the memory */
+nmzp_val *nmzp_decode_joined(const void *p, size_t n, int64_t max_depth, int *no_memory, char *err, size_t errn) {
+    uint64_t values = 0, avail, need;
+    int64_t depth = 0;
+    int w;
+    if (no_memory) *no_memory = 0;
+    if (err && errn) err[0] = '\0';
+    w = nmzp_payload_within(p, n, 0, max_depth, &values, &depth);
+    if (w < 0) return decode(p, n, 1, 0, max_depth, err, errn); /* (its own message: where it is cut short) */
+    if (w == 0) {
+        if (err && errn)
+            snprintf(err, errn, "the message nests deeper than the %lld levels read here", (long long)max_depth);
+        return NULL;
+    }
+    avail = nmzp_memory_available();
+    need = nmzp_decoded_cost(n, values);
+    if (avail > 0 && need > avail) {
+        if (no_memory) *no_memory = 1;
+        if (err && errn)
+            snprintf(err, errn, "the message (%.1f MiB, %llu values) needs about %.1f MiB of memory to be read, and %.1f "
+                     "MiB are available", (double)n / 1048576.0, (unsigned long long)values, (double)need / 1048576.0,
+                     (double)avail / 1048576.0);
+        return NULL;
+    }
+    return decode(p, n, 1, 0, max_depth, err, errn);
 }
 
 /* (1.3) a value's bytes passed over, its values counted (an explicit stack: no recursion, whatever the depth) */
@@ -657,18 +717,33 @@ static int too_long(nmzp_mw *w, size_t n) {
     return 1;
 }
 
-void nmzp_mw_key(nmzp_mw *w, const char *k) {
-    size_t n = strlen(k);
-    if (too_long(w, n)) return;
-    before(w, 1);
-    put_str(w->b, k, n);
+/* (1.3, round 6a) a str's bytes as valid UTF-8, always: text a model made (a BPE model can stop inside a character)
+ * or a file held is sent with each bad sequence as U+FFFD (PROTOCOL §4.1), never as a payload the other side
+ * refuses whole */
+static void put_text(nmzp_mw *w, int key, const char *s, size_t n) {
+    nmzp_buf fixed;
+    if (too_long(w, n)) return; /* (its bytes not read) */
+    if (nmzp_utf8_valid(s, n)) {
+        before(w, key);
+        put_str(w->b, s, n);
+        return;
+    }
+    nmzp_buf_init(&fixed);
+    nmzp_utf8_fix(&fixed, s, n);
+    if (fixed.oom) { /* (out of memory) */
+        w->bad = 1;
+        return;
+    }
+    if (!too_long(w, fixed.len)) {
+        before(w, key);
+        put_str(w->b, fixed.data ? (const char *)fixed.data : "", fixed.len);
+    }
+    nmzp_buf_free(&fixed);
 }
 
-void nmzp_mw_strn(nmzp_mw *w, const char *s, size_t n) {
-    if (too_long(w, n)) return;
-    before(w, 0);
-    put_str(w->b, s, n);
-}
+void nmzp_mw_key(nmzp_mw *w, const char *k) { put_text(w, 1, k, strlen(k)); }
+
+void nmzp_mw_strn(nmzp_mw *w, const char *s, size_t n) { put_text(w, 0, s, n); }
 
 void nmzp_mw_str(nmzp_mw *w, const char *s) {
     if (!s) nmzp_mw_nil(w);

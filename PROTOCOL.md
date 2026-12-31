@@ -238,6 +238,18 @@ for the others) when:
   as in PHP, Java or JavaScript's BigInt);
 * it uses a byte of §4.1's "not in the subset".
 
+**Text that is not whole UTF-8 (1.3, round 6a).** A writer never sends a
+`str` that is not valid UTF-8, whatever text it was given: a model's
+generation that stops inside a character (a BPE model's tokens are bytes),
+a label or a name read from a file, a record kept from an older program.
+It sends such text with each maximal bad subpart (Unicode §3.9, "U+FFFD
+substitution of maximal subparts") replaced by U+FFFD, and the rest as it
+is. The reader stays strict: a payload with a `str` that is not valid UTF-8
+is still invalid, so one bad byte would otherwise lose the whole answer or
+event (a `jobs.list` of a job with a BPE sample). The C library's writers
+(`nmzp_mw_str`, `nmzp_mw_strn`, `nmzp_mw_key`) do this; bytes that must
+arrive exactly travel as `bin` (§4.4).
+
 Readers must not trust counts: an array that claims 4 billion values in a
 payload of 20 bytes is simply cut short (every value takes at least one
 byte).
@@ -388,6 +400,7 @@ client will speak), then a map:
 | `"wide_sizes"` | bool | optional (1.3): `true` = the client reads sizes of data past 2³¹ − 1 whole, so the server may send them (§4.5); sent to a server that announces `wide-sizes`. Without it the server sends none |
 | `"max_values"` | int | optional (1.3): the most values the client reads in one payload, when more than 262 144 (§4.2); sent to a server that announces `payload-limits`. Without it the server sends at most 262 144 |
 | `"max_depth"` | int | optional (1.3): the deepest nesting the client reads, when more than 32 (§4.2); as `max_values` |
+| `"split"` | bool | optional (1.3, round 6a): `true` = the client sends and reads messages split (§8.4), so nothing is refused for its size; sent to a server that announces `split-messages`. Without it the server keeps the limits above |
 
 ### 5.3 WELCOME (server → client)
 
@@ -411,6 +424,7 @@ A map:
 | `"heartbeat_s"` | int | the server answers a PING within this many seconds while the connection lives (§10) |
 | `"max_values"` | int | with `payload-limits` (1.3): the most values a request may hold (§4.2) |
 | `"max_depth"` | int | with `payload-limits` (1.3): the deepest nesting a request may hold (§4.2) |
+| `"split"` | bool | `true` (1.3, round 6a) when the HELLO said `split` and the server has `split-messages`: from now on a message past the other side's limits goes split, both ways (§8.4) |
 
 ### 5.4 Versions
 
@@ -869,6 +883,36 @@ S: END             {"size": 5243021, "sha256": <32 bytes>}
 With a server that does not announce the capability, a client keeps its
 requests within a frame, as in 1.0.
 
+### 8.4 Messages past the other side's limits: split (1.3, round 6a)
+
+When both sides say `split` (HELLO and WELCOME, capability `split-messages`), a message that one frame
+or one payload's limits (`max_frame`, `max_values`, §4.2) cannot hold is **split**: its encoded map goes as
+§8.3's stream, and the other side joins the parts and reads the whole. Nothing is cut and nothing is refused for
+its size; the only bound is the memory the reader has (`out_of_memory`, said before the first byte when the head's
+size cannot fit). A list of jobs with one of 300 000 tags, a request of a million values, a subscription's head
+with a job too large for one payload, all arrive whole.
+
+```
+S: RESPONSE MORE   {"response_size": 2900011}                 (an answer; a request's head is {"op", "request_size"})
+S: DATA     MORE   <the encoded map, in frames of at most max_frame>
+S: END             {"size": 2900011, "sha256": <32 bytes>}
+```
+
+* **Which messages**: a REQUEST (head `{"op", "request_size"}`), a RESPONSE (head `{"response_size"}`: a whole
+  answer, or the head of a download or a subscription, §8.2, §9), and an EVENT (head `{"event_size"}`; the joined
+  bytes are the whole event, `{"event", "seq", "data"}`). The parts are DATA frames, of at most the receiver's
+  `max_frame`; END has `size` and `sha256` of the joined bytes, as a stream's (`integrity_error` when they differ).
+* **What follows**: END of a split answer is the end of the answer, without `MORE`. END of a split head of a
+  download or a subscription, and of a split EVENT that is not the last, has `MORE`: the frames of that request go
+  on after it (the download's DATA, the next EVENT) as they would after the head.
+* **The limits that stay**: a joined message is read as one payload with no bound on its values, and still at most
+  `max_depth` deep (`payload_too_large` deeper: the reader's stack). `max_message` (§8.3) does not bound a split
+  message.
+* **Old programs**: without `split` in both the HELLO and the WELCOME nothing is split, and a message past the
+  limits is `payload_too_large` as before (1.3's round 5e). A program that splits sends nothing split to a server
+  without the capability, and a server sends nothing split to a client that did not say `split`.
+* An ERROR always fits a frame.
+
 ## 9. Events
 
 Training progress is pushed by the server on the same connection.
@@ -887,7 +931,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 | event | `seq` | `data` |
 |---|---|---|
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
-| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below); `measured_in_training`: true (1.3.0) when loss and accuracy were measured as the epoch trained (a job of one epoch; see `result`, §13.3) |
+| `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below); `measured_in_training`: true (1.3.0) when loss and accuracy were measured as the epoch trained (a job of one epoch; see `result`, §13.3); `val_losses` and `val_accuracies` (capability `val-per-file`, 1.3, round 6a): with several validation datasets (`validations`), each one's loss and accuracy (float or nil), in the order of `validations`, from the one validation pass; `val_loss` stays the joined set's |
 | `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
 | `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
 | `note` | ≥ 1 | `{"note": str}`: something the job says once, in plain words (1.3, round 5e, capability `weights-only-versions`: its model's file held no optimizer state, so the state starts from zero, §12.2); the job object's `notes` has it too |
@@ -1151,6 +1195,9 @@ comes from.
 | `models.set` | `name`, `settings` (or `options`, `args`), `normalize`?, `length`?, `temperature`?, `end`? | `train` (its owner, the project's owner) or `admin` | `{"model": model, "config": str, "normalize"?, "generate"?}`: the training settings stored with the model, written into its **current version** (no new version). With capability `generate-settings` a text model's generation settings too: `length` (int, 0: none), `temperature` (float, 0: none, generation then uses 0.7), `end` (str, `""`: none); the reply's `generate` is `{"length", "temperature" (the one generation uses), "end"}`. `invalid_argument` for a model that is not a text model. With capability `training-settings`, `settings` is a map of training settings by name, each value a str as the program's `set` takes it (`{"lr": "0.005", "batch": "16", "shuffle": "off", "loss": "huber"}`; the names: optimizer lr schedule batch epochs loss momentum beta1 beta2 eps weight-decay decay-all warmup step-size gamma min-lr lr-steps target-loss shuffle val patience clip seq-len carry), applied after `options`; a bad name or value is `invalid_argument` naming it and changes nothing; the reply's `training` is every setting by name, as `settings` takes them |
 | `models.grow` | `name`, `add` (int ≥ 1; the memory the new blocks take is the only bound), `new_name`?, `save`? | `train` (its owner, the project's owner) or `admin` | `{"added": int, "model": model, "line"?: str}`: `add` Transformer blocks after the model's last, each made as it is and passing its input through (the weights that write into the residual stream start at zero), so the outputs stay the same; the old weights keep their optimizer state, the new ones start without. A **new version** of the model (`conflict` while a training job of it is queued or running), or with `new_name` a new model (the source unchanged; `conflict` if the name is taken). `invalid_argument` for a model without blocks; `line` as `models.create`'s (capability `model-grow`, 1.2.0) |
 | `models.reinit` | `name`, `seed`? (int ≥ 0; without it a random one, returned) | `train` (its owner, the project's owner) or `admin` | `{"model": model, "seed": int}`: new random weights, the steps and the optimizer state reset: a **new version** |
+| `models.tokenize` | `name` (a model or `MODEL@LABEL`), `text` (str), `special`? (bool, default true) | `read` | `{"model", "version", "tokenizer": "bpe"\|"characters", "count": int, "ids": bin (i32), "tokens": [bin], "labels": [str], "unknown": int, "special_ids": [int]}` (capability `tokenize`, 1.3 round 6a): how the model's tokenizer cuts the text, as training and generation read it: `ids` the units in order, `tokens[k]` the bytes of the text that unit k stands for (a BPE token need not be whole UTF-8, so bin), `labels[k]` the unit as the program's views show it (`␣the`, `⏎`, `\xNN`). `special` true: a special token's text (`<\|endoftext\|>`) is that token, as training data and a prime are read; false: read as plain text. A character model reads the text as its vocabulary does (its normalisation); a character not in the vocabulary has id −1 and counts in `unknown`. `special_ids`: the tokenizer's special tokens (none for characters). `invalid_argument` for a model that reads no text. A long text and its answer travel split (§8.4) |
+| `models.vocab` | `name`, `limit`?, `cursor`? | `read` | a page (§7.5, default 1000) of the vocabulary (capability `vocab-review`, 1.3 round 6a): `{"model", "version", "tokenizer": "bpe"\|"characters", "size": int, "target": int\|nil, "rules"?: {"digits": "grouped"\|"runs"\|int, "max_repeat": int, "symbols_apart": bool}, "source": {"dataset", "sha256", "bytes"}\|nil, "required"?: int, "removed"?: int, "required_tokens"?: [bin], "removed_tokens"?: [bin], "editable": bool, "why_not"?: str, "items": [unit], "next": str\|nil}`. A unit is `{"id", "bytes": bin, "text"?: str (when the bytes are whole UTF-8), "label": str, "merge"?: [left, right] (the two tokens the merge that makes it joins), "required"?: true, "special"?: true, "count"?: int (a character vocabulary's count)}`. `target`, `rules` and `source` say how a tokenizer learned when the model was made (`new --bpe N --vocab DATASET`) was built; nil for an imported one, an older one, or characters. `required_tokens` and `removed_tokens` are the tokens themselves (the required ones as given; the removed ones, with those that went with them, over every removal so far). `editable`: whether `models.vocab_remove` would be taken now; `why_not` says why not, in a sentence |
+| `models.vocab_remove` | `name`, `tokens`? ([str or bin]: a token's bytes, or its label), `ids`? ([int]), `dry_run`? (bool), `version`? (int) | `train` (its owner, the project's owner) or `admin` | (capability `vocab-review`) tokens removed from a tokenizer learned when the model was made, before it trains; every token built on one of them goes too, and the tokenizer is learned again from the same dataset (it must be there, unchanged) with the same rules and required tokens, back to its size. `dry_run`: `{"dry_run": true, "remove": [unit], "count", "size", "target", "version"}`: what would go (each unit `{"id", "bytes", "text"?, "label", "asked"?: true}`, `asked` for the ones named), nothing changed. Else `{"dry_run": false, "removed": [unit], "count", "target", "added": [unit] (the tokens that took the places, ids of the new tokenizer; it may list more than `removed`, as the whole vocabulary is learned again), "size", "model": model}`: a **new version** of the model. `version`: refused (`conflict`) when the model is no longer that version, so a yes to a dry run's list removes what it listed. Refused at once, the dry run too, each with a sentence: a saved version (`invalid_argument`), characters or a tokenizer not learned here (`invalid_argument`), a model that has trained, has saved versions, or has a training job waiting, running or done (`conflict`), a token not in the vocabulary, a byte, `<\|endoftext\|>` or a required token (`invalid_argument`), its dataset gone (`not_found`) or changed (`conflict`) |
 
 **Checkpoints** (capability `job-metrics`): `jobs.train` takes
 `checkpoint_every` (int 0 or more, epochs; 1.2: at most 100000; default the server's setting,
@@ -1197,6 +1244,10 @@ option `--accumulate N` in `args` makes each update the mean gradient of
 N mini-batches (`--batch` rows each), in the memory of one; the schedules
 count updates. A training job's `result` has `batch_size` and
 `accumulate`.
+
+**Collapse checks' rows** (capability `count-options`, 1.3 round 6a): `jobs.train` `health_rows` (int ≥ 1):
+the rows the collapse checks (§9) look at, at most a mini-batch; default the server's (the reference server's
+`[jobs] health_rows`, 256).
 
 **Samples** (capability `train-sample`, 1.2.0): `jobs.train` of a text
 model takes `sample` (str, 1 or more bytes) and `sample_length` (int 1 or
@@ -1257,10 +1308,13 @@ as it was made. The answer:
 ```
 {"plan": {"model": "books", "stages": 12, "batch": "b4", "split_mb": 10, "split_rows": 10000,
           "datasets": [{"dataset": "books", "bytes": 125829120, "parts": 12}], "cut": "per_stage",
-          "items": [{"k": 1, "job": "j31", "label": "stage61", "datasets": ["books.p01"], "bytes": 10485760,
+          "items": [{"k": 1, "job": "j31", "label": "stage61", "version": "books@stage61", "datasets": ["books.p01"], "bytes": 10485760,
                      "schedule_from": 0.0, "schedule_span": 0.0833}, ...]},
  "jobs": [job, ...]}
 ```
+
+An item's `version` (capability `batch-pause`, 1.3 round 6a) is the version its stage saves, whole: `MODEL@LABEL`
+(the copy's name with `output_model`).
 
 `rows` in a CSV dataset's and stage's entries; one stage: no `batch`
 of its own, `label` only when given. A stage's job object has `"stage":
@@ -1887,7 +1941,8 @@ postpones that, up to the setting `max_keep_alive_minutes` (§12.9; more is
   target;
 * `text` (str), for a text model: the distribution of the next character,
   or, for a model that reads BPE tokens (1.1), of the next token: the ten
-  most likely, each `{"char": str, "p": float}`, or `{"token": str, "id":
+  most likely (`top`, int ≥ 1: that many, capability `count-options`, 1.3 round 6a), the likeliest first, each
+  `{"char": str, "p": float}`, or `{"token": str, "id":
   int, "p": float}` with the token shown as the views show it (a space
   as `␣`, a line break as `⏎`, a tab as `\t`, another control character
   or a byte that is no whole character as `\xNN`).
@@ -1921,7 +1976,8 @@ default the library's).
 ```
 
 `confusion[t][p]`: samples of true class `t` predicted as `p` (classifiers
-with 2–100 outputs; else nil — regression, where `accuracy` is nil, has
+with 2–100 outputs, or 2 to `confusion_max` (int ≥ 2, capability `count-options`, 1.3 round 6a), and nil when the
+memory has no room for it; else nil — regression, where `accuracy` is nil, has
 none); `perplexity` for text models. With capability `output-accuracy`, a
 model with several bce outputs adds `output_accuracy` (each output's
 accuracy, p >= 0.5; nil for another loss's output; `accuracy` is their
@@ -2223,7 +2279,8 @@ only), and a `read` session makes `read` tokens only.
 |---|---|---|---|
 | `projects.list` | `limit`?, `cursor`? | `read` | a page of the projects one is a member of (every one for an admin), sorted by name |
 | `projects.describe` | `name`? | a member, or `admin` | the project (§13.7) (default: one's default project) |
-| `projects.create` | `name`, `owner`? (admin) | `train` | the project; the caller (or `owner`) is its owner; `conflict` if the name is taken |
+| `projects.create` | `name`, `owner`? (admin), `description`? (str) | `train` | the project; the caller (or `owner`) is its owner; `conflict` if the name is taken |
+| `projects.set` | `name`, `description` (str; `""` or nil: none) | its owner, or `admin` | the project (capability `project-info`, 1.3 round 6a): its description, any length, kept with the accounts |
 | `projects.delete` | `name`, `force`? (bool) | its owner, or `admin` | `{}`; `conflict` while it has queued or running jobs, or models and datasets (without `force`: with it they are deleted too). `"default"` stays |
 | `projects.grant` | `name`, `user`, `role` (`reader`, `trainer`, `owner`) | its owner, or `admin` | the project |
 | `projects.revoke` | `name`, `user` | its owner, or `admin` | the project; the project's owner stays |
@@ -2297,6 +2354,8 @@ progress.
 | `batches.list` | `limit`?, `cursor`? | `read` | a page of `[batch]`, newest first |
 | `batches.status` | `id` | `read` | the batch |
 | `batches.cancel` | `id` | `train` | the batch: its queued and running jobs (one's own, or every one for the project's owner) are cancelled |
+| `batches.pause` | `id` | `train` | `{"batch": batch, "paused": [id]}` (capability `batch-pause`, 1.3 round 6a): every waiting job of the batch (queued or held; one's own, or every one for the project's owner) is paused as `jobs.pause` pauses one. The running job finishes and nothing more of the batch starts: a plan stops after its current stage. Kept over a restart. `conflict` when nothing waits, or everything waiting is paused already |
+| `batches.resume` | `id` | `train` | `{"batch": batch, "resumed": [id]}`: the jobs a user paused start again, in their order. A job the server paused (its `waiting` says why: it failed, or did not fit in memory) is left for `jobs.resume`, which runs it again; `conflict` when no job is paused, saying how many the server paused |
 | `batches.delete` | `id` | `train` (its owner, the project's owner) or `admin` | `{"deleted": id, "jobs": int}`: a finished batch and its jobs are forgotten (capability `jobs-delete`); `conflict` while one of its jobs is not finished, `forbidden` when it holds another user's jobs and the caller is not the project's owner |
 
 A job joins a batch with `"batch": id` in `jobs.train`; `jobs.list` with
@@ -2327,6 +2386,11 @@ text models (any length). `training_job`: the job that trains it now, or
 absent. `classes` is present when the model has class names. `config` may
 also hold `weight_decay`, `seq_len`, `val`, `clip`, `patience` when they
 apply.
+With capability `model-summary` (1.3, round 6a), in lists too: `kind` (str), the model's kind in one word as the
+program's lists say it (`text`, `image-text`, `diffusion`, `image`, `series`, `classifier`, `regression`), and for a
+text model `context` (int): the positions it reads at once, 0 for a recurrent one (it reads any length; its training
+sequence is `config`'s `seq_len`). A model stored by an older server lists without them until the server has read
+its file again, which it does once, in the background, after it starts.
 
 ### 13.2 Dataset
 
@@ -2389,7 +2453,9 @@ just before it on its model, else the one that runs on it (1.3, round 5e:
 it was the running one first, so every stage of a plan named the stage
 running then, and a state told once by an event soon named a stage long
 ended). `parts`, `optimizer_state` and `notes` (1.3, round 5e): §12.4
-plans and §12.2. `progress` is nil until the job starts. A running importance job has
+plans and §12.2. `progress` is nil until the job starts. With several validation datasets (capability
+`val-per-file`, 1.3 round 6a), `progress` has `val_losses` and `val_accuracies` (each one's, the last epoch's,
+float or nil, in the order of `validations`) and a training `result` has them at its best epoch. A running importance job has
 `partial` once a group is finished (capability `importance-groups`, §12.4). `result` (when it succeeded, or
 was cancelled after at least one batch): `{"epochs": int, "loss",
 "accuracy", "val_loss", "val_accuracy" (float or nil), "psnr", "val_psnr" (an
@@ -2429,6 +2495,8 @@ retention applies, else nil) and, when the retention says so,
 `state`: `empty`, `queued`, `running`, then `succeeded`, `failed`,
 `cancelled` or `interrupted` (the worst of its jobs). `total_unknown`
 counts jobs that have not started, whose batches are not known yet.
+`paused` (capability `batch-pause`, 1.3 round 6a): its waiting jobs that are paused, by a user (`jobs.pause`,
+`batches.pause`) or by the server (a failure, too little memory).
 
 ### 13.6 User and token
 
@@ -2447,6 +2515,11 @@ counts jobs that have not started, whose batches are not known yet.
 ```
 
 `default` is true for the caller's default project; `usage` is bytes.
+With capability `project-info` (1.3, round 6a): `description` (str or nil: its owner's words, `projects.set`);
+and where `usage` is given (`projects.list`, `.describe`, `.set`), `usage_detail`
+`{"models", "client_models", "datasets", "jobs", "uploads", "imports"}` (bytes: what `usage` adds up; "the rest" is
+jobs, uploads and imports) and `last_used` (a time, or nil: never): the latest time one of its models or datasets
+was made, changed or read, or one of its jobs was submitted, started or finished.
 
 ### 13.8 Binary datasets (`.nmzd`)
 
@@ -2665,6 +2738,14 @@ name optional parts; in protocol 1 so far:
 | `delete-preview` | `dry_run` of `models.delete`, `datasets.delete`, `datasets.truncate`; their `listed`, `freed`, `kept` (§12.2) (1.3.0, round 5e) |
 | `weights-only-versions` | older saved versions keep their weights only (`[storage] version_optimizer_state`); a model's `weights_only`; a job's `optimizer_state`, `notes`, the `note` event (§12.2) (1.3.0, round 5e) |
 | `payload-limits` | WELCOME's `max_values` and `max_depth`, HELLO's: payloads past 262 144 values or depth 32 both ways when both say so (§4.2) (1.3.0, round 5e) |
+| `split-messages` | HELLO's and WELCOME's `split`: a message past the other side's limits goes split and is joined, both ways (§8.4) (1.3.0, round 6a) |
+| `tokenize` | `models.tokenize`: how a model's tokenizer or vocabulary cuts a text (§12.2) (1.3.0, round 6a) |
+| `vocab-review` | `models.vocab` (the whole vocabulary, a page at a time) and `models.vocab_remove` (tokens removed before a model trains, the places learned again from the same data) (§12.2) (1.3.0, round 6a) |
+| `model-summary` | a model's `kind` and a text model's `context` in lists and descriptions (§13.1) (1.3.0, round 6a) |
+| `batch-pause` | `batches.pause`, `batches.resume`; a batch's `paused`; a plan's items' `version` (§12.4, §12.10, §13.5) (1.3.0, round 6a) |
+| `project-info` | a project's `usage_detail`, `description`, `last_used`; `projects.set`; `projects.create` `description` (§12.8, §13.7) (1.3.0, round 6a) |
+| `val-per-file` | `val_losses`, `val_accuracies` in `epoch` events, a job's `progress` and `result` (§9, §13.3) (1.3.0, round 6a) |
+| `count-options` | `models.predict` `top`, `models.test` `confusion_max`, `jobs.train` `health_rows` (§12.4, §12.5) (1.3.0, round 6a) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |

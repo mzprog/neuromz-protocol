@@ -76,7 +76,7 @@ static void test_json(void) {
     /* invalid inputs: never a crash, always a message */
     {
         static const char *const bad[] = {"", "{", "[1,]", "{\"a\" 1}", "01", "1.", "-", "\"\\x\"", "\"\x01\"", "tru",
-                                          "[1 2]", "{\"a\":1,}", "\"\\ud800\"", "\"\xc3\x28\"", "\"\xed\xa0\x80\"",
+                                          "[1 2]", "{\"a\":1,}", "\"\\ud800\"",
                                           "1e", "nul", "\"abc", "[[[]", "1 2", "{1:2}", NULL};
         int i;
         for (i = 0; bad[i]; i++) {
@@ -84,6 +84,18 @@ static void test_json(void) {
             j = nmzp_json_parse(bad[i], strlen(bad[i]), 0, err, sizeof err);
             CHECK(j == NULL && err[0]);
             if (j) fprintf(stderr, "  accepted: %s\n", bad[i]);
+            nmzp_json_free(j);
+        }
+    }
+    { /* (1.3, round 6a) bad UTF-8 in a string is read as U+FFFD for each maximal bad subpart, not refused: a file
+       * written before the writers repaired it (a BPE sample cut inside a character) is read with the rest */
+        static const char *const in[] = {"\"\xc3\x28\"", "\"\xed\xa0\x80\"", "\"ab\xe4\xb8\"", "\"\xf0\x9f\x98\"", NULL};
+        static const char *const want[] = {"\xef\xbf\xbd(", "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd", "ab\xef\xbf\xbd",
+                                          "\xef\xbf\xbd", NULL};
+        int i;
+        for (i = 0; in[i]; i++) {
+            j = nmzp_json_parse(in[i], strlen(in[i]), 0, err, sizeof err);
+            CHECK(j && nmzp_json_str(j) && !strcmp(nmzp_json_str(j), want[i]));
             nmzp_json_free(j);
         }
     }
@@ -992,7 +1004,7 @@ static void test_wide_client(void) {
         CHECK(c.max_message == (1ULL << 33) && c.max_message_out == (1ULL << 33));
         op_req(&q, "big", -1); /* response_size 2^32 + 10, 10 bytes: not read as 10 */
         CHECK(nmzp_call(&c, &q, &out, &e) == 1 && e.code == NMZP_E_INTEGRITY &&
-              strstr(nmzp_error_message(&e), "response_size (4294967306 bytes)") && out == NULL);
+              strstr(nmzp_error_message(&e), "announced size (4294967306 bytes)") && out == NULL);
         nmzp_buf_free(&q);
         op_req(&q, "download", -1); /* END's size 2^32 + 10 for 10 bytes: not read as 10 */
         nmzp_buf_init(&got);
@@ -1253,6 +1265,192 @@ static void test_payload_limits(void) {
     nmzp_client_free(&c);
 }
 
+/* (round 6a: split-messages) a message past the other's limits: nmzp_needs_split says so, nmzp_send_split sends
+ * it as head, DATA and END (the joined bytes are the message), nmzp_decode_joined reads it bounded by memory only */
+static int split_put(void *user, int type, int flags, uint32_t id, const void *p, size_t n) {
+    return nmzp_frame_put((nmzp_buf *)user, type, flags, id, p, n);
+}
+
+/* (1.3, round 6a) the writers send valid UTF-8 whatever they are given: each maximal bad subpart as U+FFFD */
+static void test_utf8_repair(void) {
+    static const char *const in[] = {"hello", "hello\xe4\xb8", "\xc0\xaf", "\xed\xa0\x80x", "a\xf0\x9f\x98", "\xff",
+                                     "\xf4\x90\x80\x80", "\xe2\x82\xac\xf0\x9f\x98\x80", "\x80\x80", NULL};
+    static const char *const out[] = {"hello", "hello\xef\xbf\xbd", "\xef\xbf\xbd\xef\xbf\xbd",
+                                      "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbdx", "a\xef\xbf\xbd", "\xef\xbf\xbd",
+                                      "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd",
+                                      "\xe2\x82\xac\xf0\x9f\x98\x80", "\xef\xbf\xbd\xef\xbf\xbd", NULL};
+    int i;
+    for (i = 0; in[i]; i++) {
+        nmzp_buf b, jb;
+        nmzp_mw w;
+        nmzp_jw jw;
+        nmzp_val *v;
+        nmzp_json *j;
+        char err[128];
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "text", in[i]);
+        nmzp_mw_kstr(&w, in[i], "as a key");
+        nmzp_mw_end_map(&w);
+        v = nmzp_decode(b.data, b.len, err, sizeof err);
+        CHECK(v && nmzp_get_str(v, "text") && !strcmp(nmzp_get_str(v, "text"), out[i]) &&
+              nmzp_get_str(v, out[i]) && !strcmp(nmzp_get_str(v, out[i]), "as a key"));
+        if (!v) fprintf(stderr, "  not decoded (%d): %s\n", i, err);
+        nmzp_val_free(v);
+        nmzp_buf_free(&b);
+        nmzp_buf_init(&jb);
+        nmzp_jw_init(&jw, &jb);
+        nmzp_jw_obj(&jw);
+        nmzp_jw_key(&jw, "text");
+        nmzp_jw_str(&jw, in[i]);
+        nmzp_jw_end_obj(&jw);
+        CHECK(nmzp_utf8_valid(jb.data, jb.len));
+        j = nmzp_json_parse(jb.data, jb.len, 0, err, sizeof err);
+        CHECK(j && nmzp_json_get_str(j, "text") && !strcmp(nmzp_json_get_str(j, "text"), out[i]));
+        nmzp_json_free(j);
+        nmzp_buf_free(&jb);
+    }
+    { /* bytes stored before the writers repaired them: refused by the decoder, read by nmzp_decode_repair */
+        static const unsigned char raw[] = {0x81, 0xa1, 't', 0xa3, 'a', 0xe4, 0xb8};
+        nmzp_val *v = nmzp_decode(raw, sizeof raw, NULL, 0);
+        CHECK(v == NULL);
+        v = nmzp_decode_repair(raw, sizeof raw, 0, 0, NULL, 0);
+        CHECK(v && nmzp_get_str(v, "t") && !strcmp(nmzp_get_str(v, "t"), "a\xef\xbf\xbd"));
+        nmzp_val_free(v);
+    }
+    { /* a long text cut inside a character: the rest whole */
+        static char big[70000];
+        nmzp_buf b;
+        nmzp_mw w;
+        nmzp_val *v;
+        memset(big, 'a', sizeof big - 2);
+        big[sizeof big - 2] = '\xe4';
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_key(&w, "t");
+        nmzp_mw_strn(&w, big, sizeof big - 1);
+        nmzp_mw_end_map(&w);
+        v = nmzp_decode(b.data, b.len, NULL, 0);
+        {
+            const nmzp_val *t = nmzp_get(v, "t");
+            CHECK(t && t->type == NMZP_STR && t->len == sizeof big - 2 + 3 && !memcmp(t->s + t->len - 3, "\xef\xbf\xbd", 3));
+        }
+        nmzp_val_free(v);
+        nmzp_buf_free(&b);
+    }
+}
+
+static void test_split(void) {
+    nmzp_buf b, out, joined;
+    nmzp_mw w;
+    nmzp_val *v, *hv;
+    char err[200];
+    int k, code = 0, frames = 0, nomem = 0, ends = 0;
+    size_t at = 0, used = 0;
+    const unsigned char *pl;
+    nmzp_frame_head h;
+    unsigned char digest[32];
+    volatile int stop = 1;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "op", "jobs.train");
+    nmzp_mw_key(&w, "tags");
+    nmzp_mw_arr(&w);
+    for (k = 0; k < 300000; k++) nmzp_mw_str(&w, "t");
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_end_map(&w);
+    CHECK(!nmzp_mw_done(&w));
+    CHECK(nmzp_needs_split(b.data, b.len, 1u << 20, 262144, 32) == 1); /* values over */
+    CHECK(nmzp_needs_split(b.data, b.len, 1u << 20, 0, 32) == 0);      /* within (a frame holds it) */
+    CHECK(nmzp_needs_split(b.data, b.len, 1000, 0, 32) == 1);          /* bytes over a frame */
+    CHECK(nmzp_needs_split(b.data, 5, 1u << 20, 262144, 32) == 0);      /* (a short one is not read) */
+    nmzp_buf_init(&out);
+    CHECK(nmzp_send_split(split_put, &out, NMZP_REQUEST, 7, 0, "jobs.train", b.data, b.len, 65536, NULL) == 0);
+    nmzp_buf_init(&joined);
+    while (nmzp_frame_next(out.data + at, out.len - at, 1u << 20, &h, &pl, &used, &code) == 1) {
+        CHECK(h.id == 7 && h.length <= 65536);
+        if (frames == 0) {
+            CHECK(h.type == NMZP_REQUEST && (h.flags & NMZP_MORE));
+            hv = nmzp_decode(pl, h.length, err, sizeof err);
+            CHECK(hv && !strcmp(nmzp_get_str(hv, "op"), "jobs.train") && nmzp_get(hv, "request_size"));
+            {
+                long long rs = 0;
+                CHECK(nmzp_get_int(hv, "request_size", &rs) && rs == (long long)b.len);
+            }
+            nmzp_val_free(hv);
+        } else if (h.type == NMZP_DATA) {
+            CHECK(h.flags & NMZP_MORE);
+            nmzp_buf_add(&joined, pl, h.length);
+        } else {
+            size_t dn = 0;
+            const unsigned char *d;
+            long long sz = 0;
+            CHECK(h.type == NMZP_END && !(h.flags & NMZP_MORE));
+            hv = nmzp_decode(pl, h.length, err, sizeof err);
+            nmzp_sha256_of(b.data, b.len, digest);
+            d = nmzp_bin(nmzp_get(hv, "sha256"), &dn);
+            CHECK(hv && nmzp_get_int(hv, "size", &sz) && sz == (long long)b.len && d && dn == 32 && !memcmp(d, digest, 32));
+            nmzp_val_free(hv);
+            ends++;
+        }
+        frames++;
+        at += used;
+    }
+    CHECK(at == out.len && ends == 1 && frames > 3);
+    CHECK(joined.len == b.len && !memcmp(joined.data, b.data, b.len));
+    v = nmzp_decode(joined.data, joined.len, err, sizeof err); /* the frame limits refuse it */
+    CHECK(v == NULL);
+    nmzp_val_free(v);
+    v = nmzp_decode_joined(joined.data, joined.len, 32, &nomem, err, sizeof err); /* memory bounds it, not values */
+    CHECK(v && !nomem && nmzp_get(v, "tags") && nmzp_get(v, "tags")->n == 300000);
+    nmzp_val_free(v);
+    CHECK(nmzp_decoded_cost(100, 10) > 100);
+    /* an EVENT's head says event_size, an answer's response_size; END has MORE when frames of it follow */
+    nmzp_buf_free(&out);
+    nmzp_buf_init(&out);
+    CHECK(nmzp_send_split(split_put, &out, NMZP_EVENT, 9, 1, NULL, b.data, b.len, 0, NULL) == 0);
+    at = 0;
+    frames = 0;
+    while (nmzp_frame_next(out.data + at, out.len - at, 1u << 20, &h, &pl, &used, &code) == 1) {
+        if (frames == 0) {
+            hv = nmzp_decode(pl, h.length, err, sizeof err);
+            CHECK(h.type == NMZP_EVENT && hv && nmzp_get(hv, "event_size") && !nmzp_get(hv, "event"));
+            nmzp_val_free(hv);
+        }
+        if (h.type == NMZP_END) CHECK(h.flags & NMZP_MORE);
+        frames++;
+        at += used;
+    }
+    nmzp_buf_free(&out);
+    nmzp_buf_init(&out);
+    CHECK(nmzp_send_split(split_put, &out, NMZP_RESPONSE, 3, 0, NULL, b.data, b.len, 0, &stop) == 1); /* aborted */
+    CHECK(nmzp_frame_next(out.data, out.len, 1u << 20, &h, &pl, &used, &code) == 1 && h.type == NMZP_RESPONSE &&
+          used == out.len); /* only the head went */
+    /* depth: still bounded by max_depth when joined */
+    nmzp_buf_free(&b);
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_key(&w, "deep");
+    for (k = 1; k < 40; k++) nmzp_mw_arr(&w);
+    for (k = 1; k < 40; k++) nmzp_mw_end_arr(&w);
+    nmzp_mw_end_map(&w);
+    CHECK(nmzp_needs_split(b.data, b.len, 1u << 20, 262144, 32) == 2);
+    v = nmzp_decode_joined(b.data, b.len, 32, &nomem, err, sizeof err);
+    CHECK(v == NULL && !nomem);
+    nmzp_val_free(v);
+    v = nmzp_decode_joined(b.data, b.len, 64, &nomem, err, sizeof err);
+    CHECK(v != NULL);
+    nmzp_val_free(v);
+    CHECK(nmzp_memory_available() > 0);
+    nmzp_buf_free(&b);
+    nmzp_buf_free(&out);
+    nmzp_buf_free(&joined);
+}
+
 int main(void) {
     test_connect_errors();
     test_send_stall();
@@ -1261,6 +1459,8 @@ int main(void) {
     test_mpack_read();
     test_wide_payloads();
     test_payload_limits();
+    test_split();
+    test_utf8_repair();
     test_utf8();
     test_frames();
     test_hmac_auth();

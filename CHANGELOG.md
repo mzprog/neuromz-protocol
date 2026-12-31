@@ -127,8 +127,32 @@ This repository versions the protocol: its MAJOR is the protocol's number
   request past the server's limits itself (`too_large`), and reads answers
   within its own.
 
+- (round 6a) Capability `split-messages`: HELLO's and WELCOME's `split`; a
+  message past the other side's limits (a frame, `max_values`) goes split
+  and is joined, both ways: requests, answers, the heads of downloads and
+  subscriptions, and events; bounded by memory and `max_depth` only (§8.4).
+  The C library: `nmzp_needs_split`, `nmzp_send_split`,
+  `nmzp_decode_joined`, `nmzp_decoded_cost`, `nmzp_memory_available`, and
+  the client's `split_in` (default 1) and `split`.
+- (round 6a) Capabilities `tokenize` (`models.tokenize`), `vocab-review`
+  (`models.vocab`, `models.vocab_remove`), `model-summary` (a model's
+  `kind` and `context`), `batch-pause` (`batches.pause`, `batches.resume`,
+  a batch's `paused`, plan items' `version`), `project-info` (a project's
+  `usage_detail`, `description`, `last_used`; `projects.set`),
+  `val-per-file` (`val_losses`, `val_accuracies`) and `count-options`
+  (`models.predict` `top`, `models.test` `confusion_max`, `jobs.train`
+  `health_rows`) (§12, §13, §16.1).
+- (round 6a) Writers send valid UTF-8 whatever text they are given (§4.2):
+  `nmzp_mw_str`, `nmzp_mw_strn`, `nmzp_mw_key` and the JSON writer replace
+  each maximal bad subpart with U+FFFD. `nmzp_utf8_unit`, `nmzp_utf8_fix`,
+  and `nmzp_decode_repair` (a str that is not UTF-8 repaired, for bytes a
+  program kept itself). The JSON parser reads a bad sequence in a string as
+  U+FFFD instead of refusing the file.
+
 ### Changed
 
+- (round 6a) The client's own error messages are plain sentences (an
+  answer "not of its announced size" names no protocol key).
 - (round 5e) A list's `limit` above the server's page limit gets a page of
   the page limit with `next` (it was `bad_request`); a server may set a page
   limit below 1000, which a client without `wide_sizes` never sees (§7.5).

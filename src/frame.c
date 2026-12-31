@@ -187,3 +187,58 @@ int nmzp_prefix_get(const void *p, size_t n, int *major, int *minor) {
     if (minor) *minor = b[10] | b[11] << 8;
     return 0;
 }
+
+/* ------------------------------------------- split messages (§8.3, 1.3.0 of round 6a) */
+
+int nmzp_needs_split(const void *p, size_t n, uint32_t max_frame, uint64_t max_values, int64_t max_depth) {
+    uint64_t values = 0;
+    int64_t depth = 0;
+    int w;
+    if ((max_values == 0 || n <= max_values) && (max_depth <= 0 || n <= (uint64_t)max_depth))
+        return max_frame && n > max_frame ? 1 : 0; /* (a value takes a byte at least: within both) */
+    w = nmzp_payload_within(p, n, 0, max_depth, &values, &depth);
+    if (w < 0) return -1;
+    if (w == 0) return 2;
+    return (max_values && values > max_values) || (max_frame && n > max_frame) ? 1 : 0;
+}
+
+#define SPLIT_CHUNK (256u * 1024u)
+
+int nmzp_send_split(nmzp_send_fn send, void *user, int type, uint32_t id, int more_after, const char *op,
+                    const void *p, size_t n, uint32_t max_frame, const volatile int *abort) {
+    const unsigned char *b = (const unsigned char *)p;
+    size_t off = 0, chunk = max_frame && max_frame < SPLIT_CHUNK ? max_frame : SPLIT_CHUNK;
+    unsigned char digest[32];
+    nmzp_buf head;
+    nmzp_mw w;
+    int r;
+    nmzp_buf_init(&head);
+    nmzp_mw_init(&w, &head);
+    nmzp_mw_map(&w);
+    if (type == NMZP_REQUEST) {
+        nmzp_mw_kstr(&w, "op", op ? op : "");
+        nmzp_mw_kint(&w, "request_size", (long long)n);
+    } else {
+        nmzp_mw_kint(&w, type == NMZP_EVENT ? "event_size" : "response_size", (long long)n);
+    }
+    nmzp_mw_end_map(&w);
+    r = nmzp_mw_done(&w) || send(user, type, NMZP_MORE, id, head.data, head.len) ? -1 : 0;
+    nmzp_buf_free(&head);
+    if (r) return -1;
+    while (off < n) {
+        size_t k = n - off < chunk ? n - off : chunk;
+        if (abort && *abort) return 1;
+        if (send(user, NMZP_DATA, NMZP_MORE, id, b + off, k)) return -1;
+        off += k;
+    }
+    nmzp_sha256_of(p, n, digest);
+    nmzp_buf_init(&head);
+    nmzp_mw_init(&w, &head);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "size", (long long)n);
+    nmzp_mw_kbin(&w, "sha256", digest, 32);
+    nmzp_mw_end_map(&w);
+    r = nmzp_mw_done(&w) || send(user, NMZP_END, more_after ? NMZP_MORE : 0, id, head.data, head.len) ? -1 : 0;
+    nmzp_buf_free(&head);
+    return r;
+}

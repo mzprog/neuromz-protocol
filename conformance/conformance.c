@@ -473,6 +473,7 @@ static int session(nmzp_client *c) {
     nmzp_client_program(c, "nmz-conformance", NULL);
     c->allow_no_auth = 1;
     c->ping_ms = 0; /* raw frames: no heartbeat of the client's own (the idle timeout is checked) */
+    c->split_in = 0; /* (round 6a) raw frames: nothing split, as a program of round 5e reads them */
     if (nmzp_client_connect(c, NULL)) return failf("connect: %s", c->err);
     return 1;
 }
@@ -2783,6 +2784,7 @@ static void t_large_messages(void) {
     c.allow_no_auth = 1;
     c.max_frame_in = 65536;
     c.max_message_in = 0;
+    c.split_in = 0; /* (round 6a: one that splits takes it whatever max_message says: t_split_messages) */
     EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
     xor_request(&r, 20000, 0);
     call_on(&c, &r, &rp);
@@ -2835,6 +2837,58 @@ static void t_large_messages(void) {
         nmzp_client_free(&c);
         EXPECT(ok, "a request over max_message: %s", WHY);
     }
+}
+
+/* (round 6a, capability split-messages) HELLO's and WELCOME's "split": a request past the server's payload limits goes
+ * split and is read whole; an answer past a frame comes split to a client that takes no answer as a §8.3 stream
+ * (max_message 0); without "split" the server keeps its limits (t_large_messages) */
+static void t_split_messages(void) {
+    nmzp_client c;
+    req r;
+    reply rp;
+    int k;
+    if (!nmzp_client_has(&g_c, "split-messages")) {
+        EXPECT(g_c.split == 0, "a server without split-messages said split in its WELCOME");
+        return;
+    }
+    EXPECT(g_c.split == 1, "a server with split-messages did not say split to a HELLO with it");
+    req_begin(&r, "server.info"); /* 300000 values: more than a payload holds by default */
+    nmzp_mw_key(&r.w, "pad");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; k < 300000; k++) nmzp_mw_int(&r.w, k & 7);
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0, "a request of 300000 values, split: %s", nmzp_error_message(&rp.e));
+    reply_free(&rp);
+    nmzp_client_init(&c, g_host, g_port, g_token);
+    nmzp_client_program(&c, "nmz-conformance", NULL);
+    c.allow_no_auth = 1;
+    c.max_frame_in = 65536;
+    c.max_message_in = 0;
+    EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
+    EXPECT(c.split == 1, "no split in the WELCOME to a HELLO with it");
+    xor_request(&r, 20000, 0);
+    call_on(&c, &r, &rp);
+    nmzp_client_free(&c);
+    EXPECT(rp.status == 0, "an answer larger than a frame, split to a client of max_message 0: %s",
+           nmzp_error_message(&rp.e));
+    EXPECT(xor_right(&rp, 20000), "the split answer: not XOR's answers");
+    reply_free(&rp);
+    nmzp_client_init(&c, g_host, g_port, g_token); /* a request past the server's values, from one that does not split */
+    nmzp_client_program(&c, "nmz-conformance", NULL);
+    c.allow_no_auth = 1;
+    c.split_in = 0;
+    EXPECT(nmzp_client_connect(&c, NULL) == 0, "connect: %s", c.err);
+    EXPECT(c.split == 0, "split in the WELCOME to a HELLO without it");
+    req_begin(&r, "server.info");
+    nmzp_mw_key(&r.w, "pad");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; k < 300000; k++) nmzp_mw_int(&r.w, k & 7);
+    nmzp_mw_end_arr(&r.w);
+    call_on(&c, &r, &rp);
+    nmzp_client_free(&c);
+    EXPECT(rp.status == 1 && !strcmp(rp.e.name, "payload_too_large"),
+           "a client that does not split sent a request past the server's values (%s)", rp.e.name);
+    reply_free(&rp);
 }
 
 static void t_chat(void) {
@@ -4132,6 +4186,7 @@ int main(int argc, char **argv) {
     run("training updates its model; jobs of a model gone; generation past its window and stopped", t_updates);
     run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
     run("requests and answers larger than a frame, as streams", t_large_messages);
+    run("messages past the limits, split (split-messages)", t_split_messages);
     run("sizes past 2^31-1 (wide-sizes)", t_wide_sizes);
     run("imports", t_import);
     run("no fixed limits: tags, validations, an import's files, names", t_no_fixed_limits);

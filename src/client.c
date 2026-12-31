@@ -139,6 +139,7 @@ void nmzp_client_init(nmzp_client *c, const char *host, int port, const char *to
     c->wide_sizes_in = 1; /* nmzp reads every int whole (long long); a program that cuts sizes clears it */
     c->max_values_in = c->max_values_out = NMZP_MAX_VALUES; /* (1.3.0: payload-limits) */
     c->max_depth_in = c->max_depth_out = NMZP_MAX_DEPTH;
+    c->split_in = 1; /* (1.3.0 of round 6a: split-messages) nmzp joins split messages */
     c->sock = NMZP_NO_SOCKET;
     nmzp_buf_init(&c->rx);
 }
@@ -158,6 +159,7 @@ static void drop(nmzp_client *c) {
     if (c->sock != NMZP_NO_SOCKET) nmzp_close(c->sock);
     c->sock = NMZP_NO_SOCKET;
     c->connected = 0;
+    c->split = 0; /* (said again by the next WELCOME) */
     nmzp_buf_free(&c->rx);
 }
 
@@ -592,6 +594,7 @@ static int nmzp_client_connect_in(nmzp_client *c, nmzp_error *e) {
             nmzp_mw_kint(&w, "max_values", (long long)c->max_values_in);
         if (c->max_depth_in > NMZP_MAX_DEPTH) nmzp_mw_kint(&w, "max_depth", (long long)c->max_depth_in);
     }
+    if (c->split_in && nmzp_client_has(c, "split-messages")) nmzp_mw_kbool(&w, "split", 1); /* (1.3.0 of round 6a) */
     nmzp_mw_end_map(&w);
     if (nmzp_mw_done(&w) || nmzp_client_send(c, NMZP_HELLO, 0, 0, hello.data, hello.len)) {
         say(&msg, "%s", c->err[0] ? c->err : "cannot send the hello");
@@ -696,6 +699,10 @@ static int nmzp_client_connect_in(nmzp_client *c, nmzp_error *e) {
     /* (1.3.0) what the server reads; the defaults from one that does not say (every server reads those) */
     c->max_values_out = nmzp_get_int(wv, "max_values", &v) && v > 0 ? (uint64_t)v : NMZP_MAX_VALUES;
     c->max_depth_out = nmzp_get_int(wv, "max_depth", &v) && v > 0 ? (int64_t)v : NMZP_MAX_DEPTH;
+    { /* (1.3.0 of round 6a) both sides split what is past the other's limits (§8.3) */
+        int sp = 0;
+        c->split = c->split_in && nmzp_get_bool(wv, "split", &sp) && sp;
+    }
     c->connected = 1;
     put_text(&c->err, NULL);
     memset(key, 0, sizeof key);
@@ -924,34 +931,90 @@ static int to_body(void *user, const void *p, size_t n) {
     return nmzp_buf_add(&s->b, p, n);
 }
 
-/* an answer larger than a frame (§8.3): f holds its head, RESPONSE MORE {"response_size"}; the map follows in DATA
- * frames and END */
-static int large_answer(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_val **out, nmzp_error *e) {
+static void no_memory(nmzp_error *e, const char *msg) {
+    nmzp_error_set(e, NMZP_E_OUT_OF_MEMORY, "out_of_memory", "%s", msg);
+}
+
+/* A message that comes as a stream of its map (§8.3): f holds its head, RESPONSE MORE {"response_size"} or (1.3.0 of
+ * round 6a: split-messages) EVENT MORE {"event_size"}, key naming which; the map follows in DATA frames and END. In a
+ * split session it is bounded by memory only (checked before its first byte and once it is in), else by this
+ * program's max_message and its payload limits. *more: END had MORE (more frames of the request follow). 0 = *out,
+ * 1 = an ERROR, a mismatch or no memory (*e; the request ended: ABORTed when more would follow), -1 = broken */
+static int joined(nmzp_client *c, uint32_t id, nmzp_frame *f, const char *key, nmzp_val **out, int *more,
+                  nmzp_error *e) {
     nmzp_val *h = nmzp_decode(f->payload.data, f->payload.len, NULL, 0);
     long long size = -1;
     body_sink s;
     int r;
-    nmzp_get_int(h, "response_size", &size);
+    *more = 0;
+    nmzp_get_int(h, key, &size);
     nmzp_val_free(h);
-    if (size < 0 || (uint64_t)size > c->max_message_in || (uint64_t)size > (uint64_t)SIZE_MAX)
-        return broken(c, e, "the server's answer as a stream has no response_size within this client's max_message");
+    if (size < 0 || (!c->split && (uint64_t)size > c->max_message_in))
+        return broken(c, e, "the server's answer as a stream has no size within this client's max_message");
+    if (c->split || (uint64_t)size > (uint64_t)SIZE_MAX) { /* the bytes, and as much again while they are read */
+        uint64_t avail = nmzp_memory_available();
+        if ((uint64_t)size > (uint64_t)SIZE_MAX || (avail > 0 && (uint64_t)size > avail / 2)) {
+            char msg[200];
+            nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
+            r = drain(c, id, f, e);
+            if (r < 0) return r;
+            snprintf(msg, sizeof msg, "the server's answer (%.1f MiB) needs %.1f MiB of memory here to be read, and "
+                     "%.1f MiB are available", (double)size / 1048576.0, 2.0 * (double)size / 1048576.0,
+                     (double)avail / 1048576.0);
+            no_memory(e, msg);
+            return 1;
+        }
+    }
     memset(&s, 0, sizeof s);
     nmzp_buf_init(&s.b);
     s.max = (size_t)size;
     r = read_stream(c, id, f, to_body, &s, NULL, "the answer", e);
     if (r == 0 && s.b.len != s.max) r = 1, s.over = 1;
     if (r == 1 && s.over) {
-        nmzp_error_set(e, NMZP_E_INTEGRITY, "integrity_error", "the answer is not of its response_size (%lld bytes)", size);
+        nmzp_error_set(e, NMZP_E_INTEGRITY, "integrity_error", "the answer is not of its announced size (%lld bytes)",
+                       size);
     }
-    if (r == 0) r = decode_answer(c, s.b.data, s.b.len, out, e);
+    if (r == 0) {
+        *more = (f->h.flags & NMZP_MORE) != 0;
+        if (c->split) {
+            char err[300];
+            int nomem = 0;
+            nmzp_val *v = nmzp_decode_joined(s.b.data, s.b.len, c->max_depth_in, &nomem, err, sizeof err);
+            if (v) {
+                if (out) *out = v;
+                else nmzp_val_free(v);
+            } else if (nomem) {
+                if (*more) { /* the rest of the request is not wanted either */
+                    nmzp_client_send(c, NMZP_ABORT, 0, id, NULL, 0);
+                    r = drain(c, id, f, e);
+                    *more = 0;
+                }
+                if (r >= 0) no_memory(e, err), r = 1;
+            } else {
+                char msg[400];
+                snprintf(msg, sizeof msg, "the server's answer cannot be read: %s", err);
+                r = broken(c, e, msg);
+            }
+        } else {
+            r = decode_answer(c, s.b.data, s.b.len, out, e);
+        }
+    }
     nmzp_buf_free(&s.b);
     return r;
 }
 
-/* the answer to a request (§7.2): RESPONSE, or one larger than a frame as a stream (§8.3). 0 = *out, 1 = ERROR
- * (*e), -1 = broken */
+/* a RESPONSE MORE f: 1 when it is the head of a message that comes as a stream (§8.3: "response_size") */
+static int stream_head(const nmzp_frame *f, const char *key) {
+    nmzp_val *h = nmzp_decode(f->payload.data, f->payload.len, NULL, 0);
+    int r = h && nmzp_get(h, key) && (strcmp(key, "event_size") || !nmzp_get(h, "event"));
+    nmzp_val_free(h);
+    return r;
+}
+
+/* the answer to a request (§7.2): RESPONSE, or one larger than a frame or than this program's payload limits as a
+ * stream (§8.3). 0 = *out, 1 = ERROR (*e), -1 = broken */
 static int answer(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_val **out, nmzp_error *e) {
-    int r = next_of(c, id, f, c->timeout_ms, e);
+    int more = 0, r = next_of(c, id, f, c->timeout_ms, e);
     if (r != 1) return r == 0 ? 1 : r; /* 0: the server's ERROR about the connection, in e */
     if (f->h.type == NMZP_ERROR) {
         read_error(&f->payload, e);
@@ -959,8 +1022,28 @@ static int answer(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_val **out, nm
     }
     if (f->h.type != NMZP_RESPONSE) return broken(c, e, "an unexpected frame where the answer was due");
     if (!(f->h.flags & NMZP_MORE)) return response(c, f, out, e);
-    if (c->max_message_out > 0) return large_answer(c, id, f, out, e);
+    if ((c->split || c->max_message_out > 0) && stream_head(f, "response_size")) {
+        r = joined(c, id, f, "response_size", out, &more, e);
+        if (r == 0 && more) {
+            if (out) nmzp_val_free(*out), *out = NULL;
+            return broken(c, e, "the server's answer went on after its end");
+        }
+        return r;
+    }
     return broken(c, e, "the server answered a plain request with a stream");
+}
+
+/* the head of a download or a subscription, RESPONSE MORE f: one frame, or (1.3.0 of round 6a) split, with more
+ * frames of the request after it. 0 = *out, 1 = ERROR (*e), -1 = broken */
+static int head_of(nmzp_client *c, uint32_t id, nmzp_frame *f, nmzp_val **out, nmzp_error *e) {
+    int more = 0, r;
+    if (!c->split || !stream_head(f, "response_size")) return response(c, f, out, e);
+    r = joined(c, id, f, "response_size", out, &more, e);
+    if (r == 0 && !more) {
+        if (out) nmzp_val_free(*out), *out = NULL;
+        return broken(c, e, "the server's answer ended after its head");
+    }
+    return r;
 }
 
 static int too_large(nmzp_client *c, nmzp_error *e, const char *msg) {
@@ -979,32 +1062,36 @@ static int send_request(nmzp_client *c, const nmzp_buf *req, int flags, uint32_t
     nmzp_val *v;
     mem_src m;
     char err[200], msg[300];
-    int r;
+    int r, split;
     if (ready(c, e)) return -1;
-    if ((c->max_values_out > 0 && req->len > c->max_values_out) ||
-        (c->max_depth_out > 0 && req->len > (uint64_t)c->max_depth_out)) { /* (1.3.0) it may hold more than the server
-                                                                              * reads: counted (a byte holds a value) */
-        uint64_t nv = 0;
-        int64_t nd = 0;
-        if (nmzp_payload_within(req->data, req->len, c->max_values_out, c->max_depth_out, &nv, &nd) == 0) {
-            if (c->max_depth_out > 0 && nd > c->max_depth_out)
-                snprintf(msg, sizeof msg, "the request nests deeper than the %lld levels the server reads",
-                         (long long)c->max_depth_out);
-            else
-                snprintf(msg, sizeof msg, "the request holds more than the %llu values the server reads in one payload",
-                         (unsigned long long)c->max_values_out);
+    { /* (1.3.0) more than the server reads in one payload (counted only when it could be: a byte holds a value):
+       * split (round 6a) to a server that joins them, else refused here */
+        int ns = nmzp_needs_split(req->data, req->len, 0, c->max_values_out, c->max_depth_out);
+        if (ns == 2) {
+            snprintf(msg, sizeof msg, "the request nests deeper than the %lld levels the server reads",
+                     (long long)c->max_depth_out);
             return too_large(c, e, msg);
         }
+        if (ns == 1 && !c->split) {
+            snprintf(msg, sizeof msg, "the request holds more than the %llu values the server reads at once",
+                     (unsigned long long)c->max_values_out);
+            return too_large(c, e, msg);
+        }
+        split = ns == 1;
     }
-    if (req->len <= c->max_frame) {
+    if (req->len <= c->max_frame && !split) {
         *id = nmzp_client_id(c);
         if (nmzp_client_send(c, NMZP_REQUEST, flags, *id, req->data, req->len)) return broken(c, e, c->err);
         return 0;
     }
-    if (flags || req->len > c->max_message) { /* an upload's head is a frame (§8.1) */
-        snprintf(msg, sizeof msg, "the request (%llu bytes) is larger than the server takes (%s %llu bytes)",
-                 (unsigned long long)req->len, flags || !c->max_message ? "max_frame" : "max_message",
-                 (unsigned long long)(flags || !c->max_message ? c->max_frame : c->max_message));
+    if (flags) { /* an upload's head is a frame (§8.1) */
+        snprintf(msg, sizeof msg, "the request (%llu bytes) is larger than the server takes with a file (%llu bytes)",
+                 (unsigned long long)req->len, (unsigned long long)c->max_frame);
+        return too_large(c, e, msg);
+    }
+    if (!c->split && req->len > c->max_message) {
+        snprintf(msg, sizeof msg, "the request (%llu bytes) is larger than the server takes (%llu bytes)",
+                 (unsigned long long)req->len, (unsigned long long)(c->max_message ? c->max_message : c->max_frame));
         return too_large(c, e, msg);
     }
     if (!(v = nmzp_decode_ex(req->data, req->len, 0, 0, err, sizeof err)) || !nmzp_get_str(v, "op")) {
@@ -1235,7 +1322,7 @@ static int nmzp_call_download_end_in(nmzp_client *c, const nmzp_buf *req, nmzp_v
         r = 1;
     } else if (f.h.type != NMZP_RESPONSE || !(f.h.flags & NMZP_MORE)) {
         r = broken(c, e, "the server answered a download without a stream");
-    } else if ((r = response(c, &f, head, e)) == 0) {
+    } else if ((r = head_of(c, id, &f, head, e)) == 0) {
         r = read_stream(c, id, &f, wr, user, end, "the download", e);
     }
     if (r != 0 && head) {
@@ -1282,14 +1369,14 @@ static int nmzp_call_events_in(nmzp_client *c, const nmzp_buf *req, nmzp_val **h
         nmzp_frame_free(&f);
         return broken(c, e, "the server answered a subscription without events");
     }
-    if ((r = response(c, &f, head, e)) != 0) {
+    if ((r = head_of(c, id, &f, head, e)) != 0) {
         nmzp_frame_free(&f);
         return r;
     }
     for (;;) {
         nmzp_val *v;
         long long seq = 0;
-        int stop;
+        int stop, last;
         r = next_of(c, id, &f, wait, e);
         if (r != 1) {
             r = r == 0 ? 1 : r;
@@ -1304,11 +1391,19 @@ static int nmzp_call_events_in(nmzp_client *c, const nmzp_buf *req, nmzp_val **h
             r = broken(c, e, "an unexpected frame in a subscription");
             break;
         }
-        v = nmzp_decode_ex(f.payload.data, f.payload.len, c->max_values_in, c->max_depth_in, NULL, 0);
+        last = !(f.h.flags & NMZP_MORE);
+        if (c->split && !last && stream_head(&f, "event_size")) { /* (1.3.0 of round 6a) an event split (§8.3) */
+            int more = 0;
+            v = NULL;
+            if ((r = joined(c, id, &f, "event_size", &v, &more, e)) != 0) break;
+            last = !more;
+        } else {
+            v = nmzp_decode_ex(f.payload.data, f.payload.len, c->max_values_in, c->max_depth_in, NULL, 0);
+        }
         nmzp_get_int(v, "seq", &seq);
         stop = fn && v ? fn(user, nmzp_get_str(v, "event") ? nmzp_get_str(v, "event") : "", seq, nmzp_get(v, "data")) : 0;
         nmzp_val_free(v);
-        if (!(f.h.flags & NMZP_MORE)) {
+        if (last) {
             r = 0;
             break;
         }
