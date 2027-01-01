@@ -1198,6 +1198,9 @@ comes from.
 | `models.tokenize` | `name` (a model or `MODEL@LABEL`), `text` (str), `special`? (bool, default true) | `read` | `{"model", "version", "tokenizer": "bpe"\|"characters", "count": int, "ids": bin (i32), "tokens": [bin], "labels": [str], "unknown": int, "special_ids": [int]}` (capability `tokenize`, 1.3 round 6a): how the model's tokenizer cuts the text, as training and generation read it: `ids` the units in order, `tokens[k]` the bytes of the text that unit k stands for (a BPE token need not be whole UTF-8, so bin), `labels[k]` the unit as the program's views show it (`␣the`, `⏎`, `\xNN`). `special` true: a special token's text (`<\|endoftext\|>`) is that token, as training data and a prime are read; false: read as plain text. A character model reads the text as its vocabulary does (its normalisation); a character not in the vocabulary has id −1 and counts in `unknown`. `special_ids`: the tokenizer's special tokens (none for characters). `invalid_argument` for a model that reads no text. A long text and its answer travel split (§8.4) |
 | `models.vocab` | `name`, `limit`?, `cursor`? | `read` | a page (§7.5, default 1000) of the vocabulary (capability `vocab-review`, 1.3 round 6a): `{"model", "version", "tokenizer": "bpe"\|"characters", "size": int, "target": int\|nil, "rules"?: {"digits": "grouped"\|"runs"\|int, "max_repeat": int, "symbols_apart": bool}, "source": {"dataset", "sha256", "bytes"}\|nil, "required"?: int, "removed"?: int, "required_tokens"?: [bin], "removed_tokens"?: [bin], "editable": bool, "why_not"?: str, "items": [unit], "next": str\|nil}`. A unit is `{"id", "bytes": bin, "text"?: str (when the bytes are whole UTF-8), "label": str, "merge"?: [left, right] (the two tokens the merge that makes it joins), "required"?: true, "special"?: true, "count"?: int (a character vocabulary's count)}`. `target`, `rules` and `source` say how a tokenizer learned when the model was made (`new --bpe N --vocab DATASET`) was built; nil for an imported one, an older one, or characters. `required_tokens` and `removed_tokens` are the tokens themselves (the required ones as given; the removed ones, with those that went with them, over every removal so far). `editable`: whether `models.vocab_remove` would be taken now; `why_not` says why not, in a sentence |
 | `models.vocab_remove` | `name`, `tokens`? ([str or bin]: a token's bytes, or its label), `ids`? ([int]), `dry_run`? (bool), `version`? (int) | `train` (its owner, the project's owner) or `admin` | (capability `vocab-review`) tokens removed from a tokenizer learned when the model was made, before it trains; every token built on one of them goes too, and the tokenizer is learned again from the same dataset (it must be there, unchanged) with the same rules and required tokens, back to its size. `dry_run`: `{"dry_run": true, "remove": [unit], "count", "size", "target", "version"}`: what would go (each unit `{"id", "bytes", "text"?, "label", "asked"?: true}`, `asked` for the ones named), nothing changed. Else `{"dry_run": false, "removed": [unit], "count", "target", "added": [unit] (the tokens that took the places, ids of the new tokenizer; it may list more than `removed`, as the whole vocabulary is learned again), "size", "model": model}`: a **new version** of the model. `version`: refused (`conflict`) when the model is no longer that version, so a yes to a dry run's list removes what it listed. Refused at once, the dry run too, each with a sentence: a saved version (`invalid_argument`), characters or a tokenizer not learned here (`invalid_argument`), a model that has trained, has saved versions, or has a training job waiting, running or done (`conflict`), a token not in the vocabulary, a byte, `<\|endoftext\|>` or a required token (`invalid_argument`), its dataset gone (`not_found`) or changed (`conflict`) |
+| `models.stages` | `name` (a model or `MODEL@LABEL`) | `read` | `{"model", "version", "revision", "stages": [stage]}` (capability `explore`, 1.3 round 6c, below): the network as the explorer draws it |
+| `models.stage_weights` | `name`, `stage` (int), `from`, `count`, `in_from`?, `in_count`?, `bias`? (bool, default true) | `read` | `{"stage", "from", "count", "in_from", "in_count", "kernel", "weights": bin (f32), "bias"?: bin (f32), "revision"}` (capability `explore`, below): one slice of a stage's weights |
+| `models.stage_values` | `name`, `text` (str) or `ids` (bin (i32)) or `inputs`, `special`?, `pos`? (int, default −1), `asks` ([{`stage`, `from`, `count`}]), `device`? | `read` | `{"ids"?, "labels"?, "pos", "revision", "device", "values": [{"stage", "from", "count", "input": bin (f32), "z": bin (f32), "a": bin (f32)}]}` (capability `explore`, below): one pass, and the asked units' Input, Z and A at one position |
 
 **Checkpoints** (capability `job-metrics`): `jobs.train` takes
 `checkpoint_every` (int 0 or more, epochs; 1.2: at most 100000; default the server's setting,
@@ -1581,6 +1584,70 @@ same): only to a client whose HELLO said `wide_sizes`, and to another one
 the request is `payload_too_large` (§4.5), as it is for any dimension
 past 2³¹ − 1. Without `"wide"` the layout is the one above, whatever the
 client said.
+
+**The network explorer** (capability `explore`, 1.3 round 6c). A client walks through a model of any size,
+a slice at a time: the server sends only the slice of weights or values asked for, never the whole model. The
+words are the library's (neuromz.h, `NMZ_HAVE_EXPLORE`): a **stage** is a group of neurons drawn as one column, its
+**units** its neurons (per position for a sequence: a Transformer's width, not its positions times its width; a
+map's channels), its **source** the stage it reads (−1: the model's input, its tokens or input values). A net layer
+is one stage, except that a layer with parts is several (a Transformer block: `ln1`, attention `q`, `k`, `v`, its
+`context` and `output`, the add of the attention to the block's input, `ln2`, `ffn hidden`, `ffn output`, and the
+block's output, the second add), a recurrent layer adds the stage of its recurrent weights, and a dense, conv2d or
+tied output layer followed by an activation layer is one stage. Stage numbers count from 0 in the order of
+`models.stages`; names are unique in the model and the same in every program.
+
+* **`models.stages`** (`read`): `stages`, in order, each `{"name": str, "layer": int (the model's layer, from 0),
+  "source": int, "units": int, "inputs": int (the source's units; an embedding: the vocabulary's size; source −1:
+  the input's size), "links": "none" | "dense" | "one_to_one" | "kernel" | "table", "kernel": int (numbers per
+  line: a convolution's kh·kw, 1 for dense, one_to_one and table, 0 for none), "bias": bool, "values": bool
+  (Input, Z and A can be read), "activation": str | nil (its A's activation by name, as `relu`, `gelu`, `silu`,
+  `gates` for a recurrent layer's gates; nil when A = Z)}`. `dense`: unit j reads every source unit i through
+  w[j][i]; `one_to_one`: unit j reads source unit j through one weight (a layernorm's gain); `kernel`: filter j
+  reads input channel i through a kh×kw kernel; `table`: line t→j is the embedding table's [t][j]; `none`: no
+  weights (attention's mixing, pooling, position encoding, the residual adds, ...). `revision` as `models.predict`'s
+  (§12.5). The answer holds no weight: it is read from the model's structure.
+* **`models.stage_weights`** (`read`): units [`from`, `from` + `count`) of stage `stage` and its source units
+  [`in_from`, `in_from` + `in_count`) (default: every source unit; a `one_to_one` stage: the same units as `from`,
+  `count`, which is the only range it takes). `weights`: count × in_count × kernel float32, little-endian, row after
+  row (unit by unit, then source unit, then the kernel's numbers): a `one_to_one` stage's `count` gains, a `none`
+  stage's 0 bytes. `bias` (unless `"bias": false`): the `count` biases, zeros for a stage without one. `count` and
+  `in_count` 0 give empty slices. There is no fixed maximum: a large slice travels split (§8.4, `split-messages`),
+  and past what a client without it takes, or past the server's memory, the answer is `payload_too_large` or
+  `out_of_memory`, in a sentence. The server reads the slice's bytes from the model's file at their place (a model
+  of many gigabytes is never read whole for it) or from a copy it keeps loaded. `invalid_argument`, in a sentence:
+  no such stage, a range outside its units or its inputs, a number below 0.
+* **`models.stage_values`** (`read`): one pass of the model in evaluation mode over one input, and for every ask the
+  units [`from`, `from` + `count`) of its stage at position `pos`: their Input (what reaches the neuron before its
+  own bias and activation: Σ w·x for a dense or kernel stage, the table row for an embedding, the normalised value
+  for a one_to_one stage, the value it reads for a stage without weights), Z (after its weight and bias: the
+  pre-activation) and A (after its activation; A = Z without one), each `count` float32. The library documents the
+  meaning per kind of stage exactly. A text model reads `text` (as `models.predict`'s `text`, with `special`, default
+  false) or `ids` (`bin (i32)`, as `models.predict`'s `ids`); `pos` counts its units from 0 (−1: the last), and the
+  answer's `ids` and `labels` (as `models.tokenize`'s) say which units were read, `pos` the position used (−1
+  resolved). An empty sequence begins after the model's end of a text, as `models.predict`'s. The model reads the
+  last context window of the sequence, as `models.predict` does: a position before it is `invalid_argument`, saying
+  so. Any other model reads `inputs` (one sample: an array of numbers, or a `bin (f32)` of its input's size), and
+  `pos` counts the stage's own positions (a map's pixels, row by row; a vector has one, which every `pos` gives).
+  Only the asked values are kept from the pass, and only they travel. `invalid_argument`, in a sentence: no such
+  stage, a unit range outside the stage, a position outside the sequence, an id outside the vocabulary, no `asks`;
+  `bad_request`: both `text` and `ids`, or `inputs` to a text model; `out_of_memory` when the pass does not fit (it
+  needs the whole model loaded). `device` as `models.predict`'s.
+
+A server without `explore` answers these operations `unknown_operation`: a client checks the capability first, and
+says in a sentence that the server is older.
+
+```
+C: {"op": "models.stages", "name": "tiny"}
+S: {"model": "tiny", "version": 3, "revision": "1767225600.3.812",
+    "stages": [{"name": "layer 1 · embedding", "layer": 0, "source": -1, "units": 64, "inputs": 96, "links": "table",
+                "kernel": 1, "bias": false, "values": true, "activation": nil}, ...]}
+C: {"op": "models.stage_weights", "name": "tiny", "stage": 8, "from": 0, "count": 16, "in_from": 0, "in_count": 64}
+S: {"stage": 8, "from": 0, "count": 16, "in_from": 0, "in_count": 64, "kernel": 1, "weights": bin (4096 bytes),
+    "bias": bin (64 bytes), "revision": "1767225600.3.812"}
+C: {"op": "models.stage_values", "name": "tiny", "text": "Alice was", "pos": -1, "asks": [{"stage": 8, "from": 0, "count": 16}]}
+S: {"ids": bin (i32), "labels": ["A", "l", ...], "pos": 8, "revision": "1767225600.3.812", "device": "cpu",
+    "values": [{"stage": 8, "from": 0, "count": 16, "input": bin, "z": bin, "a": bin}]}
+```
 
 ### 12.3 Datasets
 
@@ -2793,6 +2860,7 @@ name optional parts; in protocol 1 so far:
 | `val-per-file` | `val_losses`, `val_accuracies` in `epoch` events, a job's `progress` and `result` (§9, §13.3) (1.3.0, round 6a) |
 | `count-options` | `models.predict` `top`, `models.test` `confusion_max`, `jobs.train` `health_rows` (§12.4, §12.5) (1.3.0, round 6a) |
 | `predict-ids` | `models.predict` `ids` (a text model's next unit after a sequence of unit ids: step-by-step generation) and `special`; an empty `text` or `ids` begins after the model's end of a text; every answer's `revision`; the answer's `ids` and every `next` item's `id`, `bytes`, `label`; `top` up to the vocabulary (§12.5) (1.3.0, round 6b) |
+| `explore` | `models.stages`, `models.stage_weights`, `models.stage_values`: the network explorer, a model walked through a slice of weights or values at a time (§12.2) (1.3.0, round 6c) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |

@@ -155,6 +155,16 @@ This repository versions the protocol: its MAJOR is the protocol's number
   `models.predict` answer carries the stored model's `revision` (an opaque
   str that every write of the model changes), so a client building a text
   step by step sees the model change between two steps (§12.5).
+- (round 6c) Capability `explore`, the network explorer (§12.2): `models.stages`
+  (the model as stages, the groups of neurons a view draws as columns: each
+  one's name, layer, source stage, units, source units, links, kernel size,
+  bias and activation, read from the model's structure), `models.stage_weights`
+  (one slice of a stage's weights and biases: a range of its units and of its
+  source units) and `models.stage_values` (one pass over a text, its `ids` or an
+  input, and the asked units' Input, Z and A at one position). Only the slice
+  asked for travels: a model is never sent whole, and a server reads a weights
+  slice from the model's file at its place. A server without the capability
+  answers them `unknown_operation`.
 - (round 6a) Writers send valid UTF-8 whatever text they are given (§4.2):
   `nmzp_mw_str`, `nmzp_mw_strn`, `nmzp_mw_key` and the JSON writer replace
   each maximal bad subpart with U+FFFD. `nmzp_utf8_unit`, `nmzp_utf8_fix`,

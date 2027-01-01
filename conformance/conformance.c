@@ -16,6 +16,7 @@
 #include "nmzp.h"
 #include "nmzp_json.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2569,6 +2570,316 @@ static void t_predict_ids(void) {
     reply_free(&rp);
 }
 
+/* (round 6c, capability explore) the network explorer: models.stages, models.stage_weights (slices equal to the
+ * parts of the whole, at the edges), models.stage_values (Z = W·(the source's A) + b for a dense stage, the same from
+ * a text and its ids, the window, a non-text model's input), the refusals; a server without the capability answers
+ * the three operations unknown_operation */
+static const char *const k_explore_ops[3] = {"models.stages", "models.stage_weights", "models.stage_values"};
+
+/* the stage called `name` in a models.stages answer, its number (or -1) */
+static int stage_named(const nmzp_val *stages, const char *name, const nmzp_val **out) {
+    size_t i;
+    for (i = 0; stages && i < stages->n; i++) {
+        const char *s = nmzp_get_str(stages->items[i], "name");
+        if (s && !strcmp(s, name)) {
+            if (out) *out = stages->items[i];
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void weights_req(req *r, const char *model, long long stage, long long from, long long count, long long in_from,
+                        long long in_count) {
+    req_begin(r, "models.stage_weights");
+    nmzp_mw_kstr(&r->w, "name", model);
+    nmzp_mw_kint(&r->w, "stage", stage);
+    nmzp_mw_kint(&r->w, "from", from);
+    nmzp_mw_kint(&r->w, "count", count);
+    if (in_from >= 0) nmzp_mw_kint(&r->w, "in_from", in_from);
+    if (in_count >= 0) nmzp_mw_kint(&r->w, "in_count", in_count);
+}
+
+/* a weights answer's floats into w (n of them) and b (nb), 1 when both are those sizes */
+static int weights_read(const reply *rp, float *w, size_t n, float *b, size_t nb) {
+    size_t lw = 0, lb = 0;
+    const unsigned char *pw = rp->v ? nmzp_bin(nmzp_get(rp->v, "weights"), &lw) : NULL,
+                        *pb = rp->v ? nmzp_bin(nmzp_get(rp->v, "bias"), &lb) : NULL;
+    if (lw != 4 * n || lb != 4 * nb || (n && !pw) || (nb && !pb)) return failf("weights of %zu bytes (%zu), bias of %zu (%zu)", lw, 4 * n, lb, 4 * nb);
+    if (n) nmzp_f32_read(pw, n, w);
+    if (nb) nmzp_f32_read(pb, nb, b);
+    return 1;
+}
+
+static void values_begin(req *r, const char *model, long long pos) {
+    req_begin(r, "models.stage_values");
+    nmzp_mw_kstr(&r->w, "name", model);
+    nmzp_mw_kint(&r->w, "pos", pos);
+}
+
+static void values_asks(req *r, int n, const long long *stage, const long long *from, const long long *count) {
+    int k;
+    nmzp_mw_key(&r->w, "asks");
+    nmzp_mw_arr(&r->w);
+    for (k = 0; k < n; k++) {
+        nmzp_mw_map(&r->w);
+        nmzp_mw_kint(&r->w, "stage", stage[k]);
+        nmzp_mw_kint(&r->w, "from", from[k]);
+        nmzp_mw_kint(&r->w, "count", count[k]);
+        nmzp_mw_end_map(&r->w);
+    }
+    nmzp_mw_end_arr(&r->w);
+}
+
+/* ask k's item ("input", "z", "a") of a values answer into out (n floats), 1 when it is there and that size */
+static int value_read(const reply *rp, int k, const char *item, float *out, size_t n) {
+    const nmzp_val *vs = rp->v ? nmzp_get(rp->v, "values") : NULL, *v = vs ? nmzp_at(vs, (size_t)k) : NULL;
+    size_t l = 0;
+    const unsigned char *b = v ? nmzp_bin(nmzp_get(v, item), &l) : NULL;
+    if (!b || l != 4 * n) return failf("ask %d's %s: %zu bytes, not %zu", k, item, l, 4 * n);
+    nmzp_f32_read(b, n, out);
+    return 1;
+}
+
+static void t_explore(void) {
+    req r;
+    reply rp;
+    const nmzp_val *stages, *st;
+    long long units = 0, inputs = 0, n = 0, v = 0;
+    int hid, ln2, ctx, emb, k, j, i, ok;
+    float W[32 * 8], B[32], w[8], b[8], x[8], z[32], in[32], a[32];
+    if (!has_cap("explore")) { /* an older server: the three operations are unknown to it */
+        for (k = 0; k < 3; k++) {
+            req_begin(&r, k_explore_ops[k]);
+            nmzp_mw_kstr(&r.w, "name", nm("xor"));
+            call(&r, &rp);
+            EXPECT(is_error(&rp, "unknown_operation"), "%s on a server without explore: %s", k_explore_ops[k], WHY);
+            reply_free(&rp);
+        }
+        return;
+    }
+    make_text_model(nm("explore"), "8:heads=2"); /* characters (96), a context of 32, one block of width 8 */
+    if (g_why) return;
+    EXPECT(simple("models.stages", "name", nm("explore"), &rp) == 0, "models.stages: %s", nmzp_error_message(&rp.e));
+    stages = rp.v ? nmzp_get(rp.v, "stages") : NULL;
+    EXPECT(stages && stages->type == NMZP_ARRAY && stages->n >= 14, "models.stages: %zu stages", stages ? stages->n : 0);
+    for (i = 0, ok = 1; stages && i < (int)stages->n; i++) {
+        const nmzp_val *s = stages->items[i];
+        long long src = -2, kern = -1, lay = -1;
+        int bias = -1, vals = -1;
+        const char *links = nmzp_get_str(s, "links"), *name = nmzp_get_str(s, "name");
+        ok &= name && name[0] && stage_named(stages, name, NULL) == i && links && nmzp_get_int(s, "layer", &lay) &&
+              lay >= 0 && nmzp_get_int(s, "source", &src) && src >= -1 && src < i && nmzp_get_int(s, "units", &units) &&
+              units > 0 && nmzp_get_int(s, "inputs", &inputs) && inputs > 0 && nmzp_get_int(s, "kernel", &kern) &&
+              (kern == 0) == !strcmp(links, "none") && nmzp_get_bool(s, "bias", &bias) && nmzp_get_bool(s, "values", &vals);
+    }
+    EXPECT(ok, "a stage without its name (unique), layer, source (an earlier stage, or -1), units, inputs, links, kernel, "
+               "bias and values");
+    hid = stage_named(stages, "block 1 \xC2\xB7 ffn hidden", &st);
+    EXPECT(hid > 0 && nmzp_get_int(st, "units", &units) && units == 32 && nmzp_get_int(st, "inputs", &inputs) && inputs == 8 &&
+               !strcmp(nmzp_get_str(st, "links"), "dense") && nmzp_get_str(st, "activation") &&
+               !strcmp(nmzp_get_str(st, "activation"), "gelu"),
+           "no stage 'block 1 · ffn hidden' of 32 units reading 8, dense, gelu");
+    ln2 = stage_named(stages, "block 1 \xC2\xB7 ln2", &st);
+    EXPECT(ln2 > 0 && !strcmp(nmzp_get_str(st, "links"), "one_to_one") && hid > 0 &&
+               nmzp_get_int(stages->items[hid], "source", &v) && v == ln2,
+           "ffn hidden does not read ln2, a one_to_one stage");
+    ctx = stage_named(stages, "block 1 \xC2\xB7 attention context", &st);
+    EXPECT(ctx > 0 && !strcmp(nmzp_get_str(st, "links"), "none"), "no stage 'block 1 · attention context' without weights");
+    emb = stage_named(stages, "layer 1 \xC2\xB7 embedding", &st);
+    EXPECT(emb == 0 && !strcmp(nmzp_get_str(st, "links"), "table") && nmzp_get_int(st, "inputs", &v) && v == 96 &&
+               nmzp_get_int(st, "source", &v) && v == -1,
+           "the first stage is not the embedding, a table of 96 read from the input");
+    EXPECT(nmzp_get_str(rp.v, "revision") && nmzp_get_str(rp.v, "revision")[0], "models.stages without a revision");
+    reply_free(&rp);
+    if (g_why || hid < 0 || ln2 < 0 || ctx < 0) return;
+
+    weights_req(&r, nm("explore"), hid, 0, 32, -1, -1); /* the whole stage: every source unit by default */
+    EXPECT(call(&r, &rp) == 0, "models.stage_weights: %s", nmzp_error_message(&rp.e));
+    EXPECT(weights_read(&rp, W, 32 * 8, B, 32) && nmzp_get_int(rp.v, "in_count", &v) && v == 8 && nmzp_get_int(rp.v, "kernel", &v) &&
+               v == 1,
+           "the whole of ffn hidden: %s", WHY);
+    reply_free(&rp);
+    weights_req(&r, nm("explore"), hid, 29, 3, 7, 1); /* the last units and the last source unit */
+    EXPECT(call(&r, &rp) == 0, "models.stage_weights of a corner: %s", nmzp_error_message(&rp.e));
+    EXPECT(weights_read(&rp, w, 3, b, 3) && w[0] == W[29 * 8 + 7] && w[1] == W[30 * 8 + 7] && w[2] == W[31 * 8 + 7] &&
+               b[0] == B[29] && b[2] == B[31],
+           "a slice at the edge is not that part of the whole: %s", WHY);
+    reply_free(&rp);
+    weights_req(&r, nm("explore"), hid, 4, 2, 2, 3);
+    EXPECT(call(&r, &rp) == 0, "models.stage_weights inside: %s", nmzp_error_message(&rp.e));
+    EXPECT(weights_read(&rp, w, 6, b, 2) && w[0] == W[4 * 8 + 2] && w[2] == W[4 * 8 + 4] && w[3] == W[5 * 8 + 2] && w[5] == W[5 * 8 + 4],
+           "a slice inside is not that part of the whole: %s", WHY);
+    reply_free(&rp);
+    weights_req(&r, nm("explore"), hid, 32, 0, 8, 0); /* empty */
+    EXPECT(call(&r, &rp) == 0 && weights_read(&rp, w, 0, b, 0), "an empty slice at the end: %s %s", nmzp_error_message(&rp.e), WHY);
+    reply_free(&rp);
+    weights_req(&r, nm("explore"), ln2, 2, 3, -1, -1); /* one to one: its gains */
+    EXPECT(call(&r, &rp) == 0 && weights_read(&rp, w, 3, b, 3), "ln2's gains: %s %s", nmzp_error_message(&rp.e), WHY);
+    reply_free(&rp);
+    weights_req(&r, nm("explore"), ctx, 0, 4, -1, -1); /* no weights: none travel, the biases are zeros */
+    EXPECT(call(&r, &rp) == 0 && weights_read(&rp, w, 0, b, 4) && b[0] == 0 && b[3] == 0, "the context's slice: %s %s",
+           nmzp_error_message(&rp.e), WHY);
+    reply_free(&rp);
+    weights_req(&r, nm("explore"), 0, 0, 8, 72, 1); /* the embedding: a character's row */
+    EXPECT(call(&r, &rp) == 0 && weights_read(&rp, w, 8, b, 8), "the embedding's row of 'h': %s %s", nmzp_error_message(&rp.e), WHY);
+    reply_free(&rp);
+    { /* refusals */
+        static const long long bad[6][5] = {{9999, 0, 1, 0, 1}, {-1, 0, 1, 0, 1}, {0, 7, 2, 0, 1}, {0, -1, 1, 0, 1}, {0, 0, 1, 96, 1}, {0, 0, 1, 90, 7}};
+        for (k = 0; k < 6; k++) {
+            weights_req(&r, nm("explore"), k == 0 || k == 1 ? bad[k][0] : 0, bad[k][1], bad[k][2], bad[k][3], bad[k][4]);
+            call(&r, &rp);
+            EXPECT(is_error(&rp, "invalid_argument"), "stage_weights %lld %lld %lld %lld %lld: %s", bad[k][0], bad[k][1],
+                   bad[k][2], bad[k][3], bad[k][4], WHY);
+            reply_free(&rp);
+        }
+        weights_req(&r, nm("explore"), ln2, 2, 3, 0, 3); /* one to one: no other source range */
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument"), "ln2 with another source range: %s", WHY);
+        reply_free(&rp);
+        weights_req(&r, nm("no-such-model"), 0, 0, 1, 0, 1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "not_found"), "stage_weights of no model: %s", WHY);
+        reply_free(&rp);
+    }
+
+    { /* values: ffn hidden's Z = W · (ln2's A) + b, Input = Z - b, A = gelu(Z) */
+        long long sa[2], fa[2] = {0, 0}, ca[2] = {8, 32}, pos = -2;
+        const nmzp_val *lb;
+        float z2[32];
+        int32_t hello[5] = {0, 0, 0, 0, 0};
+        char rev[128] = "";
+        sa[0] = ln2;
+        sa[1] = hid;
+        values_begin(&r, nm("explore"), -1);
+        nmzp_mw_kstr(&r.w, "text", "Hello");
+        values_asks(&r, 2, sa, fa, ca);
+        EXPECT(call(&r, &rp) == 0, "models.stage_values: %s", nmzp_error_message(&rp.e));
+        lb = rp.v ? nmzp_get(rp.v, "labels") : NULL;
+        {
+            size_t nb = 0;
+            const unsigned char *bi = nmzp_bin(rp.v ? nmzp_get(rp.v, "ids") : NULL, &nb);
+            n = (long long)nb / 4;
+            if (bi && n == 5) nmzp_i32_read(bi, 5, hello);
+        }
+        EXPECT(rp.v && nmzp_get_int(rp.v, "pos", &pos) && pos == 4 && n == 5 && lb && lb->n == 5 && nmzp_get_str(rp.v, "device") &&
+                   nmzp_get_str(rp.v, "revision"),
+               "the values of \"Hello\" at -1: pos %lld (4), %lld ids (5), labels, device, revision", pos, n);
+        if (rp.v && nmzp_get_str(rp.v, "revision")) snprintf(rev, sizeof rev, "%s", nmzp_get_str(rp.v, "revision"));
+        EXPECT(value_read(&rp, 0, "a", x, 8) && value_read(&rp, 1, "input", in, 32) && value_read(&rp, 1, "z", z, 32) &&
+                   value_read(&rp, 1, "a", a, 32),
+               "the values' items: %s", WHY);
+        for (j = 0, ok = 1; j < 32; j++) {
+            double s = B[j], g;
+            for (i = 0; i < 8; i++) s += (double)W[j * 8 + i] * x[i];
+            g = 0.5 * z[j] * (1.0 + erf(z[j] / sqrt(2.0)));
+            ok &= fabs(s - z[j]) < 1e-4 * (1 + fabs(s)) && fabs((double)in[j] - (z[j] - B[j])) < 1e-4 && fabs(g - a[j]) < 1e-4;
+        }
+        EXPECT(ok, "ffn hidden's Z is not W · (ln2's A) + b, its Input Z - b or its A gelu(Z)");
+        reply_free(&rp);
+        EXPECT(simple("models.stages", "name", nm("explore"), &rp) == 0 && nmzp_get_str(rp.v, "revision") &&
+                   !strcmp(nmzp_get_str(rp.v, "revision"), rev),
+               "models.stages and models.stage_values of the same model give other revisions");
+        reply_free(&rp);
+        { /* the same from its ids (the answer's) */
+            values_begin(&r, nm("explore"), 4);
+            nmzp_mw_key(&r.w, "ids");
+            nmzp_mw_i32(&r.w, hello, 5);
+            values_asks(&r, 2, sa, fa, ca);
+            EXPECT(call(&r, &rp) == 0, "models.stage_values of ids: %s", nmzp_error_message(&rp.e));
+            EXPECT(value_read(&rp, 1, "z", z2, 32) && !memcmp(z, z2, sizeof z), "a text and its ids give other values");
+            reply_free(&rp);
+        }
+    }
+    { /* a slice of units, the window and the refusals */
+        int32_t ids[40];
+        long long s1 = hid, f1 = 30, c1 = 2;
+        for (k = 0; k < 40; k++) ids[k] = (int32_t)(1 + (k * 7) % 95);
+        values_begin(&r, nm("explore"), 39);
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, 40);
+        values_asks(&r, 1, &s1, &f1, &c1);
+        EXPECT(call(&r, &rp) == 0 && value_read(&rp, 0, "a", a, 2), "the values at the end of 40 ids: %s %s",
+               nmzp_error_message(&rp.e), WHY);
+        reply_free(&rp);
+        values_begin(&r, nm("explore"), 3); /* before the window of 32 */
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, 40);
+        values_asks(&r, 1, &s1, &f1, &c1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument"), "a position before the window: %s", WHY);
+        reply_free(&rp);
+        values_begin(&r, nm("explore"), 5); /* past the text */
+        nmzp_mw_kstr(&r.w, "text", "Hello");
+        values_asks(&r, 1, &s1, &f1, &c1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument"), "a position past the text: %s", WHY);
+        reply_free(&rp);
+        c1 = 3; /* past the stage's units */
+        values_begin(&r, nm("explore"), 0);
+        nmzp_mw_kstr(&r.w, "text", "Hello");
+        values_asks(&r, 1, &s1, &f1, &c1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument"), "units past the stage: %s", WHY);
+        reply_free(&rp);
+        values_begin(&r, nm("explore"), 0); /* no asks */
+        nmzp_mw_kstr(&r.w, "text", "Hello");
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument"), "no asks: %s", WHY);
+        reply_free(&rp);
+        c1 = 2;
+        values_begin(&r, nm("explore"), 0); /* both */
+        nmzp_mw_kstr(&r.w, "text", "Hello");
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, 3);
+        values_asks(&r, 1, &s1, &f1, &c1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "bad_request"), "both text and ids: %s", WHY);
+        reply_free(&rp);
+        ids[1] = 96;
+        values_begin(&r, nm("explore"), 0);
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, 3);
+        values_asks(&r, 1, &s1, &f1, &c1);
+        call(&r, &rp);
+        EXPECT(is_error(&rp, "invalid_argument"), "an id outside the vocabulary: %s", WHY);
+        reply_free(&rp);
+    }
+    { /* a model that reads numbers: its first stage's Z = W·x + b */
+        static const float xin[2] = {1.0f, 0.0f};
+        long long s0 = 0, f0 = 0, c0 = 0;
+        EXPECT(simple("models.stages", "name", nm("xor"), &rp) == 0, "models.stages of xor: %s", nmzp_error_message(&rp.e));
+        stages = rp.v ? nmzp_get(rp.v, "stages") : NULL;
+        st = stages ? nmzp_at(stages, 0) : NULL;
+        EXPECT(st && nmzp_get_int(st, "units", &c0) && c0 == 4 && nmzp_get_int(st, "inputs", &v) && v == 2 &&
+                   !strcmp(nmzp_get_str(st, "links"), "dense"),
+               "xor's first stage: 4 units reading 2, dense");
+        reply_free(&rp);
+        if (c0 == 4) {
+            weights_req(&r, nm("xor"), 0, 0, 4, -1, -1);
+            EXPECT(call(&r, &rp) == 0 && weights_read(&rp, W, 8, B, 4), "xor's weights: %s %s", nmzp_error_message(&rp.e), WHY);
+            reply_free(&rp);
+            values_begin(&r, nm("xor"), 0);
+            nmzp_mw_key(&r.w, "inputs");
+            nmzp_mw_f32(&r.w, xin, 2);
+            values_asks(&r, 1, &s0, &f0, &c0);
+            EXPECT(call(&r, &rp) == 0 && value_read(&rp, 0, "z", z, 4), "xor's values: %s %s", nmzp_error_message(&rp.e), WHY);
+            for (j = 0, ok = 1; j < 4; j++) ok &= fabs((double)z[j] - (W[j * 2] * 1.0 + B[j])) < 1e-5;
+            EXPECT(ok, "xor's first Z is not W·x + b");
+            reply_free(&rp);
+            values_begin(&r, nm("explore"), 0); /* inputs to a text model */
+            nmzp_mw_key(&r.w, "inputs");
+            nmzp_mw_f32(&r.w, xin, 2);
+            values_asks(&r, 1, &s0, &f0, &c0);
+            call(&r, &rp);
+            EXPECT(is_error(&rp, "bad_request"), "inputs to a text model: %s", WHY);
+            reply_free(&rp);
+        }
+    }
+    simple("models.delete", "name", nm("explore"), &rp);
+    reply_free(&rp);
+}
+
 static void t_inspect(void) {
     req r;
     reply rp;
@@ -4353,6 +4664,7 @@ int main(int argc, char **argv) {
     run("chat sessions", t_chat);
     run("a text model's gates and attention, computed by the server", t_inspect);
     run("step-by-step generation: the next units after a sequence of ids (predict-ids)", t_predict_ids);
+    run("the network explorer: stages, weights slices, a pass's values (explore)", t_explore);
     run("training updates its model; jobs of a model gone; generation past its window and stopped", t_updates);
     run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
     run("requests and answers larger than a frame, as streams", t_large_messages);
