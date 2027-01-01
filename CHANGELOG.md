@@ -142,6 +142,19 @@ This repository versions the protocol: its MAJOR is the protocol's number
   `val-per-file` (`val_losses`, `val_accuracies`) and `count-options`
   (`models.predict` `top`, `models.test` `confusion_max`, `jobs.train`
   `health_rows`) (§12, §13, §16.1).
+- (round 6b) Capability `predict-ids`: `models.predict` takes a text
+  model's sequence as `ids` (`bin (i32)`) instead of `text`, for
+  step-by-step generation (the prime sent once as text, then the answer's
+  `ids` with the chosen unit appended); a text model's answer carries the
+  sequence used (`ids`) and every `next` item its `id`, raw `bytes` and
+  visible `label`; `special` reads a special token's text in `text` as that
+  token; `top` has no bound but the vocabulary. An empty `text` or `ids`
+  begins after the model's end of a text (the answer's `ids` is that one id),
+  as generation begins from an empty prime; a model with none refuses it in
+  a sentence, as it refuses an id outside the vocabulary. Every
+  `models.predict` answer carries the stored model's `revision` (an opaque
+  str that every write of the model changes), so a client building a text
+  step by step sees the model change between two steps (§12.5).
 - (round 6a) Writers send valid UTF-8 whatever text they are given (§4.2):
   `nmzp_mw_str`, `nmzp_mw_strn`, `nmzp_mw_key` and the JSON writer replace
   each maximal bad subpart with U+FFFD. `nmzp_utf8_unit`, `nmzp_utf8_fix`,

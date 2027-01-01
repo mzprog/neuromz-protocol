@@ -1946,11 +1946,57 @@ postpones that, up to the setting `max_keep_alive_minutes` (§12.9; more is
   int, "p": float}` with the token shown as the views show it (a space
   as `␣`, a line break as `⏎`, a tab as `\t`, another control character
   or a byte that is no whole character as `\xNN`).
+* `ids` (`bin (i32)`, capability `predict-ids`, 1.3 round 6b), for a text
+  model, instead of `text`: a sequence of the model's unit ids (characters
+  or tokens, as `models.tokenize` and this answer's `ids` give them), and
+  the same distribution of the unit that follows it. This is step-by-step
+  generation: a client sends the prime once as `text`, then each time the
+  answer's `ids` with the chosen unit's `id` appended, so the sequence is
+  never cut again from text (a text cut again can come out otherwise, and a
+  byte-level token can be part of a character).
+
+With `predict-ids`, every `models.predict` answer carries `revision` (str):
+the stored model's revision, opaque, to compare for equality only. It is
+the same as long as the model is not written, and changes at every write of
+it (a new version, a change in place such as `models.step`, `models.set` or
+`models.reinit`, an upload, `models.vocab_remove`, a model of the name
+deleted and made again), across restarts of the server. A client building a
+text step by step compares it from step to step: another revision means the
+model changed under it (its ids may mean other units). A model stored by an
+older server keeps a steady revision until it is next written.
+
+With `predict-ids`, a text model's answer (to `text` or `ids`) has more:
+`ids` (`bin (i32)`), the sequence the distribution follows (the text's
+units, or the ids sent); every `next` item has `id` (a character model's
+too), `bytes` (`bin`, the unit's raw bytes: a token's bytes, a special
+token's text, a character's UTF-8) and `label` (str, the unit as the views
+show it, as `models.tokenize`'s `labels`); `char` and `token` stay as they
+were. `top` has no upper bound but the vocabulary: more gives every unit.
+The probabilities are at temperature 1, the likeliest first, equal ones the
+smaller id first; the model reads the last context window of the sequence
+(its `context` positions; a recurrent model all of it). `special` (bool,
+default false, with `predict-ids`): a special token's text in `text` is that
+token (as a prime is read by `models.generate`, and `models.tokenize`'s
+`special`); false reads it as plain text, as before. An empty sequence (a
+`text` that gives no unit, `""` included, or an `ids` of 0 bytes) begins
+after the model's end of a text, as `models.generate` begins from an empty
+prime: a BPE model's first special token (`<|endoftext|>`), else its line
+break; a character model's line break. The answer's `ids` is then that one
+id, and the client carries on from it (it need not download the model to
+find it). A model with no such unit refuses an empty sequence,
+`invalid_argument` in a sentence that says so. (A round-4a client never sends
+an empty `text` expecting an answer: a server of 1.2 refuses it, and that
+client asks for a text itself; nothing changes for it.) `invalid_argument`,
+in a sentence: an id outside the vocabulary, a `bin` whose length is not a
+multiple of 4; `bad_request`: both `text` and `ids`. A server without the
+capability does not know `ids`: a client checks for it first.
 
 ```
 {"outputs": bin (f32), "shape": [2, 1], "predicted": [0, 0], "classes": nil, "targets": nil, "device": "cuda"}
 {"text": "Alice was", "next": [{"char": " ", "p": 0.41}, {"char": "s", "p": 0.12}], "device": "cpu"}
 {"text": "Alice was", "next": [{"token": "␣a", "id": 257, "p": 0.18}, ...], "device": "cpu"}
+{"text": "Alice was", "ids": bin (i32), "next": [{"token": "␣a", "id": 257, "bytes": bin, "label": "␣a", "p": 0.18}, ...], "device": "cpu"}
+{"ids": bin (i32), "next": [{"char": " ", "id": 1, "bytes": bin, "label": "␣", "p": 0.41}, ...], "revision": "1767225600.3.812", "device": "cpu"}
 ```
 
 `outputs` is `shape[0]` samples × `shape[1]` outputs as `float32`
@@ -2746,6 +2792,7 @@ name optional parts; in protocol 1 so far:
 | `project-info` | a project's `usage_detail`, `description`, `last_used`; `projects.set`; `projects.create` `description` (§12.8, §13.7) (1.3.0, round 6a) |
 | `val-per-file` | `val_losses`, `val_accuracies` in `epoch` events, a job's `progress` and `result` (§9, §13.3) (1.3.0, round 6a) |
 | `count-options` | `models.predict` `top`, `models.test` `confusion_max`, `jobs.train` `health_rows` (§12.4, §12.5) (1.3.0, round 6a) |
+| `predict-ids` | `models.predict` `ids` (a text model's next unit after a sequence of unit ids: step-by-step generation) and `special`; an empty `text` or `ids` begins after the model's end of a text; every answer's `revision`; the answer's `ids` and every `next` item's `id`, `bytes`, `label`; `top` up to the vocabulary (§12.5) (1.3.0, round 6b) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |

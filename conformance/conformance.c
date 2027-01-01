@@ -2400,6 +2400,175 @@ static void t_updates(void) {
     reply_free(&rp);
 }
 
+/* (round 6b, capability predict-ids) step-by-step generation: models.predict over a text, then over the answer's
+ * ids with a chosen unit appended; each unit's id, bytes and label; top up to the vocabulary; a sequence past the
+ * context read as its last window; an empty sequence or text after the end of a text; the refusals */
+#define STEP_MAX 128
+static void predict_ids_req(req *r, const char *name, const int32_t *ids, size_t n, long long top) {
+    req_begin(r, "models.predict");
+    nmzp_mw_kstr(&r->w, "name", name);
+    nmzp_mw_key(&r->w, "ids");
+    nmzp_mw_i32(&r->w, ids, n);
+    if (top > 0) nmzp_mw_kint(&r->w, "top", top);
+}
+
+/* an answer's ids (at most STEP_MAX) and its next units' ids and probabilities; the number of each, -1 if malformed */
+static int step_read(const reply *rp, int32_t *ids, long long *n_ids, int32_t *next, double *p, int max) {
+    const nmzp_val *nx = rp->v ? nmzp_get(rp->v, "next") : NULL;
+    size_t nb = 0, k;
+    const unsigned char *b = rp->v ? nmzp_bin(nmzp_get(rp->v, "ids"), &nb) : NULL;
+    *n_ids = -1;
+    if (!b || nb % 4 || nb / 4 > STEP_MAX || !nx || nx->type != NMZP_ARRAY) return -1;
+    nmzp_i32_read(b, nb / 4, ids);
+    *n_ids = (long long)(nb / 4);
+    for (k = 0; k < nx->n && (int)k < max; k++) {
+        const nmzp_val *u = nx->items[k];
+        long long id = -1;
+        size_t bl = 0;
+        if (!nmzp_get_int(u, "id", &id) || !nmzp_get_num(u, "p", &p[k]) || !nmzp_bin(nmzp_get(u, "bytes"), &bl) || !bl ||
+            !nmzp_get_str(u, "label") || !nmzp_get_str(u, "label")[0])
+            return -1;
+        next[k] = (int32_t)id;
+        if (k && !(p[k - 1] > p[k] || (p[k - 1] == p[k] && next[k - 1] < next[k]))) return -1; /* the likeliest first */
+    }
+    return (int)nx->n;
+}
+
+static void t_predict_ids(void) {
+    req r;
+    reply rp;
+    int32_t ids[STEP_MAX], ids2[STEP_MAX], next[STEP_MAX], next2[STEP_MAX], seq[STEP_MAX];
+    double p[STEP_MAX], p2[STEP_MAX];
+    long long n = 0, n2 = 0, k;
+    int m, m2;
+    char text[STEP_MAX + 8];
+    if (!nmzp_client_has(&g_c, "predict-ids")) {
+        skip();
+        return;
+    }
+    make_text_model(nm("steps"), "8:heads=2"); /* characters (96), a context of 32 */
+    if (g_why) return;
+    req_begin(&r, "models.predict"); /* the prime as text */
+    nmzp_mw_kstr(&r.w, "name", nm("steps"));
+    nmzp_mw_kstr(&r.w, "text", "Hello");
+    nmzp_mw_kint(&r.w, "top", 5);
+    EXPECT(call(&r, &rp) == 0, "models.predict of a text: %s", nmzp_error_message(&rp.e));
+    m = step_read(&rp, ids, &n, next, p, STEP_MAX);
+    EXPECT(m == 5 && n == 5, "models.predict of \"Hello\": %d next units (5), %lld ids (5), each with id, p, bytes, label, "
+                             "the likeliest first", m, n);
+    {
+        const nmzp_val *u0 = nmzp_at(nmzp_get(rp.v, "next"), 0);
+        size_t bl = 0;
+        const unsigned char *b = nmzp_bin(nmzp_get(u0, "bytes"), &bl);
+        const char *c = nmzp_get_str(u0, "char");
+        EXPECT(b && c && bl == strlen(c) && !memcmp(b, c, bl), "a character's bytes are its char");
+        snprintf(text, sizeof text, "Hello%.*s", (int)bl, (const char *)b);
+    }
+    EXPECT(nmzp_get_str(rp.v, "revision") && nmzp_get_str(rp.v, "revision")[0], "no revision in the answer");
+    {
+        char rev[128];
+        snprintf(rev, sizeof rev, "%s", nmzp_get_str(rp.v, "revision"));
+        reply_free(&rp);
+        req_begin(&r, "models.predict"); /* the model unchanged: the same revision */
+        nmzp_mw_kstr(&r.w, "name", nm("steps"));
+        nmzp_mw_kstr(&r.w, "text", "Hello");
+        EXPECT(call(&r, &rp) == 0, "models.predict again: %s", nmzp_error_message(&rp.e));
+        EXPECT(nmzp_get_str(rp.v, "revision") && !strcmp(nmzp_get_str(rp.v, "revision"), rev),
+               "the revision of an unchanged model changed: '%s', then '%s'", rev, nmzp_get_str(rp.v, "revision"));
+        reply_free(&rp);
+    }
+    memcpy(seq, ids, (size_t)n * sizeof *seq); /* the next step: the ids and the likeliest unit */
+    seq[n] = next[0];
+    predict_ids_req(&r, nm("steps"), seq, (size_t)n + 1, 5);
+    EXPECT(call(&r, &rp) == 0, "models.predict of ids: %s", nmzp_error_message(&rp.e));
+    m = step_read(&rp, ids, &n, next, p, STEP_MAX);
+    EXPECT(m == 5 && n == 6 && !memcmp(ids, seq, 6 * sizeof *ids), "models.predict of 6 ids: %d units, the ids back (%lld)",
+           m, n);
+    reply_free(&rp);
+    req_begin(&r, "models.predict"); /* a character model: the same as the text with the unit's bytes appended */
+    nmzp_mw_kstr(&r.w, "name", nm("steps"));
+    nmzp_mw_kstr(&r.w, "text", text);
+    nmzp_mw_kint(&r.w, "top", 5);
+    EXPECT(call(&r, &rp) == 0, "models.predict of a text: %s", nmzp_error_message(&rp.e));
+    m2 = step_read(&rp, ids2, &n2, next2, p2, STEP_MAX);
+    EXPECT(m2 == 5 && n2 == 6 && !memcmp(ids, ids2, 6 * sizeof *ids) && !memcmp(next, next2, 5 * sizeof *next) &&
+               !memcmp(p, p2, 5 * sizeof *p),
+           "the ids and the text they stand for give other next units");
+    reply_free(&rp);
+    predict_ids_req(&r, nm("steps"), seq, 6, 1000); /* top past the vocabulary: every unit once */
+    EXPECT(call(&r, &rp) == 0, "models.predict top 1000: %s", nmzp_error_message(&rp.e));
+    m = step_read(&rp, ids, &n, next, p, STEP_MAX);
+    EXPECT(m == 96, "top 1000 of 96 characters: %d", m);
+    {
+        double sum = 0;
+        for (k = 0; k < m; k++) sum += p[k];
+        EXPECT((sum > 1 ? sum - 1 : 1 - sum) < 1e-3, "every unit's probability: they add up to %g", sum);
+    }
+    reply_free(&rp);
+    for (k = 0; k < 100; k++) seq[k] = (int32_t)(1 + (k * 13) % 95); /* past the context of 32: its last window */
+    predict_ids_req(&r, nm("steps"), seq, 100, 5);
+    EXPECT(call(&r, &rp) == 0, "models.predict of 100 ids: %s", nmzp_error_message(&rp.e));
+    m = step_read(&rp, ids, &n, next, p, STEP_MAX);
+    EXPECT(m == 5 && n == 100, "100 ids: %d units, %lld ids", m, n);
+    reply_free(&rp);
+    predict_ids_req(&r, nm("steps"), seq + 68, 32, 5);
+    EXPECT(call(&r, &rp) == 0, "models.predict of 32 ids: %s", nmzp_error_message(&rp.e));
+    m2 = step_read(&rp, ids2, &n2, next2, p2, STEP_MAX);
+    EXPECT(m2 == 5 && !memcmp(next, next2, 5 * sizeof *next) && !memcmp(p, p2, 5 * sizeof *p),
+           "100 ids and their last 32 give other next units");
+    reply_free(&rp);
+    seq[1] = 96; /* refusals */
+    predict_ids_req(&r, nm("steps"), seq, 3, 5);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "an id outside the vocabulary: %s", WHY);
+    reply_free(&rp);
+    seq[1] = -1;
+    predict_ids_req(&r, nm("steps"), seq, 3, 5);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "an id of -1: %s", WHY);
+    reply_free(&rp);
+    predict_ids_req(&r, nm("steps"), seq, 0, 5); /* empty: after the end of a text, a character model's line break */
+    EXPECT(call(&r, &rp) == 0, "models.predict of an empty sequence: %s", nmzp_error_message(&rp.e));
+    m = step_read(&rp, ids, &n, next, p, STEP_MAX);
+    reply_free(&rp);
+    EXPECT(m == 5 && n == 1, "an empty sequence: %d units, %lld ids (the end of a text)", m, n);
+    seq[0] = ids[0];
+    req_begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", nm("steps"));
+    nmzp_mw_kstr(&r.w, "text", "\n");
+    EXPECT(call(&r, &rp) == 0, "models.predict of a line break: %s", nmzp_error_message(&rp.e));
+    m2 = step_read(&rp, ids2, &n2, next2, p2, STEP_MAX);
+    reply_free(&rp);
+    EXPECT(n2 == 1 && ids2[0] == seq[0], "an empty sequence begins after a line break (%d, not %d)", (int)seq[0],
+           n2 == 1 ? (int)ids2[0] : -1);
+    req_begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", nm("steps"));
+    nmzp_mw_kstr(&r.w, "text", "");
+    nmzp_mw_kint(&r.w, "top", 5);
+    EXPECT(call(&r, &rp) == 0, "models.predict of an empty text: %s", nmzp_error_message(&rp.e));
+    m2 = step_read(&rp, ids2, &n2, next2, p2, STEP_MAX);
+    reply_free(&rp);
+    EXPECT(m2 == 5 && n2 == 1 && ids2[0] == seq[0], "an empty text begins where an empty sequence does (%d units, %lld ids)",
+           m2, n2);
+    req_begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", nm("steps"));
+    nmzp_mw_key(&r.w, "ids");
+    nmzp_mw_bin(&r.w, "abcdef", 6);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "ids of 6 bytes: %s", WHY);
+    reply_free(&rp);
+    seq[1] = 2;
+    predict_ids_req(&r, nm("steps"), seq, 3, 5);
+    nmzp_mw_kstr(&r.w, "text", "Hi");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "both text and ids: %s", WHY);
+    reply_free(&rp);
+    predict_ids_req(&r, nm("xor"), seq, 3, 5);
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_argument"), "ids for a model that reads no text: %s", WHY);
+    reply_free(&rp);
+}
+
 static void t_inspect(void) {
     req r;
     reply rp;
@@ -4183,6 +4352,7 @@ int main(int argc, char **argv) {
     run("datasets derived with columns added or replaced", t_derive);
     run("chat sessions", t_chat);
     run("a text model's gates and attention, computed by the server", t_inspect);
+    run("step-by-step generation: the next units after a sequence of ids (predict-ids)", t_predict_ids);
     run("training updates its model; jobs of a model gone; generation past its window and stopped", t_updates);
     run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
     run("requests and answers larger than a frame, as streams", t_large_messages);
