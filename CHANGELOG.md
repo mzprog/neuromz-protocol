@@ -155,6 +155,20 @@ This repository versions the protocol: its MAJOR is the protocol's number
   `models.predict` answer carries the stored model's `revision` (an opaque
   str that every write of the model changes), so a client building a text
   step by step sees the model change between two steps (§12.5).
+- (round 6d) Capability `collections`, retrieval (§12.11, §13.9): `models.embed`
+  (a text's embedding: its model's last hidden state, mean or last pooled, length
+  1), collections of texts and their vectors in a project (`collections.create`,
+  `.list`, `.describe`, `.sources`, `.items`, `.add`, `.upload` with
+  `.upload_offset` — a resumable upload whose `collect` job cuts the file into
+  chunks of the model's units and adds them, going on after a restart —
+  `.remove`, `.search` (exact below the server's size, through an HNSW index from
+  it on, `exact` to ask; exact while the index is built beside the requests, a
+  collection's `index_building` true) and `.delete` with `dry_run`), the job type `collect`
+  (§13.3; its progress in bytes, chunks and added items, in its object and its live `batch` events; the live
+  `batch` events of every job that is not a train's now carry its `done`, `total` and `unit`), `collections` in `storage.usage` and `usage_detail`, and a text model's
+  RAG layout in `models.set` (`context_layout`, `context_item`, `context_k`).
+  The handshake stays 1.2; a server without it answers the operations
+  `unknown_operation`.
 - (round 6c) Capability `explore`, the network explorer (§12.2): `models.stages`
   (the model as stages, the groups of neurons a view draws as columns: each
   one's name, layer, source stage, units, source units, links, kernel size,
@@ -183,6 +197,14 @@ This repository versions the protocol: its MAJOR is the protocol's number
   model, else the one running (it was the running one first) (§13.3).
 
 ### Fixed
+
+- (round 6d) §16.1 says a server writes new capabilities after the ones it
+  had: clients older than round 5a keep the first 1023 bytes of the list (joined
+  by commas), and the reference server had written its newer ones in the
+  middle, so a round-4a client lost generate-settings, chat, users and more.
+- (round 6d) `models.stage_values`' `pos` is the position read for every model:
+  a numeric model's −1 came back as −1 (a text model's was resolved). Each
+  item of `values` says its `pos` too (§12.2).
 
 - After a server restart, a job queued after a job that had been stopped
   in the middle (a clean stop) could fail with "model … is being trained

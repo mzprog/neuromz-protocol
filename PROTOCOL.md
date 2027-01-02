@@ -932,7 +932,7 @@ An EVENT's payload: `{"event": str, "seq": int, "data": map}`.
 |---|---|---|
 | `state` | ≥ 1 | the job object (§13.3), when its state changes (held, queued, preparing, running with its device and configuration, queued again after running out of GPU memory) |
 | `epoch` | ≥ 1 | `{"epoch": int, "loss": float, "accuracy": float, "val_loss": float\|nil, "val_accuracy": float\|nil, "learning_rate": float, "clipped_batches": int, "improved": bool, "elapsed_s": float, "done": int, "total": int, "val_auc": [float\|nil]?}`: `psnr` and `val_psnr` (float or nil, capability `image-output`) for an image-output model, in dB; `val_auc` (capability `job-metrics`) with a validation split and bce outputs, one per output, nil for another loss's output or one class only; `val_output_accuracy` (capability `output-accuracy`) beside it, each output's accuracy (p >= 0.5), nil for another loss's output: `val_accuracy` is their mean; `warnings` (capability `job-warnings`): the collapse warnings found at this epoch (below); `measured_in_training`: true (1.3.0) when loss and accuracy were measured as the epoch trained (a job of one epoch; see `result`, §13.3); `val_losses` and `val_accuracies` (capability `val-per-file`, 1.3, round 6a): with several validation datasets (`validations`), each one's loss and accuracy (float or nil), in the order of `validations`, from the one validation pass; `val_loss` stays the joined set's |
-| `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second |
+| `batch` | 0 | `{"epoch": int, "batch": int, "batches": int, "loss": float, "learning_rate": float, "done": int, "total": int}`: live only, at most 4 a second. A job of another type (round 6d): `{"done": int, "total": int, "unit": str}`, its object's `done`, `total` and `unit` (a predict's rows, an importance's passes, a collect's bytes; before round 6d such events carried a train's keys, 0), a collect job's with `chunks` (cut so far) and `added` (items added so far) |
 | `sample` | ≥ 1 | `{"epoch": int, "text": str}`: a training job's `sample` continued after an epoch (capability `train-sample`, §12.4) |
 | `note` | ≥ 1 | `{"note": str}`: something the job says once, in plain words (1.3, round 5e, capability `weights-only-versions`: its model's file held no optimizer state, so the state starts from zero, §12.2); the job object's `notes` has it too |
 | `end` | ≥ 1 | the final job object; the last event, without `MORE` |
@@ -1624,7 +1624,8 @@ tied output layer followed by an activation layer is one stage. Stage numbers co
   meaning per kind of stage exactly. A text model reads `text` (as `models.predict`'s `text`, with `special`, default
   false) or `ids` (`bin (i32)`, as `models.predict`'s `ids`); `pos` counts its units from 0 (−1: the last), and the
   answer's `ids` and `labels` (as `models.tokenize`'s) say which units were read, `pos` the position used (−1
-  resolved). An empty sequence begins after the model's end of a text, as `models.predict`'s. The model reads the
+  resolved; for every model, with capability `collections` (1.3 round 6d): a server before it answered a numeric
+  model's −1 as −1), and each item of `values` has `pos` too, the position its ask was read at. An empty sequence begins after the model's end of a text, as `models.predict`'s. The model reads the
   last context window of the sequence, as `models.predict` does: a position before it is `invalid_argument`, saying
   so. Any other model reads `inputs` (one sample: an array of numbers, or a `bin (f32)` of its input's size), and
   `pos` counts the stage's own positions (a map's pixels, row by row; a vector has one, which every `pos` gives).
@@ -2438,9 +2439,11 @@ Without `project` and `user`, both operations act on the default project.
 user's for an admin, `forbidden` otherwise), `detail`? (bool) → `{"user":
 str, "quota_mb": int (0 = none), "used": int, "models": int,
 "client_models": int, "datasets": int, "jobs": int, "uploads": int,
-"imports": int, "disk_free"?: int, "items"?: [{"kind":
-"model"|"client_model"|"dataset"|"job"|"upload"|"import", "project": str,
-"name": str, "size": int}]}`: bytes of what the user stores, which is what
+"imports": int, "collections"?: int, "disk_free"?: int, "items"?: [{"kind":
+"model"|"client_model"|"dataset"|"job"|"upload"|"import"|"collection", "project": str,
+"name": str, "size": int}]}` (`collections` and the kind `collection`: capability `collections`; `collections` is
+the part of `datasets` that collections take, as `client_models` is of `models`, so `used` stays the sum of the
+keys a client before it knows): bytes of what the user stores, which is what
 counts against the quotas: models with every version (`models`, of which
 `client_models` are `save: "client"` models), uploaded datasets (not
 registered paths), jobs' files, uploads not finished yet (`uploads`:
@@ -2473,6 +2476,85 @@ progress.
 
 A job joins a batch with `"batch": id` in `jobs.train`; `jobs.list` with
 `"batch"` lists them. A batch is forgotten with its last job.
+
+### 12.11 Collections (capability `collections`, 1.3 round 6d)
+
+A collection holds texts (items) and their vectors, made by one text model, in a project: what a search by
+meaning and retrieval-augmented generation (RAG) read. Managed as datasets are; its model is the one whose
+vectors it holds.
+
+| op | arguments | permission | result |
+|---|---|---|---|
+| `models.embed` | `name`, `text` (str, or a bin of its bytes), `pool`? (`"mean"` \| `"last"`, default mean), `device`?, `keep_alive`? | `read` | `{"model", "version", "dim", "pool", "tokens", "fingerprint", "vector": bin (f32 × dim), "device"}` |
+| `collections.create` | `name`, `model` | `train` | `{"collection": collection}` (§13.9); `conflict` when the project has one of that name |
+| `collections.list` | `limit`?, `cursor`?, `model`? (only that model's) | `read` | a page of `[collection]` by name |
+| `collections.describe` | `name` | `read` | collection |
+| `collections.sources` | `name`, `limit`?, `cursor`? | `read` | a page of `[{"source", "items"}]` by source: the files it holds items of |
+| `collections.items` | `name`, `limit`? (default 100), `cursor`? or `after`? (an id), `source`?; or `ids` ([int]) | `read` | a page of `[item]` by id (`next`: the last id shown, as a str); with `ids`: those items, and `missing` ([int]) |
+| `collections.add` | `name`, `texts` ([str or bin], 1 or more), `sources`? ([str], one per text), `device`? | `train` | `{"ids": [int], "model_version", "tokens", "device", "collection": collection}`: embedded and added at once, as one write |
+| `collections.upload` | `name`, `file` (str: the file's name as the user gave it, each item's `source`), `size`, `chunk`?, `overlap`?, `device`?, and the resumable upload's `resume`, `offset`, `sha256` (§8.1, as `datasets.upload`); then the stream | `train` | `{"job": job, "file", "size"}`: a `collect` job queued (§12.4) that cuts the file into chunks, embeds them and adds them |
+| `collections.upload_offset` | `name`, `size`, `sha256` | `train` | `{"offset", "size"}`: as `datasets.upload_offset` |
+| `collections.remove` | `name`, `ids` ([int]) or `source` (str) | `train` | `{"removed": int, "missing": [int]}`; `not_found` when nothing was removed |
+| `collections.search` | `name`, `text` (str or bin), `k`? (int ≥ 1; default the server's, 10), `exact`? (bool), `device`? | `read` | `{"collection", "model", "method": "exact" \| "hnsw", "model_version", "k", "tokens", "search_ms", "hits": [hit], "device"}` |
+| `collections.delete` | `name`, or `names` ([str]: names or `NAME*` patterns), `dry_run`? | `train` (its owner, the project's owner) or `admin` | `{"dry_run", "deleted": [{"name", "size", "freed", "items"}], "listed", "freed", "kept": [], "blocked"?: [{"name", "jobs": [id]}]}`; `conflict` while a waiting or running `collect` job writes one |
+
+* **Embeddings.** A text's embedding is its model's last hidden state (the input of its output layer) at each of
+  its units, pooled: `mean` (the default: the mean over all units) or `last` (the last unit's), then scaled to
+  length 1. A text longer than the model's window is read in windows, one after the other. `tokens` is the number
+  of units read; `fingerprint` (16 hex digits) says what makes two models' vectors comparable (their units, the
+  kinds and sizes of their layers, `dim`): training leaves it as it is, growing the model or another tokenizer
+  changes it. A model that makes no embedding (not a text model, no layer before its output) is
+  `invalid_argument`, in a sentence.
+* **A collection's model.** Its vectors are its model's (mean pooling). Adding to it or searching it with its model
+  when the model now makes other vectors (another `dim` or another fingerprint: it grew, or a model of that name
+  was made again) is `invalid_argument`: "collection 'C': " and a sentence saying what differs. A new version of
+  the same model (trained further) is accepted: the items keep the version that made them (`version`), and the
+  collection says its oldest and newest (`model_version_oldest`, `model_version`).
+* **Chunks.** `collections.upload`'s file is cut into chunks of about `chunk` of the model's units (default: the
+  server's, 256; at most the model's window) that share `overlap` units with the one before (default 32; less than
+  `chunk`). A chunk starts at a word and ends at the last sentence end (". ", "! ", "? ", and 。！？) or line end in
+  its last quarter, else at the last word boundary there, else where its units end; never inside a UTF-8 character.
+  Each item keeps its text (the file's bytes from `start` to `end`), `source`, `start`, `end` (byte offsets) and
+  `line` (its first line, from 1).
+* **The collect job** (§13.3, `type` `"collect"`) counts `bytes` of the file: `done` of `total` (the bytes whose
+  chunks are added, after each batch); its object has `collection`, `chunks` (cut so far) and `added` (items added
+  so far), and its live `batch` events (§9) say the same while it runs. Its `result`: `{"collection", "file", "size", "chunks", "added", "skipped"
+  (chunks with no unit the model knows), "ids": [[first, last], ...], "tokens", "model_version", "chunk",
+  "overlap", "cancelled"}`. It adds a batch of chunks at a time, and searches go on meanwhile. `jobs.cancel` keeps
+  what it added (the result says it). A server's stop interrupts it, and it goes on after the restart from the
+  place it recorded last, no chunk twice; `jobs.retry` of a failed, cancelled or interrupted one does the same, and
+  is `conflict` when its file (kept by the server until the job succeeds) or its collection is gone.
+* **Search** gives the `k` items nearest the text's vector by cosine similarity (the vectors' dot product), best
+  first, equal scores the smaller id first; `score` is in [−1, 1]. A collection below the server's
+  `hnsw_min_items` (reference server: 20000) is searched exactly (every vector read); from it on, the collection
+  keeps an HNSW index, built when it gets there and kept up to date as items are added and removed, and a search
+  goes through it (`method` `"hnsw"`: approximate, usually the same items); `exact` asks for the exact search.
+  The index is built (and rebuilt, after many removals) beside the requests: searches meanwhile are exact
+  (`method` `"exact"`; during a rebuild the old index serves) and adds go on, put in the new index before it
+  serves. A server that reads the index again after a restart builds it (from its file) the same way.
+* **Texts** in answers are str: an item's bytes as they are when they are UTF-8 (a 0x00 byte among them too), else
+  each bad sequence as U+FFFD; the stored bytes stay as given.
+* **Names** are as datasets' names and not a plain number (`invalid_name`). Collections count in the quotas and in
+  `storage.usage` (`collections`, bytes; `items` kind `"collection"`) and a project's `usage_detail`; a project
+  that holds one is not empty, and `projects.delete` with `force` deletes them.
+
+A server without `collections` answers these operations `unknown_operation`: a client checks the capability first,
+and says in a sentence that the server is older. With it, `models.set` also takes a text model's RAG layout:
+`context_layout` (str, `""`: none), `context_item` (str, `""`: none) and `context_k` (int ≥ 0, 0: none), stored
+with the model (its file's `context` section: the client reads them from the model's structure), and its reply
+then has `"context": {"layout", "item", "k"}`. How a client puts the items before a question is the client's
+(the reference client's layout is in its documentation).
+
+```
+C: {"op": "collections.create", "name": "manuals", "model": "tiny"}
+S: {"collection": {"name": "manuals", "model": "tiny", "dim": 64, "items": 0, ...}}
+C: {"op": "collections.add", "name": "manuals", "texts": ["Press the red button to stop."], "sources": ["notes"]}
+S: {"ids": [0], "model_version": 3, "tokens": 29, "device": "cpu", "collection": {...}}
+C: {"op": "collections.search", "name": "manuals", "text": "how do I stop it", "k": 2}
+S: {"collection": "manuals", "model": "tiny", "method": "exact", "model_version": 3, "k": 2, "tokens": 16,
+    "search_ms": 0.04, "hits": [{"id": 0, "score": 0.83, "text": "Press the red button to stop.", "source": "notes",
+    "start": 0, "end": 0, "line": 0, "version": 3}], "device": "cpu"}
+```
 
 ## 13. Objects
 
@@ -2544,7 +2626,9 @@ validating, `phase_done` of `phase_total` samples. `batch` events carry
 the same `phase` fields (a measuring pass sends them a few times a
 second).
 
-`type`: `train`, `predict` or `importance`. A multi-dataset run has
+`type`: `train`, `predict`, `importance` or (capability `collections`, 1.3 round 6d) `collect` (§12.11: a file
+cut into chunks and added to a collection; its `dataset` is `""`, `unit` `bytes`; a client that does not know the
+type shows it as it shows the others). A multi-dataset run has
 `datasets` (the names, in order) beside `dataset` (the first). A predict or
 importance job's `result` is its own map (§12.4).
 
@@ -2558,7 +2642,7 @@ its model and its data; `setup_s` is the seconds so far, then (from
 `running` on) the setup's length, nil before it started; a GPU budget
 counts from `running`. `done` and `total` count `unit`s: `batches` (the
 mini-batches of a training job; `total` 0 until known), `rows` (a predict
-job) or `passes` (an importance job: 1 + groups × repeats); `waiting`
+job), `passes` (an importance job: 1 + groups × repeats) or `bytes` (a collect job: of its file); `waiting`
 (str) says why a queued job does not run yet (another job of the user's,
 the GPU budget, ...); `after` (str, 1.2.0) is the id of the earlier job on
 its model a waiting job runs after, when there is one: the waiting job
@@ -2630,8 +2714,8 @@ counts jobs that have not started, whose batches are not known yet.
 `default` is true for the caller's default project; `usage` is bytes.
 With capability `project-info` (1.3, round 6a): `description` (str or nil: its owner's words, `projects.set`);
 and where `usage` is given (`projects.list`, `.describe`, `.set`), `usage_detail`
-`{"models", "client_models", "datasets", "jobs", "uploads", "imports"}` (bytes: what `usage` adds up; "the rest" is
-jobs, uploads and imports) and `last_used` (a time, or nil: never): the latest time one of its models or datasets
+`{"models", "client_models", "datasets", "jobs", "uploads", "imports"}` and, with capability `collections`,
+`"collections"` (bytes: what `usage` adds up; "the rest" is jobs, uploads and imports) and `last_used` (a time, or nil: never): the latest time one of its models or datasets
 was made, changed or read, or one of its jobs was submitted, started or finished.
 
 ### 13.8 Binary datasets (`.nmzd`)
@@ -2671,6 +2755,22 @@ has flag 0 and its header decided. The values of the CSV reader (§12.3:
 what `strtod` reads, finite and within ±3·10^38) and of a `.nmzd` are the
 same floats; a server with `nmzd-f64` also keeps a CSV's numbers that
 float32 cannot hold exactly in double, and scales windows from them.
+
+### 13.9 Collection
+
+```
+{"name": "manuals", "project": "alice", "owner": "alice", "model": "tiny", "model_version": 3,
+ "model_version_oldest": 2, "model_now": 4, "dim": 64, "items": 120000, "removed": 310, "sources": 42,
+ "next_id": 120310, "size": 35651584, "index_size": 20971520, "indexed": true, "index_building": false,
+ "created": 1795874400, "changed": 1795878000, "writing": nil}
+```
+
+`model_version` and `model_version_oldest`: the newest and oldest versions of its model that made its items'
+vectors; `model_now`: the model's version now (nil: the model is gone). `removed`: items removed whose space the
+file still holds (the server rewrites the file without them past a share of its items). `size`: bytes on disk, the
+index's (`index_size`) included. `indexed`: it keeps an HNSW index. `index_building`: its index is being built
+now (searches are exact until it is done). `writing`:
+the id of the `collect` job writing it, else nil.
 
 ## 14. Where models are kept (`save`)
 
@@ -2778,7 +2878,12 @@ treat unknown error codes by their range (§11).
 ### 16.1 Capabilities
 
 The greeting's `capabilities` (and `server.capabilities` → `capabilities`)
-name optional parts; in protocol 1 so far:
+name optional parts. The list's order means nothing, but a server writes a new
+capability after the ones it had: clients of this repository older than
+2.3.0's round 5a keep the first 1023 bytes of the list joined by commas and
+drop the rest, so what such a client knows stays where it reads it (the
+reference server writes round 4a's list first, in its order, then the newer
+ones). Later clients keep the whole list. In protocol 1 so far:
 
 | capability | |
 |---|---|
@@ -2861,6 +2966,7 @@ name optional parts; in protocol 1 so far:
 | `count-options` | `models.predict` `top`, `models.test` `confusion_max`, `jobs.train` `health_rows` (§12.4, §12.5) (1.3.0, round 6a) |
 | `predict-ids` | `models.predict` `ids` (a text model's next unit after a sequence of unit ids: step-by-step generation) and `special`; an empty `text` or `ids` begins after the model's end of a text; every answer's `revision`; the answer's `ids` and every `next` item's `id`, `bytes`, `label`; `top` up to the vocabulary (§12.5) (1.3.0, round 6b) |
 | `explore` | `models.stages`, `models.stage_weights`, `models.stage_values`: the network explorer, a model walked through a slice of weights or values at a time (§12.2) (1.3.0, round 6c) |
+| `collections` | `models.embed`, `collections.*` and the job type `collect` (§12.11, §13.3, §13.9); `models.set` `context_layout`, `context_item`, `context_k`; `storage.usage` and `usage_detail` `collections`; `models.stage_values` `pos` resolved for every model, and each value's `pos` (§12.2) (1.3.0, round 6d) |
 | `train-sample` | `jobs.train` `sample`, `sample_length`; `sample` events; a job's `sample` (§9, §12.4) |
 | `test-batch` | `models.test` `batch`: the rows of a pass (§12.4) |
 | `jobs-prune` | `jobs.prune`: finished jobs deleted now, by model, tag, state or age (§12.4) |

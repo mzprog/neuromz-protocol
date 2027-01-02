@@ -4358,6 +4358,261 @@ static void t_cleanup(void) {
     }
 }
 
+/* (1.3.0, round 6d) collections: embeddings, a collection's texts and vectors, search, a file's collect job */
+static const char *const k_coll_ops[12] = {"models.embed",        "collections.create", "collections.list",
+                                           "collections.describe", "collections.sources", "collections.items",
+                                           "collections.add",     "collections.upload_offset", "collections.remove",
+                                           "collections.search",  "collections.delete", "collections.upload"};
+
+static long long int_of(const nmzp_val *v, const char *key) {
+    long long x = -1;
+    return nmzp_get_int(v, key, &x) ? x : -1;
+}
+
+static void coll_texts(req *r, int n, const char *const *t) {
+    int k;
+    nmzp_mw_key(&r->w, "texts");
+    nmzp_mw_arr(&r->w);
+    for (k = 0; k < n; k++) nmzp_mw_str(&r->w, t[k]);
+    nmzp_mw_end_arr(&r->w);
+}
+
+static void t_collections(void) {
+    static const char *const texts[3] = {"the cat sat on the mat", "a dog ran in the park", "stocks fell on monday"};
+    req r;
+    reply rp;
+    const nmzp_val *h, *it;
+    float vec[8];
+    double norm = 0, prev = 2, sc = 0;
+    long long added = 0, n;
+    char jid[64] = "", got[32] = "", file[4096];
+    size_t fn = 0, nb = 0, k;
+    const unsigned char *b;
+    int i;
+    if (!has_cap("collections")) { /* an older server: the operations are unknown to it */
+        for (k = 0; k < 11; k++) {
+            req_begin(&r, k_coll_ops[k]);
+            nmzp_mw_kstr(&r.w, "name", nm("coll"));
+            call(&r, &rp);
+            EXPECT(is_error(&rp, "unknown_operation"), "%s on a server without collections: %s", k_coll_ops[k], WHY);
+            reply_free(&rp);
+        }
+        return;
+    }
+    make_text_model(nm("coll"), "8:heads=2"); /* characters (96), a context of 32, one block of width 8 */
+    if (g_why) return;
+    /* models.embed */
+    req_begin(&r, "models.embed");
+    nmzp_mw_kstr(&r.w, "name", nm("coll"));
+    nmzp_mw_kstr(&r.w, "text", "the cat sat");
+    EXPECT(call(&r, &rp) == 0, "models.embed: %s", nmzp_error_message(&rp.e));
+    b = nmzp_bin(nmzp_get(rp.v, "vector"), &nb);
+    EXPECT(b && nb == 32 && int_of(rp.v, "dim") == 8 && int_of(rp.v, "tokens") == 11 && nmzp_get_str(rp.v, "pool") &&
+               !strcmp(nmzp_get_str(rp.v, "pool"), "mean") && nmzp_get_str(rp.v, "fingerprint") &&
+               strlen(nmzp_get_str(rp.v, "fingerprint")) == 16,
+           "models.embed: dim %lld (8), tokens %lld (11), a vector of %zu bytes (32), pool mean, a fingerprint",
+           int_of(rp.v, "dim"), int_of(rp.v, "tokens"), nb);
+    nmzp_f32_read(b, 8, vec);
+    for (k = 0; k < 8; k++) norm += (double)vec[k] * vec[k];
+    EXPECT(fabs(norm - 1) < 1e-4, "the vector's length is %g, not 1", sqrt(norm));
+    reply_free(&rp);
+    req_begin(&r, "models.embed");
+    nmzp_mw_kstr(&r.w, "name", nm("coll"));
+    nmzp_mw_kstr(&r.w, "text", "x");
+    nmzp_mw_kstr(&r.w, "pool", "max");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "bad_request"), "pool max: %s", WHY);
+    reply_free(&rp);
+    /* create */
+    simple("collections.delete", "name", nm("docs"), &rp); /* (an earlier run's) */
+    reply_free(&rp);
+    req_begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kstr(&r.w, "model", nm("coll"));
+    EXPECT(call(&r, &rp) == 0, "collections.create: %s", nmzp_error_message(&rp.e));
+    h = nmzp_get(rp.v, "collection");
+    EXPECT(h && int_of(h, "items") == 0 && int_of(h, "dim") == 8 && nmzp_get_str(h, "model") &&
+               !strcmp(nmzp_get_str(h, "model"), nm("coll")) && nmzp_get_str(h, "name") && !strcmp(nmzp_get_str(h, "name"), nm("docs")),
+           "the new collection: 0 items of 8 values, its model, its name");
+    reply_free(&rp);
+    req_begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kstr(&r.w, "model", nm("coll"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "conflict"), "created again: %s", WHY);
+    reply_free(&rp);
+    req_begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "name", "42");
+    nmzp_mw_kstr(&r.w, "model", nm("coll"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "invalid_name"), "a collection named 42: %s", WHY);
+    reply_free(&rp);
+    req_begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "name", nm("none"));
+    nmzp_mw_kstr(&r.w, "model", nm("no-such-model"));
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "a collection of no model: %s", WHY);
+    reply_free(&rp);
+    /* add, search */
+    req_begin(&r, "collections.add");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    coll_texts(&r, 3, texts);
+    EXPECT(call(&r, &rp) == 0, "collections.add: %s", nmzp_error_message(&rp.e));
+    it = nmzp_get(rp.v, "ids");
+    EXPECT(it && it->n == 3 && it->items[0]->i == 0 && it->items[2]->i == 2 && int_of(nmzp_get(rp.v, "collection"), "items") == 3,
+           "collections.add: ids 0, 1, 2 and 3 items");
+    reply_free(&rp);
+    req_begin(&r, "collections.search");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kstr(&r.w, "text", texts[1]);
+    nmzp_mw_kint(&r.w, "k", 10);
+    EXPECT(call(&r, &rp) == 0, "collections.search: %s", nmzp_error_message(&rp.e));
+    h = nmzp_get(rp.v, "hits");
+    EXPECT(h && h->n == 3 && nmzp_get_str(rp.v, "method") && !strcmp(nmzp_get_str(rp.v, "method"), "exact") &&
+               int_of(h->items[0], "id") == 1 && nmzp_get_str(h->items[0], "text") &&
+               !strcmp(nmzp_get_str(h->items[0], "text"), texts[1]),
+           "collections.search k 10 of 3 items: %zu hits, exact, the text itself first", h ? h->n : 0);
+    for (k = 0; k < h->n; k++) {
+        EXPECT(nmzp_get_num(h->items[k], "score", &sc) && sc <= prev && sc <= 1.0001 && sc >= -1.0001,
+               "hit %zu: score %g after %g (best first, within [-1, 1])", k, sc, prev);
+        prev = sc;
+    }
+    nmzp_get_num(h->items[0], "score", &sc);
+    EXPECT(sc > 0.999, "the text itself scores %g, not 1", sc);
+    reply_free(&rp);
+    /* a file: its collect job */
+    for (i = 0; fn < sizeof file - 100; i++)
+        fn += (size_t)snprintf(file + fn, sizeof file - fn, "line %d of the file says something.%s", i, i % 3 ? " " : "\n");
+    req_begin(&r, "collections.upload");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kstr(&r.w, "file", "notes.txt");
+    nmzp_mw_kint(&r.w, "size", (long long)fn);
+    nmzp_mw_kint(&r.w, "chunk", 24);
+    nmzp_mw_kint(&r.w, "overlap", 4);
+    memset(&rp, 0, sizeof rp);
+    rp.status = nmzp_call_upload_mem(&g_c, req_end(&r), file, fn, &rp.v, &rp.e);
+    nmzp_buf_free(&r.b);
+    EXPECT(rp.status == 0 && nmzp_get_str(nmzp_get(rp.v, "job"), "id"), "collections.upload: %s", nmzp_error_message(&rp.e));
+    snprintf(jid, sizeof jid, "%s", nmzp_get_str(nmzp_get(rp.v, "job"), "id"));
+    EXPECT(nmzp_get_str(nmzp_get(rp.v, "job"), "type") && !strcmp(nmzp_get_str(nmzp_get(rp.v, "job"), "type"), "collect"),
+           "the upload's job is not of type collect");
+    reply_free(&rp);
+    job_end(jid, got, sizeof got);
+    EXPECT(!strcmp(got, "succeeded"), "the collect job %s: %s", jid, got);
+    EXPECT(simple("jobs.status", "id", jid, &rp) == 0, "jobs.status: %s", nmzp_error_message(&rp.e));
+    added = int_of(nmzp_get(rp.v, "result"), "added");
+    EXPECT(added > 5 && int_of(rp.v, "total") == (long long)fn && int_of(rp.v, "done") == (long long)fn &&
+               nmzp_get_str(rp.v, "unit") && !strcmp(nmzp_get_str(rp.v, "unit"), "bytes") && nmzp_get_str(rp.v, "collection") &&
+               !strcmp(nmzp_get_str(rp.v, "collection"), nm("docs")),
+           "the collect job: %lld chunks added, %lld of %lld (%zu) %s", added, int_of(rp.v, "done"), int_of(rp.v, "total"), fn,
+           nmzp_get_str(rp.v, "unit") ? nmzp_get_str(rp.v, "unit") : "?");
+    reply_free(&rp);
+    EXPECT(simple("collections.describe", "name", nm("docs"), &rp) == 0, "collections.describe: %s", nmzp_error_message(&rp.e));
+    EXPECT(int_of(rp.v, "items") == 3 + added && int_of(rp.v, "sources") == 1 && int_of(rp.v, "size") > 0,
+           "collections.describe: %lld items (%lld), %lld sources (1)", int_of(rp.v, "items"), 3 + added, int_of(rp.v, "sources"));
+    reply_free(&rp);
+    req_begin(&r, "collections.items");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kstr(&r.w, "source", "notes.txt");
+    nmzp_mw_kint(&r.w, "limit", 2);
+    EXPECT(call(&r, &rp) == 0, "collections.items: %s", nmzp_error_message(&rp.e));
+    it = nmzp_get(rp.v, "items");
+    EXPECT(it && it->n == 2 && nmzp_get_str(rp.v, "next"), "a page of 2 items of notes.txt and a next page");
+    for (k = 0; k < it->n; k++) {
+        long long s = int_of(it->items[k], "start"), e = int_of(it->items[k], "end");
+        const nmzp_val *t = nmzp_get(it->items[k], "text");
+        EXPECT(t && s >= 0 && e > s && (size_t)e <= fn && t->len == (size_t)(e - s) && !memcmp(t->s, file + s, t->len) &&
+                   int_of(it->items[k], "line") >= 1,
+               "item %zu: its text is not the file's bytes from start %lld to end %lld, on a line", k, s, e);
+    }
+    reply_free(&rp);
+    EXPECT(simple("collections.sources", "name", nm("docs"), &rp) == 0, "collections.sources: %s", nmzp_error_message(&rp.e));
+    it = nmzp_get(rp.v, "items");
+    EXPECT(it && it->n == 1 && nmzp_get_str(it->items[0], "source") && !strcmp(nmzp_get_str(it->items[0], "source"), "notes.txt") &&
+               int_of(it->items[0], "items") == added,
+           "collections.sources: notes.txt with its %lld items", added);
+    reply_free(&rp);
+    req_begin(&r, "collections.upload_offset");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kint(&r.w, "size", 100);
+    nmzp_mw_kstr(&r.w, "sha256", "0000000000000000000000000000000000000000000000000000000000000000");
+    EXPECT(call(&r, &rp) == 0 && int_of(rp.v, "offset") == 0, "collections.upload_offset of nothing held: %s",
+           nmzp_error_message(&rp.e));
+    reply_free(&rp);
+    EXPECT(simple("collections.list", NULL, NULL, &rp) == 0, "collections.list: %s", nmzp_error_message(&rp.e));
+    it = nmzp_get(rp.v, "items");
+    for (k = 0, n = 0; it && k < it->n; k++) n += nmzp_get_str(it->items[k], "name") && !strcmp(nmzp_get_str(it->items[k], "name"), nm("docs"));
+    EXPECT(n == 1, "collections.list does not list %s", nm("docs"));
+    reply_free(&rp);
+    /* remove */
+    req_begin(&r, "collections.remove");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_key(&r.w, "ids");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 0);
+    nmzp_mw_int(&r.w, 100000);
+    nmzp_mw_end_arr(&r.w);
+    EXPECT(call(&r, &rp) == 0 && int_of(rp.v, "removed") == 1 && nmzp_get(rp.v, "missing") && nmzp_get(rp.v, "missing")->n == 1,
+           "collections.remove ids 0 and 100000: %s", nmzp_error_message(&rp.e));
+    reply_free(&rp);
+    req_begin(&r, "collections.remove");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kstr(&r.w, "source", "notes.txt");
+    EXPECT(call(&r, &rp) == 0 && int_of(rp.v, "removed") == added, "collections.remove source notes.txt: %s",
+           nmzp_error_message(&rp.e));
+    reply_free(&rp);
+    req_begin(&r, "collections.remove");
+    nmzp_mw_kstr(&r.w, "name", nm("docs"));
+    nmzp_mw_kstr(&r.w, "source", "notes.txt");
+    call(&r, &rp);
+    EXPECT(is_error(&rp, "not_found"), "removed again: %s", WHY);
+    reply_free(&rp);
+    if (has_cap("storage")) {
+        EXPECT(simple("storage.usage", NULL, NULL, &rp) == 0 && int_of(rp.v, "collections") > 0,
+               "storage.usage: collections %lld", int_of(rp.v, "collections"));
+        reply_free(&rp);
+    }
+    /* delete: a dry run, then */
+    for (i = 0; i < 2; i++) {
+        req_begin(&r, "collections.delete");
+        nmzp_mw_kstr(&r.w, "name", nm("docs"));
+        if (!i) nmzp_mw_kbool(&r.w, "dry_run", 1);
+        EXPECT(call(&r, &rp) == 0 && nmzp_get(rp.v, "deleted") && nmzp_get(rp.v, "deleted")->n == 1 && int_of(rp.v, "freed") > 0,
+               "collections.delete%s: %s", i ? "" : " (dry run)", nmzp_error_message(&rp.e));
+        reply_free(&rp);
+        simple("collections.describe", "name", nm("docs"), &rp);
+        if (i) EXPECT(is_error(&rp, "not_found"), "a deleted collection: %s", WHY);
+        else EXPECT(rp.status == 0, "after a dry run the collection is gone");
+        reply_free(&rp);
+    }
+    simple("models.delete", "name", nm("coll"), &rp);
+    reply_free(&rp);
+    /* a numeric model's stage_values: the position read (was -1) */
+    if (has_cap("explore") && simple("models.describe", "name", nm("xor"), &rp) == 0) {
+        reply_free(&rp);
+        req_begin(&r, "models.stage_values");
+        nmzp_mw_kstr(&r.w, "name", nm("xor"));
+        nmzp_mw_key(&r.w, "inputs");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_float(&r.w, 1.0);
+        nmzp_mw_float(&r.w, 0.0);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kint(&r.w, "pos", -1);
+        nmzp_mw_key(&r.w, "asks");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "stage", 0);
+        nmzp_mw_kint(&r.w, "from", 0);
+        nmzp_mw_kint(&r.w, "count", 1);
+        nmzp_mw_end_map(&r.w);
+        nmzp_mw_end_arr(&r.w);
+        EXPECT(call(&r, &rp) == 0, "models.stage_values of xor: %s", nmzp_error_message(&rp.e));
+        EXPECT(int_of(rp.v, "pos") == 0 && int_of(nmzp_at(nmzp_get(rp.v, "values"), 0), "pos") == 0,
+               "a numeric model's pos -1: %lld in the answer (0)", int_of(rp.v, "pos"));
+    }
+    reply_free(&rp);
+}
+
 /* ------------------------- users, projects, settings, paging, the heartbeat, persistent jobs */
 
 static int has_cap(const char *cap) { return nmzp_client_has(&g_c, cap); }
@@ -4665,6 +4920,7 @@ int main(int argc, char **argv) {
     run("a text model's gates and attention, computed by the server", t_inspect);
     run("step-by-step generation: the next units after a sequence of ids (predict-ids)", t_predict_ids);
     run("the network explorer: stages, weights slices, a pass's values (explore)", t_explore);
+    run("collections: embeddings, texts and vectors, search, a file's collect job (collections)", t_collections);
     run("training updates its model; jobs of a model gone; generation past its window and stopped", t_updates);
     run("views of a trace and a step, and a comparison's numbers, computed by the server", t_trace_views);
     run("requests and answers larger than a frame, as streams", t_large_messages);
